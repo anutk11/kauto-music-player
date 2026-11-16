@@ -442,7 +442,7 @@ export default function App() {
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
   const [smartOpen, setSmartOpen] = useState(false);
-  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number } | null>(null);
+  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number } | null>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recGetRadioOpts().then(setSmartOpts).catch(() => {}); }, [smartOpen]);
   const saveSmart = async (patch: any) => { setSmartOpts((o) => (o ? { ...o, ...patch } : o)); setSmartOpts(await (window as any).electronAPI.recSetRadioOpts(patch)); };
   const [showQueue, setShowQueue] = useState(false);
@@ -1893,6 +1893,11 @@ export default function App() {
                   <div className="flex justify-between mb-1"><span>רמת דמיון מינימלית</span><b dir="ltr">{smartOpts.minScore.toFixed(2)}</b></div>
                   <input type="range" min={0.6} max={0.98} step={0.01} value={smartOpts.minScore} onChange={(e) => saveSmart({ minScore: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
                   <div className="text-xs text-[#b3b3b3] mt-1">גבוה יותר = פחות שירים, אבל קרובים יותר</div>
+                </label>
+                <label className="block">
+                  <div className="flex justify-between mb-1"><span>קפדנות סגנון</span><b dir="ltr">{(smartOpts.clusterPenalty ?? 0.06).toFixed(2)}</b></div>
+                  <input type="range" min={0} max={0.2} step={0.01} value={smartOpts.clusterPenalty ?? 0.06} onChange={(e) => saveSmart({ clusterPenalty: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                  <div className="text-xs text-[#b3b3b3] mt-1">מוריד שירים מסגנון רחוק ממה שמתנגן. 0 = כבוי</div>
                 </label>
                 <div>
                   <div className="mb-1">מקסימום שירים לאמן בתוך חלון</div>

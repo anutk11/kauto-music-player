@@ -20,9 +20,10 @@ export interface RadioOpts {
   windowSize: number      // גודל החלון (מספר שירים)
   recentWeight: number    // משקל הדמיון לשירים שנבחרו אחרונים (0..1); השאר = משקל המקור
   topN: number            // מתוך כמה מהטובים בוחרים אקראית
+  clusterPenalty: number  // קנס מרבי על מעבר בין סגנונות שהתגלו אוטומטית (0 = כבוי)
 }
 
-export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15 }
+export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06 }
 
 /**
  * קבוצת סגנון לכל שיר: ממוינים (labeled >= 0) נשארים כמו שהם; לשאר, הקבוצה הקרובה ביותר (לפי מרכז הקבוצה) אם היא מובילה על השנייה

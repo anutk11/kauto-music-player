@@ -9,6 +9,7 @@ import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
+import { kmeansSpherical, chooseK, clusterPenalty } from './cluster'
 import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS } from './core'
 
 type Progress = {
@@ -105,6 +106,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, ar.name AS artist, st.grp AS style_group
       FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN artist_style st ON st.artist_id = t.artist_id
       WHERE a.status = 'done' AND a.algo_version = ? ORDER BY a.track_id`).all(ALGO_VERSION)
+    const cl = getClusters()
     let computed = 0
     const setFp = db.prepare('UPDATE track_analysis SET fingerprint = ? WHERE track_id = ?')
     for (const r of rows) if (!r.fingerprint) { try { r.fingerprint = await fingerprintFile(r.file_path); setFp.run(r.fingerprint, r.track_id); computed++ } catch { /* הקובץ חסר: השיר ייוצא בלי טביעה, ויותאם בטלפון לפי שם ומשך */ } }
@@ -124,7 +126,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     }
     const manifest = {
       format: 'kauto-analysis', version: 1, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
-      tracks: rows.map((r) => ({ fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null })),
+      tracks: rows.map((r) => ({ fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 })),
+      clusterCos: cl ? cl.cos : null,
     }
     await fs.promises.mkdir(dir, { recursive: true })
     await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
@@ -134,17 +137,71 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   /* ----------------- תור חכם ----------------- */
-  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize']
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty']
   const getRadioOpts = (): RadioOpts => {
     const o: any = { ...RADIO_DEFAULTS }
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
     return o
   }
   const setRadioOpts = (p: Partial<RadioOpts>) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2] }
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
     return getRadioOpts()
   }
+  /* ----------------- סגנונות שהתגלו אוטומטית (אשכולות) ----------------- */
+  let clusterCache: { ofTrack: Map<number, number>; cos: number[][] } | null = null
+  let clustering = false
+  const getClusters = () => {
+    if (clusterCache) return clusterCache
+    const raw = getSetting('cluster_cos', '')
+    if (!raw) return null
+    const ofTrack = new Map<number, number>()
+    for (const r of db.prepare('SELECT track_id, cluster FROM track_cluster').iterate() as Iterable<{ track_id: number; cluster: number }>) ofTrack.set(r.track_id, r.cluster)
+    return (clusterCache = { ofTrack, cos: JSON.parse(raw) })
+  }
+  async function computeClusters() {
+    if (clustering) return null
+    clustering = true
+    try {
+      const ix = loadIndex()
+      if (ix.ids.length < 200) return { error: 'צריך לפחות 200 שירים מנותחים' }
+      const k = chooseK(ix.ids.length)
+      const r = await kmeansSpherical(ix.vecs, EMB_DIMS, ix.ids.length, k, {}, () => new Promise<void>((res) => setImmediate(res)))
+      const ins = db.prepare('INSERT INTO track_cluster (track_id, cluster) VALUES (?, ?)')
+      db.transaction(() => { db.prepare('DELETE FROM track_cluster').run(); ix.ids.forEach((id, i) => ins.run(id, r.assign[i])) })()
+      setSetting('cluster_cos', JSON.stringify(r.cos.map((row) => row.map((x) => Math.round(x * 1e4) / 1e4))))
+      setSetting('cluster_n', String(ix.ids.length))
+      clusterCache = null
+      return { k, songs: ix.ids.length }
+    } finally { clustering = false }
+  }
+  /** מחשב מחדש אם אין אשכולות, או אם מספר השירים המנותחים השתנה ביותר מ-10% */
+  async function maybeClusters() {
+    try {
+      const n = loadIndex().ids.length, was = Number(getSetting('cluster_n', '0'))
+      if (n >= 200 && (!was || Math.abs(n - was) > was * 0.1)) await computeClusters()
+    } catch { /* לא קריטי */ }
+  }
+  /** סיכום לתצוגה: לכל אשכול גודל, האמנים הבולטים והסגנונות הבולטים של דיסקוגס */
+  function clusterSummary() {
+    const c = getClusters(); if (!c) return { computed: false, clusters: [] as any[] }
+    const byC = new Map<number, number[]>()
+    for (const [id, cl] of c.ofTrack) (byC.get(cl) || byC.set(cl, []).get(cl)!).push(id)
+    const names = styleLabels()
+    const out = [...byC.entries()].map(([cl, ids]) => {
+      const cnt = new Map<string, number>()
+      for (let i = 0; i < ids.length; i += 500) {
+        const chunk = ids.slice(i, i + 500)
+        for (const r of db.prepare(`SELECT a.name FROM tracks t JOIN artists a ON a.id = t.artist_id WHERE t.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as any[]) cnt.set(r.name, (cnt.get(r.name) || 0) + 1)
+      }
+      const sample = ids.slice(0, 150), acc = new Float32Array(400); let m = 0
+      for (const id of sample) { const row = db.prepare('SELECT activations FROM track_analysis WHERE track_id = ?').get(id); if (row?.activations) { const a = bytesToF32(new Uint8Array(row.activations.buffer, row.activations.byteOffset, row.activations.byteLength)); for (let d = 0; d < 400; d++) acc[d] += a[d]; m++ } }
+      const top = [...acc].map((v, d) => ({ name: names[d] || String(d), v: v / Math.max(1, m) })).sort((a, b) => b.v - a.v).slice(0, 3).map((x) => x.name.split('---').pop())
+      return { id: cl, size: ids.length, artists: [...cnt.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([n, k]) => `${n} (${k})`), styles: top }
+    }).sort((a, b) => b.size - a.size)
+    return { computed: true, clusters: out }
+  }
+
   /* ----------------- קבוצות סגנון (בהגדרת המשתמש) ----------------- */
   let groupCache: { key: string; ix: any; groupOf: Int16Array } | null = null
   const getStyles = () => {
@@ -218,10 +275,15 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const disT = new Set<number>(), disA = new Set<number>()
     for (const r of db.prepare('SELECT kind, id FROM rec_dislikes').all() as any[]) (r.kind === 'track' ? disT : disA).add(r.id)
     const seedArtists = new Set(seedIds.map((id) => artistOf.get(id)).filter((a) => a != null))
+    // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
+    const cl = getClusters()
+    let seedCl = -1
+    if (cl) { const cnt = new Map<number, number>(); for (const id of seedIds) { const c = cl.ofTrack.get(id); if (c !== undefined) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
 
     const cands = top.map(({ i, s }) => {
       const id = ix.ids[i], a = artistOf.get(id) ?? null
-      const score = s - (a != null && seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(id) ? w.dislikeTrack : 0) - (a != null && disA.has(a) ? w.dislikeArtist : 0)
+      const cp = cl && seedCl >= 0 ? clusterPenalty(cl.cos, seedCl, cl.ofTrack.get(id) ?? -1, opts.clusterPenalty) : 0
+      const score = s - cp - (a != null && seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(id) ? w.dislikeTrack : 0) - (a != null && disA.has(a) ? w.dislikeArtist : 0)
       return { idx: i, artistId: a, score }
     })
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
@@ -242,6 +304,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const w = getWeights()
     const qTrack = trackRow(trackId)
     const info = db.prepare('SELECT artist_id FROM tracks WHERE id = ?')
+    const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1, cPen = getRadioOpts().clusterPenalty
     const head = scored.slice(0, 150)
     const duplicateCount = head.filter((x) => x.s >= DUP).length // עותקים זהים של אותו שיר בספרייה: לא מוצגים כהתאמה
     const pool = head.filter((x) => x.s < DUP).map(({ i, s }) => {
@@ -249,20 +312,21 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       const artistId = info.get(id)?.artist_id ?? null
       const sameArtist = artistId != null && artistId === qTrack?.artist_id
       const dTrack = isDisliked('track', id), dArtist = isDisliked('artist', artistId)
-      const final = s - (sameArtist ? w.sameArtist : 0) - (dTrack ? w.dislikeTrack : 0) - (dArtist ? w.dislikeArtist : 0)
+      const cp = cl && qCl >= 0 ? clusterPenalty(cl.cos, qCl, cl.ofTrack.get(id) ?? -1, cPen) : 0
+      const final = s - cp - (sameArtist ? w.sameArtist : 0) - (dTrack ? w.dislikeTrack : 0) - (dArtist ? w.dislikeArtist : 0)
       return { i, s, final, sameArtist, dTrack, dArtist }
     }).sort((a, b) => b.final - a.final).slice(0, k)
 
     const qStyles = topStyles(trackId, 5)
     const qSet = new Set(qStyles.map((x) => x.name))
     return {
-      query: { track: qTrack, styles: qStyles.slice(0, 3) },
+      query: { track: qTrack, styles: qStyles.slice(0, 3), cluster: qCl },
       analyzedCount: ix.ids.length, weights: w, duplicateCount,
       neighbors: pool.map((c) => {
         const id = ix.ids[c.i], st = topStyles(id, 5)
         return {
           track: trackRow(id), score: Math.round(c.final * 1000) / 1000, rawScore: Math.round(c.s * 1000) / 1000,
-          sameArtist: c.sameArtist, dislikedTrack: c.dTrack, dislikedArtist: c.dArtist,
+          cluster: cl?.ofTrack.get(id) ?? -1, sameArtist: c.sameArtist, dislikedTrack: c.dTrack, dislikedArtist: c.dArtist,
           styles: st.slice(0, 3), shared: st.filter((x) => qSet.has(x.name)).map((x) => x.name), excludedFromRadio: !!ix.excl[c.i],
         }
       }),
@@ -373,6 +437,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         stats.message = 'שגיאה בהפעלת הסריקה: ' + String(e?.message || e)
       } finally {
         running = false; stats.current = null; emit()
+        void maybeClusters() // סגנונות שהתגלו: מחשבים מחדש אחרי סריקה אם מספר השירים המנותחים השתנה
       }
     })()
     return progress()
@@ -417,7 +482,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

@@ -20,6 +20,9 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
   const [found, setFound] = useState<any[]>([]);
   const [nb, setNb] = useState<any>(null);
   const [exp, setExp] = useState<any>(null);
+  const [clu, setClu] = useState<any>(null);
+  const [cluBusy, setCluBusy] = useState(false);
+  useEffect(() => { api().recClusterSummary().then(setClu).catch(() => {}); }, []);
   const [expBusy, setExpBusy] = useState(false);
   const [half, setHalf] = useState(true);
   const find = async (text: string) => setFound(await api().recFind(text));
@@ -144,6 +147,23 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
           </div>
         </>
       )}
+
+      <h2 className="font-bold mb-2">סגנונות שהתגלו אוטומטית</h2>
+      <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">
+        <p className="text-[#b3b3b3] mb-3">המערכת מקבצת את השירים המנותחים לסגנונות לפי הצליל, בלי סימון ידני. התור החכם מוריד שירים שעוברים לסגנון רחוק. הקבוצות מחושבות מחדש אוטומטית אחרי סריקה.</p>
+        <button disabled={cluBusy} onClick={async () => { setCluBusy(true); try { await api().recComputeClusters(); setClu(await api().recClusterSummary()); } finally { setCluBusy(false); } }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5 disabled:opacity-50">{cluBusy ? 'מחשב...' : clu?.computed ? 'חשב מחדש' : 'חשב סגנונות'}</button>
+        {clu?.computed && (
+          <div className="mt-4 space-y-3">
+            {clu.clusters.map((c: any) => (
+              <div key={c.id} className="border-t border-white/10 pt-3">
+                <div className="flex justify-between"><b>סגנון {c.id + 1}</b><span className="text-[#b3b3b3]">{c.size} שירים</span></div>
+                <div className="text-xs text-[#b3b3b3] mt-1">{c.artists.join(' · ')}</div>
+                <div className="text-xs text-[#1ed760] mt-1" dir="ltr">{c.styles.join(' · ')}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <h2 className="font-bold mb-2">ייצוא לאפליקציית האנדרואיד</h2>
       <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">

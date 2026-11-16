@@ -85,6 +85,10 @@ export function setupDB() {
     CREATE INDEX IF NOT EXISTS idx_analysis_status ON track_analysis(status);
     CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_analysis AFTER DELETE ON tracks
       BEGIN DELETE FROM track_analysis WHERE track_id = OLD.id; END;
+    CREATE TABLE IF NOT EXISTS track_cluster (  -- סגנון שהתגלה אוטומטית (אשכול) לכל שיר מנותח
+      track_id INTEGER PRIMARY KEY,
+      cluster INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS artist_style (  -- קבוצת סגנון (בהגדרת המשתמש) לכל אמן, למשל "מזרחי" או "שקט"
       artist_id INTEGER PRIMARY KEY,
       grp TEXT NOT NULL

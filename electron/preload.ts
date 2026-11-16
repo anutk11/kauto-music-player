@@ -57,6 +57,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   recGetPrefs: (trackId: number, artistId: number | null) => ipcRenderer.invoke('rec-get-prefs', trackId, artistId),
   recSmoke: () => ipcRenderer.invoke('rec-smoke'),
   recRadio: (seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => ipcRenderer.invoke('rec-radio', seedIds, historyIds, excludeIds, count),
+  recComputeClusters: () => ipcRenderer.invoke('rec-compute-clusters'),
+  recClusterSummary: () => ipcRenderer.invoke('rec-cluster-summary'),
   recGetStyles: () => ipcRenderer.invoke('rec-get-styles'),
   recSetArtistStyle: (artistId: number, name: string | null) => ipcRenderer.invoke('rec-set-artist-style', artistId, name),
   recArtistStyle: (artistId: number) => ipcRenderer.invoke('rec-artist-style', artistId),

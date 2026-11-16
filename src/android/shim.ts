@@ -7,6 +7,7 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { f16ToF32 } from '../../electron/rec/core'
+import { clusterPenalty } from '../../electron/rec/cluster'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
 interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
@@ -32,14 +33,14 @@ interface State {
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]             // "פחות אהוב"
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
-  radio: Pick<RadioOpts, 'minScore' | 'maxPerArtist' | 'windowSize'>
-  vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number> }
+  radio: Pick<RadioOpts, 'minScore' | 'maxPerArtist' | 'windowSize' | 'clusterPenalty'>
+  vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
   nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
-  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize }, vec: null,
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty }, vec: null,
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
@@ -123,7 +124,7 @@ const DIMS = 1280
 let LUT: Float32Array | null = null
 const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
 
-interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array }
+interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array; cluster: Int16Array }
 let index: Index | null = null
 let indexLoading: Promise<Index | null> | null = null
 async function getIndex(): Promise<Index | null> {
@@ -135,14 +136,14 @@ async function getIndex(): Promise<Index | null> {
     const src16 = half ? new Uint16Array(rec.buf) : null, src32 = half ? null : new Float32Array(rec.buf)
     const ids: number[] = [], rows: number[] = []
     for (const [tid, row] of Object.entries(st.vec!.rowOf)) { if (byId.has(Number(tid))) { ids.push(Number(tid)); rows.push(row) } }
-    const vecs = new Float32Array(ids.length * DIMS), excl = new Uint8Array(ids.length), L = half ? lut() : null
+    const vecs = new Float32Array(ids.length * DIMS), excl = new Uint8Array(ids.length), cluster = new Int16Array(ids.length).fill(-1), L = half ? lut() : null
     rows.forEach((row, i) => {
       const o = i * DIMS, s = row * DIMS
       if (half) for (let d = 0; d < DIMS; d++) vecs[o + d] = L![src16![s + d]]
       else vecs.set(src32!.subarray(s, s + DIMS), o)
-      excl[i] = rec.excl[row]
+      excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
     })
-    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl }
+    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster }
     return index
   })()
   return indexLoading
@@ -157,7 +158,7 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   const buf = await vectorsFile.arrayBuffer()
   const bpv = man.dtype === 'f16' ? 2 : 4
   if (buf.byteLength !== man.count * DIMS * bpv) throw new Error('גודל vectors.bin לא תואם ל-manifest')
-  const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean; styleGroup?: string | null }[] = man.tracks
+  const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean; styleGroup?: string | null; cluster?: number }[] = man.tracks
 
   // שלב 1: טביעת אצבע, רק לקבצים שגודלם מופיע בייצוא (חוסך קריאת כל הספרייה)
   const rowByFp = new Map<string, number>(), sizes = new Set<number>()
@@ -187,8 +188,8 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   // קבוצות סגנון שסומנו במחשב: מועתקות לאמנים בטלפון (בלי לדרוס סימון שנעשה כאן)
   for (const t of tracks) { const row = rowOf[t.id]; const g = row !== undefined ? mt[row].styleGroup : null; if (g && st.styles[t.artist_id] === undefined) st.styles[t.artist_id] = g }
   onStep('שומר...')
-  await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))) })
-  st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf }
+  await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))), cluster: Int16Array.from(mt.map((t) => t.cluster ?? -1)) })
+  st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf, clusterCos: man.clusterCos ?? null }
   index = null; indexLoading = null
   save()
   await getIndex()
@@ -231,9 +232,14 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   sims.sort((a, b) => b.s - a.s)
   const disT = new Set(st.disT), disA = new Set(st.disA)
   const seedArtists = new Set(seedIds.map((id) => byId.get(id)?.artist_id))
+  // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
+  const cos = st.vec?.clusterCos ?? null
+  let seedCl = -1
+  { const cnt = new Map<number, number>(); for (const si of seedIdx) { const c = ix.cluster[si]; if (c >= 0) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
   const cands: RadioCandidate[] = sims.slice(0, 600).map(({ i, s }) => {
     const t = byId.get(ix.ids[i])!, a = t.artist_id
-    return { idx: i, artistId: a, score: s - (seedArtists.has(a) ? W.sameArtist : 0) - (disT.has(t.id) ? W.dislikeTrack : 0) - (disA.has(a) ? W.dislikeArtist : 0) }
+    const cp = cos && seedCl >= 0 ? clusterPenalty(cos, seedCl, ix.cluster[i], opts.clusterPenalty) : 0
+    return { idx: i, artistId: a, score: s - cp - (seedArtists.has(a) ? W.sameArtist : 0) - (disT.has(t.id) ? W.dislikeTrack : 0) - (disA.has(a) ? W.dislikeArtist : 0) }
   })
   const hist = historyIds.map((id) => byId.get(id)?.artist_id ?? null)
   const { picked } = buildRadioAdaptive(ix.vecs, DIMS, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
@@ -343,7 +349,7 @@ const api: Record<string, any> = {
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
   recGetRadioOpts: async () => ({ ...st.radio }),
   recSetRadioOpts: async (o: any) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2] }
     for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
     save(); return { ...st.radio }
   },
