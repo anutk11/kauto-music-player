@@ -6,6 +6,7 @@
  *  - סף: מועמד עם ציון סופי מתחת ל-minScore לא נכנס לתור בכלל.
  *  - נגד סחף: הבחירה משלבת את הדמיון למקור (משקל גבוה) עם הדמיון לשירים שנבחרו אחרונים (משקל נמוך), והסף נקבע תמיד מול המקור.
  *  - אמן: לא פעמיים ברצף, ולא יותר מ-maxPerArtist בכל חלון של windowSize שירים (כולל מה שכבר הושמע).
+ *  - קבוצות סגנון (בהגדרת המשתמש, לפי אמנים): אם שיר המקור שייך לקבוצה, שירים ששייכים לקבוצה אחרת לא נכנסים. שירים בלי קבוצה מסווגים לפי הקרבה למרכזי הקבוצות, ואם הסיווג לא חד-משמעי הם מותרים.
  *  - שירים זהים (דמיון ≥ DUP) לשיר שכבר נבחר או לשיר המקור נחשבים אותו שיר ומדולגים.
  *  - הבחירה אקראית משוקללת מתוך הטובים ביותר, כדי שהתור לא יהיה צפוי.
  */
@@ -23,6 +24,31 @@ export interface RadioOpts {
 
 export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15 }
 
+/**
+ * קבוצת סגנון לכל שיר: ממוינים (labeled >= 0) נשארים כמו שהם; לשאר, הקבוצה הקרובה ביותר (לפי מרכז הקבוצה) אם היא מובילה על השנייה
+ * בלפחות margin, אחרת -1. קבוצה שיש בה פחות מ-minPerGroup שירים מסומנים לא נחשבת (אין מספיק דוגמאות למרכז אמין).
+ */
+export function assignGroups(vecs: Float32Array, dims: number, n: number, labeled: Int16Array, nGroups: number, minPerGroup = 10, margin = 0.005): Int16Array {
+  const cent: (Float32Array | null)[] = []
+  for (let g = 0; g < nGroups; g++) {
+    const c = new Float32Array(dims); let cnt = 0
+    for (let i = 0; i < n; i++) if (labeled[i] === g) { const v = vecs.subarray(i * dims, (i + 1) * dims); for (let d = 0; d < dims; d++) c[d] += v[d]; cnt++ }
+    if (cnt < minPerGroup) { cent.push(null); continue }
+    let nn = 0; for (let d = 0; d < dims; d++) nn += c[d] * c[d]; nn = Math.sqrt(nn) || 1
+    for (let d = 0; d < dims; d++) c[d] /= nn
+    cent.push(c)
+  }
+  const out = new Int16Array(n).fill(-1)
+  for (let i = 0; i < n; i++) {
+    if (labeled[i] >= 0) { out[i] = cent[labeled[i]] ? labeled[i] : -1; continue }
+    let best = -1, bs = -2, second = -2
+    const v = vecs.subarray(i * dims, (i + 1) * dims)
+    for (let g = 0; g < nGroups; g++) { const c = cent[g]; if (!c) continue; const s = dot(c, v); if (s > bs) { second = bs; bs = s; best = g } else if (s > second) second = s }
+    if (best >= 0 && (second === -2 || bs - second >= margin)) out[i] = best
+  }
+  return out
+}
+
 export interface RadioCandidate { idx: number; artistId: number | null; score: number }
 
 /**
@@ -35,10 +61,13 @@ export interface RadioCandidate { idx: number; artistId: number | null; score: n
  * @param rand        מחולל אקראי (להזרקה בבדיקות)
  * @returns אינדקסי השירים שנבחרו, לפי הסדר (יכול להיות פחות מ-count אם נגמרו מועמדים כשירים)
  */
-export function buildRadio(vecs: Float32Array, dims: number, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random): number[] {
+export function buildRadio(vecs: Float32Array, dims: number, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array): number[] {
   const row = (i: number) => vecs.subarray(i * dims, (i + 1) * dims)
   const picked: number[] = []
-  const pool = cands.filter((c) => c.score >= opts.minScore)
+  // קבוצת הסגנון של המקור: הרוב בין שירי המקור שיש להם קבוצה
+  let seedGroup = -1
+  if (groupOf) { const cnt = new Map<number, number>(); for (const i of seedIdx) { const g = groupOf[i]; if (g >= 0) cnt.set(g, (cnt.get(g) || 0) + 1) } let m = 0; for (const [g, c] of cnt) if (c > m) { m = c; seedGroup = g } }
+  const pool = cands.filter((c) => c.score >= opts.minScore && !(seedGroup >= 0 && groupOf![c.idx] >= 0 && groupOf![c.idx] !== seedGroup))
   const taken = new Set<number>(seedIdx)
   const win: (number | null)[] = history.slice(-opts.windowSize)
 
@@ -76,4 +105,24 @@ export function buildRadio(vecs: Float32Array, dims: number, seedIdx: number[], 
     win.push(pick.artistId); if (win.length > opts.windowSize) win.shift()
   }
   return picked
+}
+
+/**
+ * כמו buildRadio, אבל אם מעל הסף יש מעט מדי שירים (למשל סגנון שקט שבו הציונים נמוכים, או אמן שכל הקרובים אליו הם שלו ומוגבלים במכסת האמן),
+ * מורידים את הסף בהדרגה (עד RELAX_FLOOR) במקום לחזור לשירים אקראיים או לאותו אמן. מגבלות האמן וקבוצות הסגנון נשארות בכל שלב.
+ * @returns minUsed: הסף שבו נבחרו השירים בפועל
+ */
+export const RELAX_STEPS = [0, 0.03, 0.06, 0.09, 0.12]
+export const RELAX_FLOOR = 0.65
+export function buildRadioAdaptive(vecs: Float32Array, dims: number, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array): { picked: number[]; minUsed: number } {
+  const need = Math.min(count, 10)
+  let best: number[] = [], used = opts.minScore
+  for (const d of RELAX_STEPS) {
+    const min = Math.max(RELAX_FLOOR, opts.minScore - d)
+    if (d > 0 && min >= used) break // הגענו לרצפה
+    const r = buildRadio(vecs, dims, seedIdx, cands, history, count, { ...opts, minScore: min }, rand, groupOf)
+    if (r.length > best.length) { best = r; used = min }
+    if (best.length >= need) break
+  }
+  return { picked: best, minUsed: used }
 }

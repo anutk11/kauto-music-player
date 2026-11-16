@@ -32,6 +32,17 @@ import java.security.MessageDigest;
     }
 )
 public class MediaLibraryPlugin extends Plugin {
+    private static MediaLibraryPlugin instance;
+
+    @Override public void load() { instance = this; }
+
+    /** כפתור מדיה (אוזניות / מסך נעילה) -> הממשק */
+    static void emit(String action) {
+        if (instance == null) return;
+        JSObject o = new JSObject();
+        o.put("action", action);
+        instance.notifyListeners("media", o);
+    }
 
     private String alias() {
         return Build.VERSION.SDK_INT >= 33 ? "audio" : "storage";
@@ -138,6 +149,7 @@ public class MediaLibraryPlugin extends Plugin {
         Intent i = new Intent(getContext(), PlaybackService.class);
         try {
             if (on) {
+                i.putExtra("playing", Boolean.TRUE.equals(call.getBoolean("playing", true)));
                 i.putExtra("title", call.getString("title", "Kauto"));
                 i.putExtra("artist", call.getString("artist", ""));
                 if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i); else getContext().startService(i);

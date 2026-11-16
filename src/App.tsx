@@ -412,6 +412,13 @@ export default function App() {
   // מיזוג אמן לאמן אחר (לחיצה ימנית על כרטיס אמן)
   const [artistMenu, setArtistMenu] = useState<{ x: number; y: number; artist: Artist } | null>(null);
   const [mergeFor, setMergeFor] = useState<Artist | null>(null);
+  // קבוצת סגנון לאמן (למשל "מזרחי", "שקט"): התור החכם לא עובר בין קבוצות
+  const [styleFor, setStyleFor] = useState<Artist | null>(null);
+  const [styleGroups, setStyleGroups] = useState<{ name: string; artists: { id: number; name: string }[] }[]>([]);
+  const [styleInput, setStyleInput] = useState('');
+  const refreshStyles = async () => setStyleGroups(await (window as any).electronAPI.recGetStyles());
+  useEffect(() => { if (styleFor) { setStyleInput(''); refreshStyles(); } }, [styleFor]);
+  const setStyle = async (name: string | null) => { if (!styleFor) return; setStyleGroups(await (window as any).electronAPI.recSetArtistStyle(styleFor.id, name)); setStyleInput(''); };
   const [mergeQuery, setMergeQuery] = useState('');
   const [artistDis, setArtistDis] = useState(false);
   useEffect(() => {
@@ -652,6 +659,7 @@ export default function App() {
   // אנדרואיד: כפתור "חזרה" סוגר קודם חלונות ופאנלים, אחר כך חוזר אחורה, ובסוף ממזער
   backRef.current = () => {
     if (importOpen) return setImportOpen(false);
+    if (styleFor) return setStyleFor(null);
     if (smartOpen) return setSmartOpen(false);
     if (mergeFor) return setMergeFor(null);
     if (moveFor) return setMoveFor(null);
@@ -663,10 +671,25 @@ export default function App() {
     K?.minimize?.();
   };
   // אנדרואיד: שירות רקע שומר על הנגינה כשהאפליקציה ברקע
+  // השירות נשאר פעיל כל עוד יש שיר טעון (גם בהשהיה), כדי שכפתורי האוזניות ימשיכו להגיע אלינו
   useEffect(() => {
     if (!isAndroid) return;
-    K.setPlaying(isPlaying && !!curTrack, curTrack?.title, curTrack?.artist_name);
+    K.setPlaying(!!curTrack, isPlaying, curTrack?.title, curTrack?.artist_name);
   }, [isPlaying, curTrack?.id]);
+  // כפתורי מדיה מהאוזניות (AirPods וכו'), ממסך הנעילה ומהתראת המערכת
+  const mediaRef = useRef<(a: string) => void>(() => {});
+  mediaRef.current = (a) => {
+    if (a === 'play') { if (!isPlaying) togglePlay(); }
+    else if (a === 'pause') { if (isPlaying) togglePlay(); }
+    else if (a === 'next') goNext();
+    else if (a === 'prev') goPrev();
+  };
+  useEffect(() => {
+    if (!isAndroid) return;
+    const h = (e: any) => mediaRef.current(e.detail);
+    window.addEventListener('kauto-media', h);
+    return () => window.removeEventListener('kauto-media', h);
+  }, []);
   const openArtist = async (a: Artist) => {
     rememberReturn();
     setSelectedArtist(a);
@@ -878,7 +901,7 @@ export default function App() {
   // רדיו מהשיר: השיר ואחריו שירים דומים לו
   const startRadio = async (t: Track) => {
     let more: Track[] = [];
-    try { more = await (window as any).electronAPI.recRadio([t.id], [t.id], [t.id], 25); } catch { /* ignore */ }
+    try { more = (await (window as any).electronAPI.recRadio([t.id], [t.id], [t.id], 25)).tracks; } catch { /* ignore */ }
     if (!more.length) { showToast('אין התאמות לשיר הזה (עוד לא נותח, או שאין שירים דומים מספיק)'); return; }
     playList([t, ...more], 0);
     radioSeeds.current = [t.id]; // playList מאפס, מחזירים את המקור
@@ -943,12 +966,16 @@ export default function App() {
     if (autoplay && queue.length > 0) {
       let more: Track[] = [];
       try {
-        if (!radioSeeds.current) radioSeeds.current = queue.slice(-5).map((q) => q.track.id);
+        // מקור: השירים שכבר נותחו מבין האחרונים בתור (שירים שלא נותחו מדולגים). ננעל אחרי הצלחה, כדי שהתור לא יסחף
+        const seeds = radioSeeds.current ?? queue.slice(-40).map((q) => q.track.id);
         const played = queue.slice(Math.max(0, idx - 29), idx + 1).map((q) => q.track.id);
-        more = await (window as any).electronAPI.recRadio(radioSeeds.current, played, queue.map((q) => q.track.id), 20);
+        const r = await (window as any).electronAPI.recRadio(seeds, played, queue.map((q) => q.track.id), 20);
+        more = r.tracks;
+        if (more.length && !radioSeeds.current) radioSeeds.current = r.seeds;
       } catch { more = []; }
       if (!more.length) {
-        const artistIds = [...new Set(queue.map((q) => q.track.artist_id))];
+        // אין שיר מנותח להסתמך עליו: שירים מגוונים, בלי האמנים שהיו לאחרונה בתור
+        const artistIds = [...new Set(queue.slice(-10).map((q) => q.track.artist_id))];
         more = await api.getRadioTracks(artistIds, queue.map((q) => q.track.id), 20);
       }
       if (more.length) {
@@ -1037,7 +1064,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (e.code === 'Escape') { setShowNow(false); setMoveFor(null); setMergeFor(null); setSmartOpen(false); setImportOpen(false); setFolderMenu(null); setArtistMenu(null); }
+      if (e.code === 'Escape') { setShowNow(false); setMoveFor(null); setMergeFor(null); setSmartOpen(false); setImportOpen(false); setStyleFor(null); setFolderMenu(null); setArtistMenu(null); }
       if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA') { e.preventDefault(); togglePlayRef.current(); }
     };
     window.addEventListener('keydown', onKey);
@@ -1809,9 +1836,35 @@ export default function App() {
           <div className="px-3 py-2 text-[#b3b3b3] truncate border-b border-white/10 mb-1">{artistMenu.artist.name}</div>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playArtist(artistMenu.artist); setArtistMenu(null); }}><Play size={14} /> נגן</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { setMergeFor(artistMenu.artist); setMergeQuery(''); setArtistMenu(null); }}><Users size={14} /> מזג לאמן אחר…</button>
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { setStyleFor(artistMenu.artist); setArtistMenu(null); }}><Sparkles size={14} /> סגנון…</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { (window as any).electronAPI.recToggleDislike('artist', artistMenu.artist.id); setArtistMenu(null); }}><ThumbsDown size={14} /> {artistDis ? 'בטל "פחות אהוב" לאמן' : 'פחות אהוב: האמן'}</button>
         </FloatingMenu>
       )}
+
+      {styleFor && (() => {
+        const mine = styleGroups.find((g) => g.artists.some((a) => a.id === styleFor.id))?.name ?? null;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setStyleFor(null)}>
+            <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[440px] max-h-[80vh] overflow-y-auto p-6 shadow-2xl">
+              <div className="font-black text-xl mb-1">סגנון: {styleFor.name}</div>
+              <div className="text-sm text-[#b3b3b3] mb-4">התור החכם לא יעבור בין קבוצות. סמן כמה אמנים בכל קבוצה (עדיף 5 ומעלה, עם הרבה שירים מנותחים), והשאר יסווגו לפי הדמיון אליהם.</div>
+              <div className="flex flex-wrap gap-2 mb-4">
+                {styleGroups.map((g) => (
+                  <button key={g.name} onClick={() => setStyle(g.name)} className={`px-3 py-1.5 rounded-full text-sm font-medium transition ${mine === g.name ? 'bg-[#1ed760] text-black' : 'bg-[#3a3a3a] hover:bg-[#444]'}`}>{g.name} · {g.artists.length}</button>
+                ))}
+              </div>
+              <div className="flex gap-2">
+                <input value={styleInput} onChange={(e) => setStyleInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && styleInput.trim()) setStyle(styleInput); }} placeholder="קבוצה חדשה, למשל: מזרחי" className="flex-1 min-w-0 bg-[#3a3a3a] rounded-full px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-white select-text" />
+                <button disabled={!styleInput.trim()} onClick={() => setStyle(styleInput)} className="bg-white text-black font-bold px-4 rounded-full text-sm disabled:opacity-40">הוסף</button>
+              </div>
+              <div className="mt-5 flex items-center justify-between">
+                <button onClick={() => setStyleFor(null)} className="bg-white text-black font-bold px-6 py-2 rounded-full hover:scale-105 transition">סגור</button>
+                {mine && <button onClick={() => setStyle(null)} className="text-sm text-[#b3b3b3] underline">הסר מקבוצה "{mine}"</button>}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {importOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => !importBusy && setImportOpen(false)}>

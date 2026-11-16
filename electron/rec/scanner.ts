@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
-import { buildRadio, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
 import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS } from './core'
 
@@ -102,8 +102,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
   // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
   async function exportAnalysis(dir: string, half: boolean) {
-    const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, ar.name AS artist
-      FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id
+    const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, ar.name AS artist, st.grp AS style_group
+      FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN artist_style st ON st.artist_id = t.artist_id
       WHERE a.status = 'done' AND a.algo_version = ? ORDER BY a.track_id`).all(ALGO_VERSION)
     let computed = 0
     const setFp = db.prepare('UPDATE track_analysis SET fingerprint = ? WHERE track_id = ?')
@@ -124,7 +124,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     }
     const manifest = {
       format: 'kauto-analysis', version: 1, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
-      tracks: rows.map((r) => ({ fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio })),
+      tracks: rows.map((r) => ({ fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null })),
     }
     await fs.promises.mkdir(dir, { recursive: true })
     await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
@@ -145,11 +145,52 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
     return getRadioOpts()
   }
+  /* ----------------- קבוצות סגנון (בהגדרת המשתמש) ----------------- */
+  let groupCache: { key: string; ix: any; groupOf: Int16Array } | null = null
+  const getStyles = () => {
+    const rows = db.prepare('SELECT s.artist_id AS id, s.grp, a.name FROM artist_style s JOIN artists a ON a.id = s.artist_id ORDER BY a.name COLLATE NOCASE').all() as any[]
+    const groups = new Map<string, { name: string; artists: { id: number; name: string }[] }>()
+    for (const r of rows) { const g: { name: string; artists: { id: number; name: string }[] } = groups.get(r.grp) || { name: r.grp, artists: [] }; g.artists.push({ id: r.id, name: r.name }); groups.set(r.grp, g) }
+    return [...groups.values()]
+  }
+  const setArtistStyle = (artistId: number, name: string | null) => {
+    const n = (name || '').trim()
+    if (!n) db.prepare('DELETE FROM artist_style WHERE artist_id = ?').run(artistId)
+    else db.prepare('INSERT INTO artist_style (artist_id, grp) VALUES (?, ?) ON CONFLICT(artist_id) DO UPDATE SET grp = excluded.grp').run(artistId, n)
+    groupCache = null
+    return getStyles()
+  }
+  const styleOfArtist = (artistId: number) => (db.prepare('SELECT grp FROM artist_style WHERE artist_id = ?').get(artistId) as any)?.grp ?? null
+  /** קבוצה לכל שיר באינדקס: מסומנים לפי האמן, והשאר לפי הקרבה למרכזי הקבוצות */
+  function groupsFor(ix: { ids: number[]; vecs: Float32Array }) {
+    const cnt = (db.prepare('SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS m FROM artist_style').get() as any)
+    const key = `${cnt.c}|${cnt.m}|${ix.ids.length}`
+    if (groupCache && groupCache.ix === ix && groupCache.key === key) return groupCache.groupOf
+    const names = [...new Set((db.prepare('SELECT grp FROM artist_style').all() as any[]).map((r) => r.grp))]
+    const labeled = new Int16Array(ix.ids.length).fill(-1)
+    if (names.length) {
+      const gi = new Map(names.map((n, i) => [n, i]))
+      const byTrack = new Map<number, number>()
+      for (let i = 0; i < ix.ids.length; i += 500) {
+        const chunk = ix.ids.slice(i, i + 500)
+        for (const r of db.prepare(`SELECT t.id, s.grp FROM tracks t JOIN artist_style s ON s.artist_id = t.artist_id WHERE t.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as any[]) byTrack.set(r.id, gi.get(r.grp)!)
+      }
+      ix.ids.forEach((id, i) => { const g = byTrack.get(id); if (g !== undefined) labeled[i] = g })
+    }
+    const groupOf = names.length ? assignGroups(ix.vecs, EMB_DIMS, ix.ids.length, labeled, names.length) : new Int16Array(ix.ids.length).fill(-1)
+    groupCache = { key, ix, groupOf }
+    return groupOf
+  }
+
   /** שירים להמשך התור לפי דמיון לשירי המקור. מחזיר [] אם אף שיר מקור לא נותח (הקורא חוזר לשיטה הישנה). */
   function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number) {
     const ix = loadIndex()
-    const seedIdx = seedIds.map((id) => ix.ids.indexOf(id)).filter((i) => i >= 0)
-    if (!seedIdx.length) return []
+    // שירי מקור: ה-5 האחרונים מהרשימה שכבר נותחו (שירים שלא נותחו מדולגים, כך שהמקור הוא השיר המנותח האחרון שהושמע)
+    const idxOf = new Map<number, number>(ix.ids.map((id, i) => [id, i]))
+    const usable = seedIds.filter((id) => idxOf.has(id)).slice(-5)
+    const seedIdx = usable.map((id) => idxOf.get(id)!)
+    if (!seedIdx.length) return { tracks: [], seeds: [] }
+    seedIds = usable
     const opts = getRadioOpts(), w = getWeights()
     // וקטור המקור: ממוצע שירי המקור, מנורמל
     const q = new Float32Array(EMB_DIMS)
@@ -184,8 +225,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       return { idx: i, artistId: a, score }
     })
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
-    const picked = buildRadio(ix.vecs, EMB_DIMS, seedIdx, cands, hist, count, opts)
-    return picked.map((i) => trackRow(ix.ids[i]))
+    const { picked } = buildRadioAdaptive(ix.vecs, EMB_DIMS, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable }
   }
 
   function neighbors(trackId: number, k = 5) {
@@ -376,7 +417,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, progress, neighbors, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

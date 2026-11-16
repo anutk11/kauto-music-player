@@ -5,7 +5,7 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
-import { buildRadio, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { f16ToF32 } from '../../electron/rec/core'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
@@ -14,7 +14,8 @@ interface MediaLibraryPlugin {
   ensurePermission(): Promise<{ granted: boolean }>
   scan(): Promise<{ tracks: RawTrack[] }>
   fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
-  setPlaying(o: { on: boolean; title?: string; artist?: string }): Promise<void>
+  setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string }): Promise<void>
+  addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
 }
 // __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
 const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || registerPlugin<MediaLibraryPlugin>('MediaLibrary')
@@ -30,13 +31,14 @@ interface State {
   excluded: string[]                         // תיקיות שהוסרו מהספרייה
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]             // "פחות אהוב"
+  styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
   radio: Pick<RadioOpts, 'minScore' | 'maxPerArtist' | 'windowSize'>
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number> }
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
-  nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [],
+  nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
   radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize }, vec: null,
 })
 let st: State = defaults()
@@ -155,7 +157,7 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   const buf = await vectorsFile.arrayBuffer()
   const bpv = man.dtype === 'f16' ? 2 : 4
   if (buf.byteLength !== man.count * DIMS * bpv) throw new Error('גודל vectors.bin לא תואם ל-manifest')
-  const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean }[] = man.tracks
+  const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean; styleGroup?: string | null }[] = man.tracks
 
   // שלב 1: טביעת אצבע, רק לקבצים שגודלם מופיע בייצוא (חוסך קריאת כל הספרייה)
   const rowByFp = new Map<string, number>(), sizes = new Set<number>()
@@ -182,6 +184,8 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     const hit = rows?.find((i) => Math.abs((mt[i].durationSec ?? 0) - (t.duration || 0)) <= 3)
     if (hit !== undefined) { rowOf[t.id] = hit; byName++ } else unmatched++
   }
+  // קבוצות סגנון שסומנו במחשב: מועתקות לאמנים בטלפון (בלי לדרוס סימון שנעשה כאן)
+  for (const t of tracks) { const row = rowOf[t.id]; const g = row !== undefined ? mt[row].styleGroup : null; if (g && st.styles[t.artist_id] === undefined) st.styles[t.artist_id] = g }
   onStep('שומר...')
   await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))) })
   st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf }
@@ -193,10 +197,29 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
 
 /* ---------------------------------- רדיו ---------------------------------- */
 const W = { sameArtist: 0.05, dislikeTrack: 0.15, dislikeArtist: 0.1 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<Track[]> {
-  const ix = await getIndex(); if (!ix) return []
-  const seedIdx = seedIds.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
-  if (!seedIdx.length) return []
+/** קבוצת סגנון לכל שיר באינדקס: מסומנים לפי האמן, השאר לפי הקרבה למרכזי הקבוצות */
+let groupCache: { key: string; ix: Index; g: Int16Array } | null = null
+function groupsFor(ix: Index): Int16Array {
+  const names = [...new Set(Object.values(st.styles))]
+  const key = JSON.stringify(st.styles) + '|' + ix.ids.length
+  if (groupCache && groupCache.ix === ix && groupCache.key === key) return groupCache.g
+  let g: Int16Array
+  if (!names.length) g = new Int16Array(ix.ids.length).fill(-1)
+  else {
+    const gi = new Map(names.map((n, i) => [n, i])), labeled = new Int16Array(ix.ids.length).fill(-1)
+    ix.ids.forEach((id, i) => { const n = st.styles[byId.get(id)?.artist_id ?? -1]; if (n !== undefined) labeled[i] = gi.get(n)! })
+    g = assignGroups(ix.vecs, DIMS, ix.ids.length, labeled, names.length)
+  }
+  groupCache = { key, ix, g }
+  return g
+}
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[] }> {
+  const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [] }
+  // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
+  const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
+  const seedIdx = usable.map((id) => ix.rowOfId.get(id)!)
+  if (!seedIdx.length) return { tracks: [], seeds: [] }
+  seedIds = usable
   const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
   const q = new Float32Array(DIMS)
   for (const si of seedIdx) for (let d = 0; d < DIMS; d++) q[d] += ix.vecs[si * DIMS + d]
@@ -213,7 +236,17 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
     return { idx: i, artistId: a, score: s - (seedArtists.has(a) ? W.sameArtist : 0) - (disT.has(t.id) ? W.dislikeTrack : 0) - (disA.has(a) ? W.dislikeArtist : 0) }
   })
   const hist = historyIds.map((id) => byId.get(id)?.artist_id ?? null)
-  return buildRadio(ix.vecs, DIMS, seedIdx, cands, hist, count, opts).map((i) => byId.get(ix.ids[i])!)
+  const { picked } = buildRadioAdaptive(ix.vecs, DIMS, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable }
+}
+
+const stylesList = () => {
+  const groups = new Map<string, { name: string; artists: { id: number; name: string }[] }>()
+  for (const [id, grp] of Object.entries(st.styles)) {
+    const a = artists.find((x) => x.id === Number(id)); if (!a) continue
+    const g = groups.get(grp) || { name: grp, artists: [] }; g.artists.push({ id: a.id, name: a.name }); groups.set(grp, g)
+  }
+  return [...groups.values()]
 }
 
 /* ---------------------------------- ה-API ---------------------------------- */
@@ -240,11 +273,17 @@ const api: Record<string, any> = {
     const q = (query || '').trim().toLowerCase(); if (!q) return { artists: [], tracks: [] }
     return { artists: artists.filter((a) => a.name.toLowerCase().includes(q)).slice(0, 60), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q) || t.album.toLowerCase().includes(q)).slice(0, 300) }
   },
-  getRadioTracks: async (artistIds: number[], excludeIds: number[], limit = 20) => {
-    const ex = new Set(excludeIds || []), ar = new Set(artistIds || [])
-    let r = shuffled(tracks.filter((t) => ar.has(t.artist_id) && !ex.has(t.id))).slice(0, limit)
-    if (r.length < limit) r = r.concat(shuffled(tracks.filter((t) => !ex.has(t.id) && !r.some((x) => x.id === t.id))).slice(0, limit - r.length))
-    return r
+  // גיבוי כשאין שיר מנותח: אקראי, אמן אחד לכל היותר במקבץ, ובלי האמנים שכרגע בתור
+  getRadioTracks: async (avoidArtistIds: number[], excludeIds: number[], limit = 20) => {
+    const ex = new Set(excludeIds || []), avoid = new Set(avoidArtistIds || [])
+    const rows = shuffled(tracks.filter((t) => !ex.has(t.id)))
+    const picked: Track[] = [], seen = new Set<number>()
+    for (const pass of [0, 1]) {
+      for (const t of rows) { if (picked.length >= limit) break; if (seen.has(t.artist_id) || (pass === 0 && avoid.has(t.artist_id))) continue; seen.add(t.artist_id); picked.push(t) }
+      if (picked.length >= limit) break
+      seen.clear(); for (const t of picked) seen.add(t.artist_id)
+    }
+    return picked
   },
 
   findDuplicateArtists: async () => [], markArtistsDifferent: async () => true,
@@ -299,6 +338,9 @@ const api: Record<string, any> = {
   recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId) }),
   recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const arr = kind === 'track' ? st.disT : st.disA; const i = arr.indexOf(id); if (i >= 0) arr.splice(i, 1); else arr.push(id); save(); return i < 0 },
   recRadio: radio,
+  recGetStyles: async () => stylesList(),
+  recSetArtistStyle: async (artistId: number, name: string | null) => { const n = (name || '').trim(); if (n) st.styles[artistId] = n; else delete st.styles[artistId]; save(); return stylesList() },
+  recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
   recGetRadioOpts: async () => ({ ...st.radio }),
   recSetRadioOpts: async (o: any) => {
     const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100] }
@@ -317,9 +359,10 @@ export async function installAndroidApi() {
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
-    setPlaying: (on: boolean, title?: string, artist?: string) => Native.setPlaying({ on, title, artist }).catch(() => {}),
+    setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string) => Native.setPlaying({ on, playing, title, artist }).catch(() => {}),
     minimize: () => CapApp.minimizeApp(),
   }
+  Native.addListener?.('media', (e) => window.dispatchEvent(new CustomEvent('kauto-media', { detail: e.action })))
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
 }

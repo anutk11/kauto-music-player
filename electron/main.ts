@@ -332,6 +332,9 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
   ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20))
+  ipcMain.handle('rec-get-styles', () => scanner.getStyles())
+  ipcMain.handle('rec-set-artist-style', (_e, artistId: number, name: string | null) => scanner.setArtistStyle(artistId, name))
+  ipcMain.handle('rec-artist-style', (_e, artistId: number) => scanner.styleOfArtist(artistId))
   ipcMain.handle('rec-get-radio-opts', () => scanner.getRadioOpts())
   ipcMain.handle('rec-set-radio-opts', (_e, o: any) => scanner.setRadioOpts(o || {}))
   ipcMain.handle('rec-export', async (_e, half: boolean) => {
@@ -685,23 +688,21 @@ app.whenReady().then(() => {
     return { artists, tracks }
   })
 
-  // תור חכם: כשהתור נגמר ממשיכים עם שירים אקראיים מאותם אמנים (ואז משאר הספרייה)
-  ipcMain.handle('get-radio-tracks', (_e, artistIds: number[], excludeIds: number[], limit: number = 20) => {
-    const exclude = new Set(excludeIds || [])
-    let result: any[] = []
-    if (artistIds && artistIds.length) {
-      const ph = artistIds.map(() => '?').join(',')
-      result = (db.prepare(`${TRACK_SELECT} WHERE t.artist_id IN (${ph}) ORDER BY RANDOM() LIMIT 400`).all(...artistIds) as any[]).filter(
-        (t) => !exclude.has(t.id),
-      )
+  // גיבוי כשאין שיר מנותח להסתמך עליו: שירים אקראיים, אמן אחד לכל היותר בכל מקבץ, ובלי האמנים שנמצאים עכשיו בתור (אותו אמן לא חוזר ברצף)
+  ipcMain.handle('get-radio-tracks', (_e, avoidArtistIds: number[], excludeIds: number[], limit: number = 20) => {
+    const exclude = new Set(excludeIds || []), avoid = new Set(avoidArtistIds || [])
+    const rows = (db.prepare(`${TRACK_SELECT} ORDER BY RANDOM() LIMIT 1500`).all() as any[]).filter((t) => !exclude.has(t.id))
+    const picked: any[] = [], seen = new Set<number>()
+    for (const pass of [0, 1]) { // מעבר 0: רק אמנים שלא בתור. מעבר 1 (אם חסר): גם הם, עדיין אחד לאמן
+      for (const t of rows) {
+        if (picked.length >= limit) break
+        if (seen.has(t.artist_id) || (pass === 0 && avoid.has(t.artist_id))) continue
+        seen.add(t.artist_id); picked.push(t)
+      }
+      if (picked.length >= limit) break
+      seen.clear(); for (const t of picked) seen.add(t.artist_id)
     }
-    if (result.length < limit) {
-      const more = (db.prepare(`${TRACK_SELECT} ORDER BY RANDOM() LIMIT 400`).all() as any[]).filter(
-        (t) => !exclude.has(t.id) && !result.some((r) => r.id === t.id),
-      )
-      result = result.concat(more)
-    }
-    return result.slice(0, limit)
+    return picked
   })
 
   /* ---------------------- זיהוי חכם: אמנים דומים ומיזוג ---------------------- */
