@@ -354,7 +354,7 @@ const api: Record<string, any> = {
     save(); return { ...st.radio }
   },
   recSummary: async () => null, recStart: async () => null, recStop: async () => null, recScanOne: async () => null, recSkippedLong: async () => [], recErrors: async () => [],
-  recSetMaxSeconds: async () => null, recNeighbors: async () => ({ error: 'לא זמין בטלפון' }), recFind: async () => [], recSetWeights: async () => null, recSmoke: async () => null, recExport: async () => null,
+  recSetMaxSeconds: async () => null, recNeighbors: async () => ({ error: 'לא זמין בטלפון' }), recFind: async () => [], recDiagnose: async () => ({ error: 'לא זמין בטלפון' }), recSetWeights: async () => null, recSmoke: async () => null, recExport: async () => null,
 }
 
 export async function installAndroidApi() {

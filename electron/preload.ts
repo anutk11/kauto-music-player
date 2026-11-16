@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   recErrors: () => ipcRenderer.invoke('rec-errors'),
   recSetMaxSeconds: (s: number) => ipcRenderer.invoke('rec-set-max-seconds', s),
   recNeighbors: (trackId: number) => ipcRenderer.invoke('rec-neighbors', trackId),
+  recDiagnose: (trackId: number) => ipcRenderer.invoke('rec-diagnose', trackId),
   recFind: (q: string) => ipcRenderer.invoke('rec-find', q),
   recSetWeights: (w: any) => ipcRenderer.invoke('rec-set-weights', w),
   recToggleDislike: (kind: 'track' | 'artist', id: number) => ipcRenderer.invoke('rec-toggle-dislike', kind, id),

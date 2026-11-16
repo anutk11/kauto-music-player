@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import DISCOGS_LABELS from './discogs-labels.json'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
 import { kmeansSpherical, chooseK, clusterPenalty } from './cluster'
@@ -68,7 +69,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   function styleLabels(): string[] {
     if (labels) return labels
     const m = findModel()
-    try { labels = JSON.parse(fs.readFileSync(path.join(path.dirname(m || ''), 'effnet.json'), 'utf8')).classes } catch { labels = [] }
+    try { labels = JSON.parse(fs.readFileSync(path.join(path.dirname(m || ''), 'effnet.json'), 'utf8')).classes } catch { labels = null }
+    if (!labels || labels.length !== 400) labels = DISCOGS_LABELS as string[] // תוויות מובנות: הקובץ effnet.json לא חייב להיות ליד המודל
     return labels!
   }
   /** סגנונות מובילים של שיר, מתוך ה-activations השמורים: [{name, p}] */
@@ -332,6 +334,54 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       }),
     }
   }
+
+  /** אבחון: ארבע רשימות שכנים לאותו שיר, כדי להבין מה גורם להתאמות שגויות.
+   *  גולמי = קוסינוס על הווקטור; ממורכז = אחרי חיסור ממוצע הספרייה; סגנונות = קוסינוס על 400 הפעילויות של דיסקוגס; מלא = הציון הסופי עם הקנסות. */
+  function diagnose(trackId: number, k = 10) {
+    const ix = loadIndex(), n = ix.ids.length
+    const qi = ix.ids.indexOf(trackId)
+    if (qi < 0) return { error: 'השיר הזה עוד לא נותח' }
+    const D = EMB_DIMS
+    const m = new Float32Array(D)
+    for (let i = 0; i < n; i++) { const o = i * D; for (let d = 0; d < D; d++) m[d] += ix.vecs[o + d] }
+    for (let d = 0; d < D; d++) m[d] /= n
+    const mm = dot(m, m)
+    const row = (i: number) => ix.vecs.subarray(i * D, (i + 1) * D)
+    const q = row(qi), qm = dot(q, m), qn = Math.sqrt(Math.max(1e-9, 1 - 2 * qm + mm))
+    const raw = new Float32Array(n), cen = new Float32Array(n)
+    for (let i = 0; i < n; i++) {
+      const x = row(i), xq = dot(x, q), xm = dot(x, m)
+      raw[i] = xq
+      cen[i] = (xq - xm - qm + mm) / (Math.sqrt(Math.max(1e-9, 1 - 2 * xm + mm)) * qn)
+    }
+    // קוסינוס על הפעילויות (400 תוויות)
+    const act = new Float32Array(n).fill(-1)
+    const pos = new Map<number, number>(); ix.ids.forEach((id, i) => pos.set(id, i))
+    const norm = (a: Float32Array) => { let s2 = 0; for (let i = 0; i < a.length; i++) s2 += a[i] * a[i]; return Math.sqrt(s2) || 1 }
+    let qa: Float32Array | null = null, qan = 1
+    const acts: { i: number; a: Float32Array }[] = []
+    for (const r of db.prepare("SELECT track_id, activations FROM track_analysis WHERE status = 'done' AND algo_version = ?").iterate(ALGO_VERSION) as Iterable<any>) {
+      const i = pos.get(r.track_id); if (i === undefined || !r.activations) continue
+      const a = bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength))
+      if (i === qi) { qa = a; qan = norm(a) }
+      acts.push({ i, a })
+    }
+    if (qa) for (const { i, a } of acts) { let s2 = 0; for (let d = 0; d < a.length; d++) s2 += a[d] * qa[d]; act[i] = s2 / (norm(a) * qan) }
+    const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1
+    const qTrack = trackRow(trackId)
+    const top = (arr: Float32Array) => {
+      const idx: number[] = []
+      for (let i = 0; i < n; i++) if (i !== qi && raw[i] < DUP) idx.push(i) // עותקים זהים מוסתרים
+      idx.sort((a, b) => arr[b] - arr[a])
+      return idx.slice(0, k).map((i) => {
+        const id = ix.ids[i], t = trackRow(id)
+        return { track: t, cluster: cl?.ofTrack.get(id) ?? -1, sameCluster: qCl >= 0 && cl?.ofTrack.get(id) === qCl, sameArtist: t?.artist_id != null && t.artist_id === qTrack?.artist_id,
+          raw: Math.round(raw[i] * 1000) / 1000, centered: Math.round(cen[i] * 1000) / 1000, acts: act[i] < -0.5 ? null : Math.round(act[i] * 1000) / 1000 }
+      })
+    }
+    const full = (neighbors(trackId, k) as any).neighbors?.map((x: any) => ({ track: x.track, cluster: x.cluster, sameCluster: qCl >= 0 && x.cluster === qCl, sameArtist: x.sameArtist, raw: x.rawScore, centered: Math.round(cen[ix.ids.indexOf(x.track.id)] * 1000) / 1000, acts: null, final: x.score })) || []
+    return { query: { track: qTrack, cluster: qCl }, analyzedCount: n, lists: { raw: top(raw), centered: top(cen), acts: qa ? top(act) : [], full } }
+  }
   /** חיפוש בין שירים שנותחו (ריק = 10 אקראיים) */
   function findAnalyzed(query: string) {
     const q = `%${(query || '').trim()}%`
@@ -482,7 +532,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

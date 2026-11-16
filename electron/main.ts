@@ -325,6 +325,7 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-errors', () => scanner.listErrors())
   ipcMain.handle('rec-set-max-seconds', (_e, s: number) => scanner.setMaxSeconds(s))
   ipcMain.handle('rec-neighbors', (_e, trackId: number) => scanner.neighbors(trackId, 5))
+  ipcMain.handle('rec-diagnose', (_e, trackId: number) => scanner.diagnose(trackId, 10))
   ipcMain.handle('rec-find', (_e, q: string) => scanner.findAnalyzed(q))
   ipcMain.handle('rec-get-weights', () => scanner.getWeights())
   ipcMain.handle('rec-set-weights', (_e, w: any) => scanner.setWeights(w))

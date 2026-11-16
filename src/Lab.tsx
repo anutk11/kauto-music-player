@@ -28,6 +28,10 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
   const find = async (text: string) => setFound(await api().recFind(text));
   const [selId, setSelId] = useState<number | null>(null);
   const showNeighbors = async (t: any) => { setSelId(t.id); setNb(await api().recNeighbors(t.id)); };
+  const [dg, setDg] = useState<any>(null);
+  const [dgBusy, setDgBusy] = useState(false);
+  const runDiag = async () => { if (selId == null) return; setDgBusy(true); try { setDg(await api().recDiagnose(selId)); } finally { setDgBusy(false); } };
+  useEffect(() => { setDg(null); }, [selId]);
   const setW = async (key: string, v: number) => { await api().recSetWeights({ [key]: v }); if (selId != null) setNb(await api().recNeighbors(selId)); };
 
   const refresh = async () => {
@@ -123,6 +127,29 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
               <div className="text-[11px] text-[#b3b3b3] pr-14" dir="ltr">{n.styles.map((s: any) => s.name).join('  ·  ')}{n.shared.length ? `   | משותף: ${n.shared.join(', ')}` : ''}</div>
             </div>
           ))}
+          <div className="mt-3 pt-3 border-t border-white/10">
+            <button onClick={runDiag} disabled={dgBusy} className="text-xs underline text-[#1ed760] disabled:opacity-40">{dgBusy ? 'מחשב...' : 'אבחון: השוואת שיטות דמיון לשיר הזה'}</button>
+            {dg?.error && <div className="text-xs text-[#ffb35c] mt-1">{dg.error}</div>}
+            {dg?.lists && (
+              <div className="mt-3 space-y-4">
+                <div className="text-[11px] text-[#b3b3b3]">קבוצה של השיר הנבחר: <b className="text-white">{dg.query.cluster}</b>. ליד כל שכן: קבוצה, ואז ציון גולמי / ממורכז / סגנונות. "=" פירושו אותה קבוצה.</div>
+                {([['raw', 'גולמי (קוסינוס על הווקטור)'], ['centered', 'ממורכז (אחרי חיסור ממוצע הספרייה)'], ['acts', 'לפי 400 הסגנונות של דיסקוגס'], ['full', 'ציון מלא עם קנסות (מה שמוצג למעלה)']] as [string, string][]).map(([key, label]) => (
+                  <div key={key}>
+                    <div className="text-xs font-bold mb-1">{label}</div>
+                    {(dg.lists[key] || []).length === 0 && <div className="text-[11px] text-[#b3b3b3]">אין נתונים.</div>}
+                    {(dg.lists[key] || []).map((n: any, i: number) => (
+                      <div key={n.track.id} className="flex items-center gap-2 text-[11px] py-0.5">
+                        <span className="w-5 text-[#b3b3b3]" dir="ltr">{i + 1}</span>
+                        <span className="flex-1 truncate cursor-pointer hover:underline" onClick={() => onPlay(n.track)}>{n.track.title}<span className="text-[#b3b3b3]"> · {n.track.artist_name || ''}</span></span>
+                        <span className={n.sameCluster ? 'text-[#1ed760]' : 'text-[#ffb35c]'} dir="ltr">{n.sameCluster ? '=' : ''}{n.cluster}</span>
+                        <span className="text-[#b3b3b3] w-36 text-left" dir="ltr">{n.raw.toFixed(3)} / {n.centered.toFixed(3)} / {n.acts == null ? '-' : n.acts.toFixed(3)}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
