@@ -393,7 +393,8 @@ export default function App() {
     if (!man || !vec) { setImportMsg('צריך לבחור את שני הקבצים יחד: manifest.json ו-vectors.bin'); return; }
     setImportBusy(true); setImportMsg('מתחיל...');
     try {
-      const r = await K.importAnalysis(man, vec, setImportMsg);
+      const acts = list.find((f) => /acts\.bin$/i.test(f.name));
+      const r = await K.importAnalysis(man, vec, setImportMsg, acts);
       setImportMsg(`הושלם: ${r.byFp + r.byName} מתוך ${r.total} שירים בטלפון הותאמו (${r.byFp} לפי טביעת אצבע, ${r.byName} לפי שם). ${r.unmatched} בלי התאמה.`);
     } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); }
     setImportBusy(false);
@@ -442,7 +443,7 @@ export default function App() {
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
   const [smartOpen, setSmartOpen] = useState(false);
-  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number } | null>(null);
+  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number } | null>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recGetRadioOpts().then(setSmartOpts).catch(() => {}); }, [smartOpen]);
   const saveSmart = async (patch: any) => { setSmartOpts((o) => (o ? { ...o, ...patch } : o)); setSmartOpts(await (window as any).electronAPI.recSetRadioOpts(patch)); };
   const [showQueue, setShowQueue] = useState(false);
@@ -1870,7 +1871,7 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => !importBusy && setImportOpen(false)}>
           <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[420px] p-6 shadow-2xl">
             <div className="font-black text-xl mb-1">ייבוא ניתוח מהמחשב</div>
-            <div className="text-sm text-[#b3b3b3] mb-4">העתק לטלפון את תיקיית kauto-analysis (מהמעבדה במחשב, "ייצוא לאפליקציית האנדרואיד") ובחר ממנה את שני הקבצים: manifest.json ו-vectors.bin</div>
+            <div className="text-sm text-[#b3b3b3] mb-4">העתק לטלפון את תיקיית kauto-analysis (מהמעבדה במחשב, "ייצוא לאפליקציית האנדרואיד") ובחר ממנה את הקבצים יחד: manifest.json, vectors.bin ו-acts.bin</div>
             {importInfo && <div className="text-xs text-[#b3b3b3] mb-4 bg-[#1f1f1f] rounded-lg p-3">מיובא כעת: {importInfo.matched} שירים מותאמים מתוך {importInfo.count} בייצוא</div>}
             <label className={`inline-block bg-white text-black font-bold px-6 py-2 rounded-full ${importBusy ? 'opacity-50' : 'cursor-pointer hover:scale-105'} transition`}>
               {importBusy ? 'מייבא...' : 'בחר קבצים'}
@@ -1898,6 +1899,11 @@ export default function App() {
                   <div className="flex justify-between mb-1"><span>קפדנות סגנון</span><b dir="ltr">{(smartOpts.clusterPenalty ?? 0.06).toFixed(2)}</b></div>
                   <input type="range" min={0} max={0.2} step={0.01} value={smartOpts.clusterPenalty ?? 0.06} onChange={(e) => saveSmart({ clusterPenalty: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
                   <div className="text-xs text-[#b3b3b3] mt-1">מוריד שירים מסגנון רחוק ממה שמתנגן. 0 = כבוי</div>
+                </label>
+                <label className="block">
+                  <div className="flex justify-between mb-1"><span>משקל סגנונות (Discogs)</span><b dir="ltr">{(smartOpts.actWeight ?? 0.3).toFixed(2)}</b></div>
+                  <input type="range" min={0} max={0.8} step={0.05} value={smartOpts.actWeight ?? 0.3} onChange={(e) => saveSmart({ actWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                  <div className="text-xs text-[#b3b3b3] mt-1">כמה להסתמך על זיהוי הסגנון (ז'אנר) לעומת הצליל הכללי. 0 = צליל בלבד</div>
                 </label>
                 <div>
                   <div className="mb-1">מקסימום שירים לאמן בתוך חלון</div>

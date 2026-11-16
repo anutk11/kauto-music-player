@@ -113,6 +113,9 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
               </label>
             ))}
           </div>
+          <label className="block mb-3 text-[11px] text-[#b3b3b3]">משקל סגנונות (Discogs) בציון: <b className="text-white">{(nb.actWeight ?? 0).toFixed(2)}</b> (0 = וקטור בלבד)
+            <input type="range" min={0} max={0.8} step={0.05} value={nb.actWeight ?? 0} onChange={async (e) => { await api().recSetRadioOpts({ actWeight: Number(e.target.value) }); if (selId != null) { setNb(await api().recNeighbors(selId)); setDg(null); } }} className="w-full accent-[#1ed760]" />
+          </label>
           {nb.duplicateCount > 0 && <div className="text-[11px] text-[#ffb35c] mb-2">{nb.duplicateCount} עותקים זהים של השיר הזה בספרייה הוסתרו מהרשימה</div>}
           {nb.neighbors.map((n: any, i: number) => (
             <div key={n.track.id} className="py-2 border-t border-white/5">
@@ -132,8 +135,8 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             {dg?.error && <div className="text-xs text-[#ffb35c] mt-1">{dg.error}</div>}
             {dg?.lists && (
               <div className="mt-3 space-y-4">
-                <div className="text-[11px] text-[#b3b3b3]">קבוצה של השיר הנבחר: <b className="text-white">{dg.query.cluster}</b>. ליד כל שכן: קבוצה, ואז ציון גולמי / ממורכז / סגנונות. "=" פירושו אותה קבוצה.</div>
-                {([['raw', 'גולמי (קוסינוס על הווקטור)'], ['centered', 'ממורכז (אחרי חיסור ממוצע הספרייה)'], ['acts', 'לפי 400 הסגנונות של דיסקוגס'], ['full', 'ציון מלא עם קנסות (מה שמוצג למעלה)']] as [string, string][]).map(([key, label]) => (
+                <div className="text-[11px] text-[#b3b3b3]">קבוצה של השיר הנבחר: <b className="text-white">{dg.query.cluster}</b>. ליד כל שכן: קבוצה, ואז ציון וקטור / סגנונות / משולב. "=" פירושו אותה קבוצה.</div>
+                {([['vec', 'הווקטור לבד'], ['acts', 'לפי 400 הסגנונות של דיסקוגס לבד'], ['mix', 'משולב (המשקל שנבחר, בלי קנסות)'], ['full', 'ציון מלא עם קנסות (מה שמוצג למעלה)']] as [string, string][]).map(([key, label]) => (
                   <div key={key}>
                     <div className="text-xs font-bold mb-1">{label}</div>
                     {(dg.lists[key] || []).length === 0 && <div className="text-[11px] text-[#b3b3b3]">אין נתונים.</div>}
@@ -142,7 +145,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
                         <span className="w-5 text-[#b3b3b3]" dir="ltr">{i + 1}</span>
                         <span className="flex-1 truncate cursor-pointer hover:underline" onClick={() => onPlay(n.track)}>{n.track.title}<span className="text-[#b3b3b3]"> · {n.track.artist_name || ''}</span></span>
                         <span className={n.sameCluster ? 'text-[#1ed760]' : 'text-[#ffb35c]'} dir="ltr">{n.sameCluster ? '=' : ''}{n.cluster}</span>
-                        <span className="text-[#b3b3b3] w-36 text-left" dir="ltr">{n.raw.toFixed(3)} / {n.centered.toFixed(3)} / {n.acts == null ? '-' : n.acts.toFixed(3)}</span>
+                        <span className="text-[#b3b3b3] w-36 text-left" dir="ltr">{n.vec.toFixed(3)} / {n.acts == null ? '-' : n.acts.toFixed(3)} / {n.mix.toFixed(3)}</span>
                       </div>
                     ))}
                   </div>

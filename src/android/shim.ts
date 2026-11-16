@@ -5,6 +5,7 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
+import { buildCombined } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { f16ToF32 } from '../../electron/rec/core'
 import { clusterPenalty } from '../../electron/rec/cluster'
@@ -33,14 +34,14 @@ interface State {
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]             // "פחות אהוב"
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
-  radio: Pick<RadioOpts, 'minScore' | 'maxPerArtist' | 'windowSize' | 'clusterPenalty'>
+  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight">
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
   nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
-  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty }, vec: null,
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight }, vec: null,
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
@@ -124,7 +125,7 @@ const DIMS = 1280
 let LUT: Float32Array | null = null
 const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
 
-interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array; cluster: Int16Array }
+interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array; cluster: Int16Array; ac: Float32Array | null; k: number }
 let index: Index | null = null
 let indexLoading: Promise<Index | null> | null = null
 async function getIndex(): Promise<Index | null> {
@@ -132,26 +133,40 @@ async function getIndex(): Promise<Index | null> {
   if (!st.vec) return null
   if (!indexLoading) indexLoading = (async () => {
     const rec = await idbGet('vectors'); if (!rec) return null
-    const half = rec.dtype === 'f16'
+    const half = rec.dtype === 'f16'; const L2 = lut()
     const src16 = half ? new Uint16Array(rec.buf) : null, src32 = half ? null : new Float32Array(rec.buf)
     const ids: number[] = [], rows: number[] = []
     for (const [tid, row] of Object.entries(st.vec!.rowOf)) { if (byId.has(Number(tid))) { ids.push(Number(tid)); rows.push(row) } }
+    const arec = await idbGet('acts'), ahalf = arec?.dtype === 'f16'
+    const a16 = arec && ahalf ? new Uint16Array(arec.buf) : null, a32 = arec && !ahalf ? new Float32Array(arec.buf) : null
+    const ac = arec ? new Float32Array(ids.length * 400) : null
     const vecs = new Float32Array(ids.length * DIMS), excl = new Uint8Array(ids.length), cluster = new Int16Array(ids.length).fill(-1), L = half ? lut() : null
     rows.forEach((row, i) => {
       const o = i * DIMS, s = row * DIMS
       if (half) for (let d = 0; d < DIMS; d++) vecs[o + d] = L![src16![s + d]]
       else vecs.set(src32!.subarray(s, s + DIMS), o)
       excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
+      if (ac) { const so = row * 400; if (a16) for (let d = 0; d < 400; d++) ac[i * 400 + d] = L2![a16[so + d]]; else ac.set(a32!.subarray(so, so + 400), i * 400) }
     })
-    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster }
+    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k: arec?.k ?? 0 }
     return index
   })()
   return indexLoading
 }
 
-const dotv = (a: Float32Array, ao: number, b: Float32Array, bo: number) => { let s = 0; for (let d = 0; d < DIMS; d++) s += a[ao + d] * b[bo + d]; return s }
+const dotv = (a: Float32Array, ao: number, b: Float32Array, bo: number, n = DIMS) => { let s = 0; for (let d = 0; d < n; d++) s += a[ao + d] * b[bo + d]; return s }
+let combined: { ix: Index; key: string; vecs: Float32Array; dims: number } | null = null
+/** הווקטורים המשולבים עם סגנונות דיסקוגס לפי המשקל (אם יובא acts.bin); אחרת הווקטור לבד */
+function simIndex(ix: Index, w: number): { vecs: Float32Array; dims: number } {
+  if (!ix.ac || !ix.k || w <= 0) return { vecs: ix.vecs, dims: DIMS }
+  const key = w.toFixed(3)
+  if (combined && combined.ix === ix && combined.key === key) return combined
+  const c = buildCombined(ix.vecs, DIMS, ix.ac, ix.ids.length, w, ix.k)
+  combined = { ix, key, vecs: c.vecs, dims: c.dims }
+  return combined
+}
 
-async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m: string) => void) {
+async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m: string) => void, actsFile?: File) {
   onStep('קורא קבצים...')
   const man = JSON.parse(await manifestFile.text())
   if (man.format !== 'kauto-analysis' || man.dims !== DIMS) throw new Error('קובץ manifest לא תקין')
@@ -188,6 +203,11 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   // קבוצות סגנון שסומנו במחשב: מועתקות לאמנים בטלפון (בלי לדרוס סימון שנעשה כאן)
   for (const t of tracks) { const row = rowOf[t.id]; const g = row !== undefined ? mt[row].styleGroup : null; if (g && st.styles[t.artist_id] === undefined) st.styles[t.artist_id] = g }
   onStep('שומר...')
+  if (actsFile && man.acts) {
+    const abuf = await actsFile.arrayBuffer()
+    if (abuf.byteLength !== man.count * 400 * bpv) throw new Error('גודל acts.bin לא תואם ל-manifest')
+    await idbSet('acts', { buf: abuf, dtype: man.dtype, k: man.acts.k ?? 0 })
+  } else await idbSet('acts', null)
   await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))), cluster: Int16Array.from(mt.map((t) => t.cluster ?? -1)) })
   st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf, clusterCos: man.clusterCos ?? null }
   index = null; indexLoading = null
@@ -222,13 +242,14 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   if (!seedIdx.length) return { tracks: [], seeds: [] }
   seedIds = usable
   const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
-  const q = new Float32Array(DIMS)
-  for (const si of seedIdx) for (let d = 0; d < DIMS; d++) q[d] += ix.vecs[si * DIMS + d]
-  let nn = 0; for (let d = 0; d < DIMS; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
-  for (let d = 0; d < DIMS; d++) q[d] /= nn
+  const sv = simIndex(ix, opts.actWeight), SD = sv.dims
+  const q = new Float32Array(SD)
+  for (const si of seedIdx) for (let d = 0; d < SD; d++) q[d] += sv.vecs[si * SD + d]
+  let nn = 0; for (let d = 0; d < SD; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
+  for (let d = 0; d < SD; d++) q[d] /= nn
   const skip = new Set<number>([...excludeIds, ...historyIds])
   const sims: { i: number; s: number }[] = []
-  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i])) continue; sims.push({ i, s: dotv(q, 0, ix.vecs, i * DIMS) }) }
+  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i])) continue; sims.push({ i, s: dotv(q, 0, sv.vecs, i * SD, SD) }) }
   sims.sort((a, b) => b.s - a.s)
   const disT = new Set(st.disT), disA = new Set(st.disA)
   const seedArtists = new Set(seedIds.map((id) => byId.get(id)?.artist_id))
@@ -242,7 +263,7 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
     return { idx: i, artistId: a, score: s - cp - (seedArtists.has(a) ? W.sameArtist : 0) - (disT.has(t.id) ? W.dislikeTrack : 0) - (disA.has(a) ? W.dislikeArtist : 0) }
   })
   const hist = historyIds.map((id) => byId.get(id)?.artist_id ?? null)
-  const { picked } = buildRadioAdaptive(ix.vecs, DIMS, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+  const { picked } = buildRadioAdaptive(sv.vecs, SD, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
   return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable }
 }
 
@@ -349,7 +370,7 @@ const api: Record<string, any> = {
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
   recGetRadioOpts: async () => ({ ...st.radio }),
   recSetRadioOpts: async (o: any) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8] }
     for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
     save(); return { ...st.radio }
   },

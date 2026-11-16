@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import { prepareActs, calibrate, buildCombined, ACT_DIMS_N } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
@@ -57,14 +58,28 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
   /* ----------------- שכנים (בדיקת איכות במעבדה) ----------------- */
   // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
-  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array } | null = null
+  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number } | null = null
   let labels: string[] | null = null
+  let combined: { key: string; ix: any; vecs: Float32Array; dims: number } | null = null
   function loadIndex() {
     if (index) return index
-    const rows: any[] = db.prepare("SELECT track_id, vector, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?").all(ALGO_VERSION)
-    const vecs = new Float32Array(rows.length * EMB_DIMS), ids: number[] = [], excl = new Uint8Array(rows.length)
-    rows.forEach((r, i) => { vecs.set(bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), i * EMB_DIMS); ids.push(r.track_id); excl[i] = r.exclude_radio ? 1 : 0 })
-    return (index = { ids, vecs, excl })
+    const rows: any[] = db.prepare("SELECT track_id, vector, activations, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?").all(ALGO_VERSION)
+    const n = rows.length
+    const vecs = new Float32Array(n * EMB_DIMS), ids: number[] = [], excl = new Uint8Array(n), rawAct = new Float32Array(n * ACT_DIMS_N), hasAct = new Uint8Array(n)
+    rows.forEach((r, i) => {
+      vecs.set(bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), i * EMB_DIMS); ids.push(r.track_id); excl[i] = r.exclude_radio ? 1 : 0
+      if (r.activations && r.activations.byteLength === ACT_DIMS_N * 4) { rawAct.set(bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength)), i * ACT_DIMS_N); hasAct[i] = 1 }
+    })
+    const ac = prepareActs(rawAct, n, hasAct)
+    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct) })
+  }
+  /** הווקטורים לשימוש התור החכם וההתאמות: משולבים עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד) */
+  function simIndex() {
+    const ix = loadIndex(), w = getActWeight()
+    const key = w.toFixed(3)
+    if (combined && combined.ix === ix && combined.key === key) return combined
+    const c = buildCombined(ix.vecs, EMB_DIMS, ix.ac, ix.ids.length, w, ix.k)
+    return (combined = { key, ix, vecs: c.vecs, dims: c.dims })
   }
   function styleLabels(): string[] {
     if (labels) return labels
@@ -126,27 +141,34 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       const full = (i: number) => bytesToF32(new Uint8Array(rows[i].vector.buffer, rows[i].vector.byteOffset, rows[i].vector.byteLength))
       for (let k = 0; k < 2000; k++) { const a = Math.floor(Math.random() * rows.length), b = Math.floor(Math.random() * rows.length); maxErr = Math.max(maxErr, Math.abs(dot(full(a), full(b)) - dot(rd(a), rd(b)))) }
     }
+    // סגנונות דיסקוגס (400 פעילויות אחרי הכנה: שורש, מרכוז, נרמול), באותו סדר שורות; שורה בלי פעילויות = אפסים
+    const ixa = loadIndex(), posA = new Map<number, number>(ixa.ids.map((id, i) => [id, i]))
+    const abuf = Buffer.alloc(rows.length * ACT_DIMS_N * bpv)
+    const hasAct = rows.map((r) => { const i = posA.get(r.track_id); return i !== undefined && ixa.hasAct[i] === 1 })
+    rows.forEach((r, ri) => { const i = posA.get(r.track_id); if (i === undefined || !hasAct[ri]) return; const v = ixa.ac.subarray(i * ACT_DIMS_N, (i + 1) * ACT_DIMS_N); abuf.set(half ? f32ToF16Bytes(v) : f32ToBytes(v), ri * ACT_DIMS_N * bpv) })
     const manifest = {
-      format: 'kauto-analysis', version: 1, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
-      tracks: rows.map((r) => ({ fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 })),
+      format: 'kauto-analysis', version: 1, acts: { file: 'acts.bin', dims: ACT_DIMS_N, k: ixa.k }, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
+      tracks: rows.map((r, ri) => ({ hasAct: hasAct[ri], fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 })),
       clusterCos: cl ? cl.cos : null,
     }
     await fs.promises.mkdir(dir, { recursive: true })
     await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
+    await fs.promises.writeFile(path.join(dir, 'acts.bin'), abuf)
     await fs.promises.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
     await fs.promises.writeFile(path.join(dir, 'README.txt'), EXPORT_README)
-    return { count: rows.length, bytes: buf.length, dtype: manifest.dtype, fingerprintsComputed: computed, withoutFingerprint: rows.filter((r) => !r.fingerprint).length, maxCosineError: half ? maxErr : 0 }
+    return { count: rows.length, bytes: buf.length + abuf.length, dtype: manifest.dtype, fingerprintsComputed: computed, withoutFingerprint: rows.filter((r) => !r.fingerprint).length, maxCosineError: half ? maxErr : 0 }
   }
 
   /* ----------------- תור חכם ----------------- */
-  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty']
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight']
+  const getActWeight = () => getRadioOpts().actWeight
   const getRadioOpts = (): RadioOpts => {
     const o: any = { ...RADIO_DEFAULTS }
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
     return o
   }
   const setRadioOpts = (p: Partial<RadioOpts>) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8] }
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
     return getRadioOpts()
   }
@@ -251,17 +273,18 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     if (!seedIdx.length) return { tracks: [], seeds: [] }
     seedIds = usable
     const opts = getRadioOpts(), w = getWeights()
-    // וקטור המקור: ממוצע שירי המקור, מנורמל
-    const q = new Float32Array(EMB_DIMS)
-    for (const si of seedIdx) { const v = ix.vecs.subarray(si * EMB_DIMS, (si + 1) * EMB_DIMS); for (let d = 0; d < EMB_DIMS; d++) q[d] += v[d] }
-    let nn = 0; for (let d = 0; d < EMB_DIMS; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
-    for (let d = 0; d < EMB_DIMS; d++) q[d] /= nn
+    // וקטור המקור: ממוצע שירי המקור, מנורמל (בווקטורים המשולבים עם הסגנונות)
+    const sv = simIndex(), SD = sv.dims
+    const q = new Float32Array(SD)
+    for (const si of seedIdx) { const v = sv.vecs.subarray(si * SD, (si + 1) * SD); for (let d = 0; d < SD; d++) q[d] += v[d] }
+    let nn = 0; for (let d = 0; d < SD; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
+    for (let d = 0; d < SD; d++) q[d] /= nn
 
     const skip = new Set<number>([...excludeIds, ...historyIds])
     const raw: { i: number; s: number }[] = []
     for (let i = 0; i < ix.ids.length; i++) {
       if (ix.excl[i] || skip.has(ix.ids[i])) continue
-      raw.push({ i, s: dot(q, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) })
+      raw.push({ i, s: dot(q, sv.vecs.subarray(i * SD, (i + 1) * SD)) })
     }
     raw.sort((a, b) => b.s - a.s)
     const top = raw.slice(0, 600) // מספיק למאגר מועמדים; השאר רחוקים מהמקור
@@ -289,7 +312,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       return { idx: i, artistId: a, score }
     })
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
-    const { picked } = buildRadioAdaptive(ix.vecs, EMB_DIMS, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+    const { picked } = buildRadioAdaptive(sv.vecs, SD, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
     return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable }
   }
 
@@ -297,9 +320,10 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const ix = loadIndex()
     const qi = ix.ids.indexOf(trackId)
     if (qi < 0) return { error: 'השיר הזה עוד לא נותח' }
-    const q = ix.vecs.subarray(qi * EMB_DIMS, (qi + 1) * EMB_DIMS)
-    const scored: { i: number; s: number }[] = []
-    for (let i = 0; i < ix.ids.length; i++) { if (i !== qi) scored.push({ i, s: dot(q, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) }) }
+    const sv = simIndex(), SD = sv.dims
+    const q = sv.vecs.subarray(qi * SD, (qi + 1) * SD), qe = ix.vecs.subarray(qi * EMB_DIMS, (qi + 1) * EMB_DIMS)
+    const scored: { i: number; s: number; dup: boolean }[] = []
+    for (let i = 0; i < ix.ids.length; i++) { if (i !== qi) scored.push({ i, s: dot(q, sv.vecs.subarray(i * SD, (i + 1) * SD)), dup: dot(qe, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) >= DUP }) }
     scored.sort((a, b) => b.s - a.s)
 
     // מאגר מועמדים לפי דמיון גולמי, ואז מחילים קנסות ומדרגים מחדש: אותו אמן יורד, "פחות אהוב" יורד
@@ -308,8 +332,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const info = db.prepare('SELECT artist_id FROM tracks WHERE id = ?')
     const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1, cPen = getRadioOpts().clusterPenalty
     const head = scored.slice(0, 150)
-    const duplicateCount = head.filter((x) => x.s >= DUP).length // עותקים זהים של אותו שיר בספרייה: לא מוצגים כהתאמה
-    const pool = head.filter((x) => x.s < DUP).map(({ i, s }) => {
+    const duplicateCount = head.filter((x) => x.dup).length // עותקים זהים של אותו שיר בספרייה: לא מוצגים כהתאמה
+    const pool = head.filter((x) => !x.dup).map(({ i, s }) => {
       const id = ix.ids[i]
       const artistId = info.get(id)?.artist_id ?? null
       const sameArtist = artistId != null && artistId === qTrack?.artist_id
@@ -323,7 +347,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const qSet = new Set(qStyles.map((x) => x.name))
     return {
       query: { track: qTrack, styles: qStyles.slice(0, 3), cluster: qCl },
-      analyzedCount: ix.ids.length, weights: w, duplicateCount,
+      analyzedCount: ix.ids.length, weights: w, duplicateCount, actWeight: getActWeight(),
       neighbors: pool.map((c) => {
         const id = ix.ids[c.i], st = topStyles(id, 5)
         return {
@@ -335,52 +359,36 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     }
   }
 
-  /** אבחון: ארבע רשימות שכנים לאותו שיר, כדי להבין מה גורם להתאמות שגויות.
-   *  גולמי = קוסינוס על הווקטור; ממורכז = אחרי חיסור ממוצע הספרייה; סגנונות = קוסינוס על 400 הפעילויות של דיסקוגס; מלא = הציון הסופי עם הקנסות. */
+  /** אבחון: רשימות שכנים לאותו שיר לפי כל אות בנפרד ולפי השילוב, כדי להבין מה גורם להתאמות שגויות.
+   *  וקטור = קוסינוס על הווקטור; סגנונות = קוסינוס על 400 הפעילויות אחרי הכנה (שורש, מרכוז); משולב = מה שבשימוש לפי המשקל שנבחר; מלא = אחרי קנסות. */
   function diagnose(trackId: number, k = 10) {
     const ix = loadIndex(), n = ix.ids.length
     const qi = ix.ids.indexOf(trackId)
     if (qi < 0) return { error: 'השיר הזה עוד לא נותח' }
-    const D = EMB_DIMS
-    const m = new Float32Array(D)
-    for (let i = 0; i < n; i++) { const o = i * D; for (let d = 0; d < D; d++) m[d] += ix.vecs[o + d] }
-    for (let d = 0; d < D; d++) m[d] /= n
-    const mm = dot(m, m)
-    const row = (i: number) => ix.vecs.subarray(i * D, (i + 1) * D)
-    const q = row(qi), qm = dot(q, m), qn = Math.sqrt(Math.max(1e-9, 1 - 2 * qm + mm))
-    const raw = new Float32Array(n), cen = new Float32Array(n)
+    const D = EMB_DIMS, A = ACT_DIMS_N
+    const sv = simIndex(), SD = sv.dims
+    const qv = ix.vecs.subarray(qi * D, (qi + 1) * D), qa = ix.ac.subarray(qi * A, (qi + 1) * A), qs = sv.vecs.subarray(qi * SD, (qi + 1) * SD)
+    const vec = new Float32Array(n), act = new Float32Array(n), mix = new Float32Array(n)
     for (let i = 0; i < n; i++) {
-      const x = row(i), xq = dot(x, q), xm = dot(x, m)
-      raw[i] = xq
-      cen[i] = (xq - xm - qm + mm) / (Math.sqrt(Math.max(1e-9, 1 - 2 * xm + mm)) * qn)
+      vec[i] = dot(qv, ix.vecs.subarray(i * D, (i + 1) * D))
+      act[i] = ix.hasAct[i] && ix.hasAct[qi] ? dot(qa, ix.ac.subarray(i * A, (i + 1) * A)) : -1
+      mix[i] = dot(qs, sv.vecs.subarray(i * SD, (i + 1) * SD))
     }
-    // קוסינוס על הפעילויות (400 תוויות)
-    const act = new Float32Array(n).fill(-1)
-    const pos = new Map<number, number>(); ix.ids.forEach((id, i) => pos.set(id, i))
-    const norm = (a: Float32Array) => { let s2 = 0; for (let i = 0; i < a.length; i++) s2 += a[i] * a[i]; return Math.sqrt(s2) || 1 }
-    let qa: Float32Array | null = null, qan = 1
-    const acts: { i: number; a: Float32Array }[] = []
-    for (const r of db.prepare("SELECT track_id, activations FROM track_analysis WHERE status = 'done' AND algo_version = ?").iterate(ALGO_VERSION) as Iterable<any>) {
-      const i = pos.get(r.track_id); if (i === undefined || !r.activations) continue
-      const a = bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength))
-      if (i === qi) { qa = a; qan = norm(a) }
-      acts.push({ i, a })
-    }
-    if (qa) for (const { i, a } of acts) { let s2 = 0; for (let d = 0; d < a.length; d++) s2 += a[d] * qa[d]; act[i] = s2 / (norm(a) * qan) }
     const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1
     const qTrack = trackRow(trackId)
+    const r3 = (x: number) => Math.round(x * 1000) / 1000
+    const item = (i: number, extra: any = {}) => {
+      const id = ix.ids[i], t = trackRow(id), c = cl?.ofTrack.get(id) ?? -1
+      return { track: t, cluster: c, sameCluster: qCl >= 0 && c === qCl, sameArtist: t?.artist_id != null && t.artist_id === qTrack?.artist_id, vec: r3(vec[i]), acts: act[i] < -0.5 ? null : r3(act[i]), mix: r3(mix[i]), ...extra }
+    }
     const top = (arr: Float32Array) => {
       const idx: number[] = []
-      for (let i = 0; i < n; i++) if (i !== qi && raw[i] < DUP) idx.push(i) // עותקים זהים מוסתרים
+      for (let i = 0; i < n; i++) if (i !== qi && vec[i] < DUP) idx.push(i) // עותקים זהים מוסתרים
       idx.sort((a, b) => arr[b] - arr[a])
-      return idx.slice(0, k).map((i) => {
-        const id = ix.ids[i], t = trackRow(id)
-        return { track: t, cluster: cl?.ofTrack.get(id) ?? -1, sameCluster: qCl >= 0 && cl?.ofTrack.get(id) === qCl, sameArtist: t?.artist_id != null && t.artist_id === qTrack?.artist_id,
-          raw: Math.round(raw[i] * 1000) / 1000, centered: Math.round(cen[i] * 1000) / 1000, acts: act[i] < -0.5 ? null : Math.round(act[i] * 1000) / 1000 }
-      })
+      return idx.slice(0, k).map((i) => item(i))
     }
-    const full = (neighbors(trackId, k) as any).neighbors?.map((x: any) => ({ track: x.track, cluster: x.cluster, sameCluster: qCl >= 0 && x.cluster === qCl, sameArtist: x.sameArtist, raw: x.rawScore, centered: Math.round(cen[ix.ids.indexOf(x.track.id)] * 1000) / 1000, acts: null, final: x.score })) || []
-    return { query: { track: qTrack, cluster: qCl }, analyzedCount: n, lists: { raw: top(raw), centered: top(cen), acts: qa ? top(act) : [], full } }
+    const full = (neighbors(trackId, k) as any).neighbors?.map((x: any) => item(ix.ids.indexOf(x.track.id), { final: x.score })) || []
+    return { query: { track: qTrack, cluster: qCl }, analyzedCount: n, actWeight: getActWeight(), calibration: r3(ix.k), lists: { vec: top(vec), acts: ix.hasAct[qi] ? top(act) : [], mix: top(mix), full } }
   }
   /** חיפוש בין שירים שנותחו (ריק = 10 אקראיים) */
   function findAnalyzed(query: string) {
@@ -545,7 +553,9 @@ const EXPORT_README = `ייצוא ניתוח של Kauto (לאפליקציית ה
 
 קבצים:
   vectors.bin    count שורות; כל שורה = dims מספרים (dtype), little-endian. הווקטורים כבר מנורמלים (אורך 1), לכן דמיון = מכפלה סקלרית.
-  manifest.json  מטא-דאטה לכל שורה, באותו סדר: { fp, title, artist, album, durationSec, excludeRadio }.
+  manifest.json  מטא-דאטה לכל שורה, באותו סדר: { fp, title, artist, album, durationSec, excludeRadio, hasAct }.
+  acts.bin       (אופציונלי) count שורות של 400 מספרים באותו dtype: סגנונות דיסקוגס אחרי הכנה (שורש, חיסור ממוצע הספרייה, נרמול). manifest.acts.k הוא מקדם הכיול לשילוב:
+                 sim = (1-w)*dot(vec) + w*k*dot(acts) + w*(1-k)   (ראו electron/rec/blend.ts). שורה עם hasAct=false היא אפסים.
 
 טביעת אצבע (fp) של קובץ שמע, להתאמת שיר בין מכשירים גם כששמו שונה:
   "<גודל הקובץ בבתים>-<20 התווים הראשונים של SHA-1 בהקס>"
