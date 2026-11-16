@@ -318,6 +318,7 @@ app.whenReady().then(() => {
   // מנוע ההמלצות (מעבדה): סריקה ברקע בתהליך נפרד
   const scanner = createScanner(db, (ch, data) => win?.webContents.send(ch, data))
   ipcMain.handle('rec-summary', () => scanner.summary())
+  ipcMain.handle('rec-set-auto-scan', (_e, on: boolean) => scanner.setAutoScan(!!on))
   ipcMain.handle('rec-start', (_e, limit: number) => scanner.start(limit || 0))
   ipcMain.handle('rec-stop', () => scanner.stop())
   ipcMain.handle('rec-scan-one', (_e, trackId: number) => scanner.scanOne(trackId))
@@ -330,6 +331,10 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-get-weights', () => scanner.getWeights())
   ipcMain.handle('rec-set-weights', (_e, w: any) => scanner.setWeights(w))
   ipcMain.handle('rec-toggle-dislike', (_e, kind: 'track' | 'artist', id: number) => scanner.toggleDislike(kind, id))
+  ipcMain.handle('rec-toggle-like', (_e, trackId: number) => scanner.toggleLike(trackId))
+  ipcMain.handle('rec-feedback-summary', () => scanner.feedbackSummary())
+  ipcMain.handle('rec-set-act-auto', (_e, on: boolean) => scanner.setActAuto(!!on))
+  ipcMain.handle('rec-reset-feedback', () => scanner.resetFeedback())
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
   ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20))
@@ -497,7 +502,7 @@ app.whenReady().then(() => {
     )
     return { added: files.length, total: all.length, relinked }
   }
-  ipcMain.handle('scan-folder', (event, folderPath: string) => scanFolderImpl(event, folderPath))
+  ipcMain.handle('scan-folder', async (event, folderPath: string) => { const r = await scanFolderImpl(event, folderPath); scanner.maybeAutoScan(r.added); return r })
 
   /* ------------------------------- ריענון ספרייה ------------------------------- */
   // סורק מחדש את כל תיקיות הספרייה: שירים חדשים, קבצים שהוזזו/שונה שמם (טביעת אצבע), קבצים שהתגיות או התמונה שלהם השתנו, וקבצים שנמחקו.
@@ -597,6 +602,7 @@ app.whenReady().then(() => {
     for (const a of db.prepare('SELECT id, image_path FROM artists WHERE image_path IS NOT NULL').all() as any[]) {
       try { await fs.access(a.image_path) } catch { db.prepare('UPDATE artists SET image_path = NULL, image_source = NULL, image_checked = 0 WHERE id = ?').run(a.id) }
     }
+    scanner.maybeAutoScan(stats.added)
     return stats
   })
 

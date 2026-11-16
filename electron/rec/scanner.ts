@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
 import { prepareActs, calibrate, buildCombined, ACT_DIMS_N } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
@@ -111,11 +112,54 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
 
   const isDisliked = (kind: 'track' | 'artist', id: number | null | undefined) => id != null && !!db.prepare('SELECT 1 FROM rec_dislikes WHERE kind = ? AND id = ?').get(kind, id)
   /** סימון/ביטול "פחות אהוב". מחזיר את המצב החדש */
-  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
-    if (isDisliked(kind, id)) { db.prepare('DELETE FROM rec_dislikes WHERE kind = ? AND id = ?').run(kind, id); return false }
-    db.prepare('INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES (?, ?)').run(kind, id); return true
+  /** משוב על שיר שהוצע: נשמר רק אם התור החכם הציע אותו (אז יודעים מה דחף אותו); סימון חדש מחליף את הקודם; null מבטל */
+  function setFeedback(trackId: number, positive: boolean | null) {
+    if (positive === null) { db.prepare('DELETE FROM rec_feedback WHERE track_id = ?').run(trackId); return }
+    const p = db.prepare('SELECT vec_dev, act_dev FROM rec_picks WHERE track_id = ?').get(trackId)
+    if (!p) return
+    db.prepare('INSERT INTO rec_feedback (track_id, positive, vec_dev, act_dev, ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET positive = excluded.positive, ts = excluded.ts')
+      .run(trackId, positive ? 1 : 0, p.vec_dev, p.act_dev, Date.now())
   }
-  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId) })
+  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
+    if (isDisliked(kind, id)) { db.prepare('DELETE FROM rec_dislikes WHERE kind = ? AND id = ?').run(kind, id); if (kind === 'track') setFeedback(id, null); return false }
+    db.prepare('INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES (?, ?)').run(kind, id)
+    if (kind === 'track') { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); setFeedback(id, false) }
+    return true
+  }
+  function toggleLike(trackId: number): boolean {
+    if (db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId)) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(trackId); setFeedback(trackId, null); return false }
+    db.prepare('INSERT OR IGNORE INTO rec_likes (track_id) VALUES (?)').run(trackId)
+    db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(trackId) // לייק מבטל "פחות אהוב" על אותו שיר
+    setFeedback(trackId, true)
+    return true
+  }
+  /** מצב הלמידה: כמה משוב, המשקל הידני, הנלמד, והאפקטיבי בשימוש */
+  function feedbackSummary() {
+    const ev = db.prepare('SELECT positive, vec_dev, act_dev FROM rec_feedback').all() as any[]
+    const likes = (db.prepare('SELECT COUNT(*) n FROM rec_likes').get() as any).n, dislikes = (db.prepare("SELECT COUNT(*) n FROM rec_dislikes WHERE kind = 'track'").get() as any).n
+    const base = getRadioOpts().actWeight, auto = getSetting('act_weight_auto', '1') === '1'
+    const l = learnWeight(base, toEvents(ev), baseShare())
+    return { likes, dislikes, attributed: ev.length, needed: MIN_EVENTS, base, learned: l.learned ? l.weight : null, signal: l.signal, auto, effective: auto && l.learned ? l.weight : base }
+  }
+  const toEvents = (ev: any[]): FeedbackEvent[] => ev.map((e) => ({ positive: !!e.positive, vecDev: e.vec_dev, actDev: e.act_dev }))
+  const baseShare = () => {
+    const r = db.prepare('SELECT AVG(act_dev / (ABS(vec_dev) + ABS(act_dev) + 1e-9)) AS m FROM rec_picks').get() as any
+    return r?.m ?? 0
+  }
+  /** המשקל שבשימוש: הנלמד (אם הלמידה האוטומטית פעילה ויש מספיק משוב), אחרת הידני */
+  function getActWeight(): number {
+    const base = getRadioOpts().actWeight
+    if (getSetting('act_weight_auto', '1') !== '1') return base
+    const ev = db.prepare('SELECT positive, vec_dev, act_dev FROM rec_feedback').all() as any[]
+    if (ev.length < MIN_EVENTS) return base
+    return learnWeight(base, toEvents(ev), baseShare()).weight
+  }
+  const setAutoScan = (on: boolean) => { setSetting('auto_scan_new', on ? '1' : '0'); return summary() }
+  /** נקרא אחרי שנוספו שירים לספרייה: אם האפשרות פעילה, מתחיל לסרוק את החדשים (והלא נסרקו) לבד */
+  function maybeAutoScan(added: number) { if (added > 0 && !running && getSetting('auto_scan_new', '0') === '1') start(0).catch(() => {}) }
+  const setActAuto = (on: boolean) => { setSetting('act_weight_auto', on ? '1' : '0'); return feedbackSummary() }
+  const resetFeedback = () => { db.prepare('DELETE FROM rec_feedback').run(); db.prepare('DELETE FROM rec_picks').run(); return feedbackSummary() }
+  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId), liked: !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId) })
 
   /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
   // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
@@ -161,7 +205,6 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
 
   /* ----------------- תור חכם ----------------- */
   const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight']
-  const getActWeight = () => getRadioOpts().actWeight
   const getRadioOpts = (): RadioOpts => {
     const o: any = { ...RADIO_DEFAULTS }
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
@@ -263,6 +306,26 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     return groupOf
   }
 
+  /** לכל שיר שהתור החכם הציע: כמה הווקטור וכמה הסגנונות העלו אותו מעל המועמד הטיפוסי במאגר (ללמידת המשקל ממשוב) */
+  function recordPicks(ix: ReturnType<typeof loadIndex>, seedIdx: number[], poolIdx: number[], picked: number[], w: number) {
+    if (!picked.length || w <= 0 || !ix.k) return
+    const D = EMB_DIMS, A = ACT_DIMS_N
+    const qe = new Float32Array(D), qa = new Float32Array(A)
+    for (const si of seedIdx) { const v = ix.vecs.subarray(si * D, (si + 1) * D); for (let d = 0; d < D; d++) qe[d] += v[d]; if (ix.hasAct[si]) { const a = ix.ac.subarray(si * A, (si + 1) * A); for (let d = 0; d < A; d++) qa[d] += a[d] } }
+    const nrm = (x: Float32Array) => { let t = 0; for (let d = 0; d < x.length; d++) t += x[d] * x[d]; t = Math.sqrt(t) || 1; for (let d = 0; d < x.length; d++) x[d] /= t }
+    nrm(qe); nrm(qa)
+    const se = (i: number) => dot(qe, ix.vecs.subarray(i * D, (i + 1) * D)), sa = (i: number) => (ix.hasAct[i] ? dot(qa, ix.ac.subarray(i * A, (i + 1) * A)) : 0)
+    let me = 0, ma = 0
+    for (const i of poolIdx) { me += se(i); ma += sa(i) }
+    me /= poolIdx.length; ma /= poolIdx.length
+    const ins = db.prepare('INSERT INTO rec_picks (track_id, vec_dev, act_dev, ts) VALUES (?, ?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET vec_dev = excluded.vec_dev, act_dev = excluded.act_dev, ts = excluded.ts')
+    const now = Date.now()
+    db.transaction(() => {
+      for (const i of picked) ins.run(ix.ids[i], (1 - w) * (se(i) - me), ix.hasAct[i] ? w * ix.k * (sa(i) - ma) : 0, now)
+      db.prepare('DELETE FROM rec_picks WHERE ts < COALESCE((SELECT ts FROM rec_picks ORDER BY ts DESC LIMIT 1 OFFSET 3000), 0)').run()
+    })()
+  }
+
   /** שירים להמשך התור לפי דמיון לשירי המקור. מחזיר [] אם אף שיר מקור לא נותח (הקורא חוזר לשיטה הישנה). */
   function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number) {
     const ix = loadIndex()
@@ -313,6 +376,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     })
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
     const { picked } = buildRadioAdaptive(sv.vecs, SD, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+    recordPicks(ix, seedIdx, top.map((t) => t.i), picked, getActWeight())
     return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable }
   }
 
@@ -520,6 +584,12 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       modelFound: withModel, algoVersion: ALGO_VERSION, maxSeconds: maxSeconds(),
       totalTracks: db.prepare('SELECT COUNT(*) n FROM tracks').get().n,
       done: c('done'), skippedLong: c('skipped_long'), skippedShort: c('skipped_short'), errors: c('error'),
+      pending: {
+        fresh: db.prepare('SELECT COUNT(*) n FROM tracks t LEFT JOIN track_analysis a ON a.track_id = t.id WHERE a.track_id IS NULL').get().n,
+        errors: c('error'),
+        outdated: db.prepare("SELECT COUNT(*) n FROM track_analysis WHERE status = 'done' AND algo_version != ?").get(ALGO_VERSION).n,
+      },
+      autoScan: getSetting('auto_scan_new', '0') === '1',
       excludedFromRadio: db.prepare('SELECT COUNT(*) n FROM track_analysis WHERE exclude_radio = 1').get().n,
       progress: progress(),
     }
@@ -540,7 +610,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

@@ -3,7 +3,7 @@ import Lab from './Lab';
 import {
   Play, Pause, SkipForward, SkipBack, Volume2, Volume1, VolumeX, Home, Search, Library, Plus, Loader2,
   ArrowRight, ListMusic, ImageDown, Shuffle, Repeat, Repeat1, X, Trash2, GripVertical, RefreshCw, Upload,
-  Pencil, Sparkles, Download, Clock, Check, Music, Folder, FolderPlus, Users, ChevronLeft, ChevronDown, Settings, ThumbsDown,
+  Pencil, Sparkles, Download, Clock, Check, Music, Folder, FolderPlus, Users, ChevronLeft, ChevronDown, Settings, ThumbsDown, Heart, MoreVertical,
 } from 'lucide-react';
 
 /* ------------------------------- טיפוסים ------------------------------- */
@@ -21,7 +21,7 @@ declare global {
   interface Window {
     electronAPI: {
       selectFolder: () => Promise<string | null>;
-      scanFolder: (path: string) => Promise<{ added: number; total: number }>;
+      scanFolder: (path: string) => Promise<{ added: number; total: number; inFolder?: number }>;
       refreshLibrary: () => Promise<{ added: number; relinked: number; changed: number; removed: number; offline: number; removalSkipped: boolean }>;
       onScanProgress: (cb: (d: { current: number; total: number; currentFile: string }) => void) => void;
       fetchMissingCovers: (force?: boolean) => Promise<{ total: number; found: number }>;
@@ -450,8 +450,9 @@ export default function App() {
   const [queueTab, setQueueTab] = useState<'queue' | 'history'>('queue');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
 
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; track: Track } | null>(null);
-  const [ctxPrefs, setCtxPrefs] = useState<{ track: boolean; artist: boolean }>({ track: false, artist: false }); // 'פחות אהוב' - למנוע ההמלצות
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; track: Track; uid?: number } | null>(null);
+  const [curLiked, setCurLiked] = useState(false); // לב בנגן: האם השיר המתנגן סומן "אהבתי"
+  const [ctxPrefs, setCtxPrefs] = useState<{ track: boolean; artist: boolean; liked?: boolean }>({ track: false, artist: false }); // 'פחות אהוב' - למנוע ההמלצות
   useEffect(() => {
     if (!contextMenu) return;
     (window as any).electronAPI.recGetPrefs(contextMenu.track.id, contextMenu.track.artist_id ?? null).then(setCtxPrefs).catch(() => {});
@@ -460,6 +461,11 @@ export default function App() {
   const toastTimer = useRef<number | undefined>(undefined);
 
   const curItem: QItem | undefined = queue[idx];
+  const curItemRef = useRef<QItem | undefined>(curItem); curItemRef.current = curItem;
+  useEffect(() => {
+    if (!curItem) { setCurLiked(false); return; }
+    (window as any).electronAPI.recGetPrefs(curItem.track.id, curItem.track.artist_id ?? null).then((p: any) => setCurLiked(!!p?.liked)).catch(() => {});
+  }, [curItem?.track.id]);
   const curTrack = curItem?.track;
   const curArtist = curTrack ? artistsById.get(curTrack.artist_id) : undefined;
 
@@ -533,7 +539,14 @@ export default function App() {
     await refreshDuplicates();
     setIsScanning(false);
     setLibTab('folders');
-    showToast(res.added > 0 ? `נוספו ${res.added} שירים חדשים. אפשר להוריד עכשיו תמונות אמנים` : 'לא נמצאו שירים חדשים בתיקייה');
+    showToast(isAndroid ? ((res.inFolder ?? 0) > 0 ? `הספרייה כוללת עכשיו את התיקייה שבחרת (${res.inFolder} שירים)` : 'לא נמצאו שירים בתיקייה. ייתכן שהיא עדיין לא נסרקה על ידי המכשיר') : res.added > 0 ? `נוספו ${res.added} שירים חדשים. אפשר להוריד עכשיו תמונות אמנים` : 'לא נמצאו שירים חדשים בתיקייה');
+  };
+
+  // אנדרואיד: חזרה לכל המוזיקה במכשיר (במקום תיקיות נבחרות)
+  const showAllDeviceMusic = async () => {
+    await (window as any).electronAPI.showAllMusic?.();
+    await loadArtists(); await refreshFolders(); await refreshDuplicates();
+    showToast('מוצגת כל המוזיקה במכשיר');
   };
 
   // ריענון כל הספרייה: שירים חדשים, קבצים שהוזזו, תגיות/תמונות ששונו, קבצים שנמחקו
@@ -1091,6 +1104,36 @@ export default function App() {
     if (p) showToast('הפלייליסט נשמר');
   };
 
+  /** פותח את תפריט השיר: מלחיצה ימנית במקום העכבר, ומכפתור שלוש הנקודות מתחת לכפתור */
+  const openMenuAt = (e: React.MouseEvent, track: Track, uid?: number) => {
+    e.preventDefault(); e.stopPropagation();
+    setFolderMenu(null);
+    const fromBtn = e.type === 'click';
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setContextMenu({ x: fromBtn ? Math.max(8, r.left) : e.clientX, y: fromBtn ? r.bottom + 4 : e.clientY, track, uid });
+  };
+  const toggleLike = async (track: Track) => {
+    const on = await (window as any).electronAPI.recToggleLike(track.id);
+    if (curItemRef.current?.track.id === track.id) setCurLiked(!!on);
+    showToast(on ? 'נוסף ל"אהבתי"' : 'הוסר מ"אהבתי"');
+  };
+  /** "פחות אהוב" על שיר או אמן: יוצא מהתור (ומדולג אם הוא מתנגן), והדירוג שלו במנוע ההמלצות יורד קצת */
+  const markDislike = async (kind: 'track' | 'artist', track: Track) => {
+    const id = kind === 'track' ? track.id : track.artist_id;
+    const on = await (window as any).electronAPI.recToggleDislike(kind, id);
+    if (!on) { showToast('בוטל "פחות אהוב"'); return; }
+    const match = (q: QItem) => (kind === 'track' ? q.track.id === track.id : q.track.artist_id === track.artist_id);
+    const cur = queue[idx];
+    const nq = queue.filter((q, i) => i === idx || i < idx || !match(q));
+    const curGone = !!cur && match(cur);
+    setQueue(nq);
+    if (curGone) {
+      if (nq.length > idx + 1) setIdx(idx + 1); else setTimeout(() => goNextRef.current(), 0);
+    }
+    if (curItemRef.current?.track.id === track.id || (kind === 'artist' && cur && match(cur))) setCurLiked(false);
+    showToast(kind === 'track' ? 'השיר הוצא מהתור ויופיע פחות' : 'שירי האמן הוצאו מהתור ויופיעו פחות');
+  };
+
   const openTrackMenu = (e: React.MouseEvent, track: Track) => {
     e.preventDefault(); e.stopPropagation();
     setFolderMenu(null);
@@ -1265,8 +1308,9 @@ export default function App() {
                 {roots.length === 0 && !isScanning && (
                   <div className="m-2 p-5 rounded-lg bg-[#1f1f1f] text-center">
                     <div className="font-bold mb-1">בוא נתחיל</div>
-                    <p className="text-sm text-[#b3b3b3] mb-4">{isAndroid ? 'אשר גישה לקבצי השמע והמוזיקה במכשיר תיטען אוטומטית' : 'בחר תיקייה עם קבצי מוזיקה והאמנים יזוהו אוטומטית'}</p>
-                    <button onClick={handleAddFolder} className="bg-white text-black font-bold px-4 py-1.5 rounded-full text-sm hover:scale-105 transition">{isAndroid ? 'טען מוזיקה מהמכשיר' : 'בחר תיקייה'}</button>
+                    <p className="text-sm text-[#b3b3b3] mb-4">{isAndroid ? 'בחר תיקיית מוזיקה מהמכשיר, או טען את כל המוזיקה שבו' : 'בחר תיקייה עם קבצי מוזיקה והאמנים יזוהו אוטומטית'}</p>
+                    <button onClick={handleAddFolder} className="bg-white text-black font-bold px-4 py-1.5 rounded-full text-sm hover:scale-105 transition">בחר תיקייה</button>
+                    {isAndroid && <button onClick={showAllDeviceMusic} className="block mx-auto mt-3 text-xs underline text-[#b3b3b3]">טען את כל המוזיקה במכשיר</button>}
                   </div>
                 )}
                 {lf ? (
@@ -1311,9 +1355,14 @@ export default function App() {
                   </button>
                 )}
                 {isAndroid ? (
+                  <>
                   <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setImportOpen(true); }}>
                     <ImageDown size={16} className="text-[#b3b3b3]" /> ייבוא ניתוח מהמחשב
                   </button>
+                  <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); showAllDeviceMusic(); }}>
+                    <Library size={16} className="text-[#b3b3b3]" /> הצג את כל המוזיקה במכשיר
+                  </button>
+                  </>
                 ) : (
                   <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); goTo('lab'); }}>
                     <Sparkles size={16} className="text-[#b3b3b3]" /> מעבדה (ניסיוני)
@@ -1660,13 +1709,15 @@ export default function App() {
                 ) : (
                   <>
                     <div className="px-2 pt-2 pb-1 text-sm font-bold text-[#b3b3b3]">מנגן כעת</div>
-                    <div className="flex items-center gap-3 p-2 rounded-md bg-white/5">
+                    <div onContextMenu={(e) => openMenuAt(e, curItem.track, curItem.uid)} className="flex items-center gap-3 p-2 rounded-md bg-white/5">
                       <ArtistImg artist={curArtist} className="w-12 h-12 rounded shrink-0" />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[#1ed760] font-medium">{curItem.track.title}</div>
                         <div className="truncate text-xs text-[#b3b3b3]">{curArtist?.name || curItem.track.artist_name}</div>
                       </div>
                       {isPlaying && <Equalizer />}
+                      <button onClick={() => toggleLike(curItem.track)} title="אהבתי" className={`shrink-0 ${curLiked ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}><Heart size={16} fill={curLiked ? 'currentColor' : 'none'} /></button>
+                      <button onClick={(e) => openMenuAt(e, curItem.track, curItem.uid)} title="עוד אפשרויות" className="shrink-0 text-[#b3b3b3] hover:text-white"><MoreVertical size={16} /></button>
                     </div>
 
                     <div className="flex items-center justify-between px-2 pt-4 pb-1">
@@ -1686,7 +1737,7 @@ export default function App() {
                           onDragOver={(e) => e.preventDefault()}
                           onDrop={() => { if (dragIdx !== null) moveItem(dragIdx, absIdx); setDragIdx(null); }}
                           onDragEnd={() => setDragIdx(null)}
-                          onClick={() => jumpTo(absIdx)}
+                          onClick={() => jumpTo(absIdx)} onContextMenu={(e) => openMenuAt(e, item.track, item.uid)}
                           className={`group flex items-center gap-2 p-2 rounded-md cursor-pointer hover:bg-white/10 ${dragIdx === absIdx ? 'opacity-40' : ''}`}
                         >
                           <GripVertical size={14} className="text-[#7f7f7f] opacity-0 group-hover:opacity-100 cursor-grab shrink-0" />
@@ -1698,6 +1749,7 @@ export default function App() {
                             <div className="truncate text-sm text-white">{item.track.title}</div>
                             <div className="truncate text-xs text-[#b3b3b3]">{a?.name || item.track.artist_name}</div>
                           </div>
+                          <button onClick={(e) => openMenuAt(e, item.track, item.uid)} title="עוד אפשרויות" className="shrink-0 text-[#b3b3b3] hover:text-white md:opacity-0 md:group-hover:opacity-100"><MoreVertical size={16} /></button>
                           <span className="text-xs text-[#b3b3b3] group-hover:hidden" dir="ltr">{formatTime(item.track.duration)}</span>
                           <button onClick={(e) => { e.stopPropagation(); removeFromQueue(item.uid); }} title="הסר מהתור" className="hidden group-hover:block text-[#b3b3b3] hover:text-white"><X size={16} /></button>
                         </div>
@@ -1712,12 +1764,13 @@ export default function App() {
                   history.slice(1).map((t) => {
                     const a = artistsById.get(t.artist_id);
                     return (
-                      <div key={t.id} onClick={() => playList([t])} className="group flex items-center gap-3 p-2 rounded-md cursor-pointer hover:bg-white/10">
+                      <div key={t.id} onClick={() => playList([t])} onContextMenu={(e) => openMenuAt(e, t)} className="group flex items-center gap-3 p-2 rounded-md cursor-pointer hover:bg-white/10">
                         <ArtistImg artist={a} className="w-10 h-10 rounded shrink-0" />
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-sm text-white">{t.title}</div>
                           <div className="truncate text-xs text-[#b3b3b3]">{a?.name || t.artist_name}</div>
                         </div>
+                        <button onClick={(e) => openMenuAt(e, t)} title="עוד אפשרויות" className="shrink-0 text-[#b3b3b3] hover:text-white md:opacity-0 md:group-hover:opacity-100"><MoreVertical size={16} /></button>
                       </div>
                     );
                   })
@@ -1745,6 +1798,10 @@ export default function App() {
                 <h2 className="text-2xl md:text-4xl font-black leading-tight break-words">{curTrack.title}</h2>
                 <button onClick={() => curArtist && openArtist(curArtist)} className="mt-2 text-lg text-white/80 hover:text-white hover:underline">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</button>
                 {curTrack.album && <div className="mt-1 text-sm text-white/50">{curTrack.album}</div>}
+                <div className="mt-4 flex items-center justify-center gap-3">
+                  <button onClick={() => toggleLike(curTrack)} title="אהבתי" className={`w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center transition ${curLiked ? 'text-[#1ed760]' : 'text-white/80'}`}><Heart size={20} fill={curLiked ? 'currentColor' : 'none'} /></button>
+                  <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center text-white/80 transition"><MoreVertical size={20} /></button>
+                </div>
               </div>
             </div>
             {upcoming[0] && (
@@ -1767,9 +1824,10 @@ export default function App() {
           )}
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { setMoveFor(contextMenu.track); setMoveQuery(''); setContextMenu(null); }}><Users size={14} /> העבר לאמן אחר…</button>
           <div className="border-t border-white/10 my-1" />
-          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { (window as any).electronAPI.recToggleDislike('track', contextMenu.track.id); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.track ? 'בטל "פחות אהוב" לשיר' : 'פחות אהוב: השיר'}</button>
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { toggleLike(contextMenu.track); setContextMenu(null); }}><Heart size={14} className={ctxPrefs.liked ? 'text-[#1ed760]' : ''} fill={ctxPrefs.liked ? 'currentColor' : 'none'} /> {ctxPrefs.liked ? 'בטל "אהבתי"' : 'אהבתי'}</button>
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { markDislike('track', contextMenu.track); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.track ? 'בטל "פחות אהוב" לשיר' : 'פחות אהוב: השיר'}</button>
           {contextMenu.track.artist_id != null && (
-            <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { (window as any).electronAPI.recToggleDislike('artist', contextMenu.track.artist_id); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.artist ? 'בטל "פחות אהוב" לאמן' : 'פחות אהוב: האמן'}</button>
+            <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { markDislike('artist', contextMenu.track); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.artist ? 'בטל "פחות אהוב" לאמן' : 'פחות אהוב: האמן'}</button>
           )}
         </FloatingMenu>
       )}
@@ -1959,7 +2017,7 @@ export default function App() {
 
       {/* ---------- נגן תחתון ---------- */}
       <footer className="md:h-[84px] px-3 md:px-4 py-2 md:py-0 flex flex-wrap md:flex-nowrap items-center justify-between shrink-0 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-        <div className="w-full md:w-[30%] flex items-center gap-3 min-w-0">
+        <div onContextMenu={(e) => curTrack && openMenuAt(e, curTrack, curItem?.uid)} className="w-full md:w-[30%] flex items-center gap-3 min-w-0">
           {curTrack ? (
             <>
               <div onClick={() => setShowNow((v) => !v)} title="פתח תצוגה גדולה" className="cursor-pointer shrink-0"><ArtistImg artist={curArtist} className="w-14 h-14 rounded shadow-md" /></div>
@@ -1967,6 +2025,8 @@ export default function App() {
                 <div onClick={() => setShowNow((v) => !v)} className="text-sm font-medium truncate hover:underline cursor-pointer">{curTrack.title}</div>
                 <div onClick={() => curArtist && openArtist(curArtist)} className="text-xs text-[#b3b3b3] truncate hover:underline hover:text-white cursor-pointer">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</div>
               </div>
+              <button onClick={() => toggleLike(curTrack)} title="אהבתי" className={`shrink-0 transition hover:scale-110 ${curLiked ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}><Heart size={18} fill={curLiked ? 'currentColor' : 'none'} /></button>
+              <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="shrink-0 text-[#b3b3b3] hover:text-white"><MoreVertical size={18} /></button>
             </>
           ) : (
             <div className="text-[#7f7f7f] text-sm">בחר שיר כדי להתחיל לנגן</div>

@@ -15,6 +15,7 @@ interface RawTrack { id: number; title: string; artist: string; album: string; d
 interface MediaLibraryPlugin {
   ensurePermission(): Promise<{ granted: boolean }>
   scan(): Promise<{ tracks: RawTrack[] }>
+  pickFolder(): Promise<{ path?: string; cancelled?: boolean }>
   fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
   setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
@@ -31,8 +32,9 @@ interface State {
   merge: Record<string, string>              // מפתח אמן -> מפתח היעד
   trackArtist: Record<number, string>        // שיר שהועבר ידנית לאמן אחר
   excluded: string[]                         // תיקיות שהוסרו מהספרייה
+  included?: string[] | null                 // תיקיות שנבחרו מהסייר; ריק/חסר (null) = כל המוזיקה במכשיר
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
-  disT: number[]; disA: number[]             // "פחות אהוב"
+  disT: number[]; disA: number[]; likes?: number[]   // "פחות אהוב" ולייק
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
   radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight">
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
@@ -59,7 +61,9 @@ let artists: ArtistRow[] = []
 let keyOfId = new Map<number, string>()
 
 const resolve = (key: string) => { let k = key, n = 0; while (st.merge[k] && n++ < 20) k = st.merge[k]; return k }
+const incl = () => st.included ?? null
 const rootOf = (p: string) => {
+  const inc = incl(); if (inc) { const f = inc.filter((d) => under(p, d)).sort((a, b) => b.length - a.length)[0]; if (f) return f }
   const m = /^(\/storage\/emulated\/\d+\/[^/]+)\//.exec(p) || /^(\/storage\/(?!emulated)[^/]+\/[^/]+)\//.exec(p)
   return m ? m[1] : p.slice(0, p.lastIndexOf('/'))
 }
@@ -70,6 +74,7 @@ function rebuild() {
   const list: Track[] = []
   for (const r of raw) {
     if (st.excluded.some((e) => under(r.path, e))) continue
+    if (incl() && !incl()!.some((f) => under(r.path, f))) continue
     const base = r.path.slice(r.path.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '')
     const nm = (st.trackArtist[r.id] ?? r.artist ?? '').trim() || UNKNOWN
     const key = resolve(normKey(nm) || normKey(UNKNOWN))
@@ -281,8 +286,22 @@ const sortArtistTracks = (a: Track, b: Track) => collator.compare(a.album, b.alb
 const shuffled = <T,>(a: T[]) => { const r = [...a]; for (let i = r.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [r[i], r[j]] = [r[j], r[i]] } return r }
 
 const api: Record<string, any> = {
-  selectFolder: async () => { const ok = await scanDevice(); return ok ? 'device' : null },
-  scanFolder: async () => { const before = tracks.length; await scanDevice(); return { added: Math.max(0, tracks.length - before), total: tracks.length } },
+  // בחירת תיקייה מהסייר: הספרייה מוגבלת לתיקיות שנבחרו (אפשר כמה). showAllMusic מחזיר לכל המוזיקה במכשיר.
+  selectFolder: async () => {
+    const perm = await Native.ensurePermission(); if (!perm.granted) return null
+    const r = await Native.pickFolder(); return r.cancelled || !r.path ? null : r.path
+  },
+  scanFolder: async (folder?: string) => {
+    if (!raw.length) await scanDevice()
+    const before = tracks.length
+    if (folder && folder !== 'device') {
+      const cur = (st.included ??= [])
+      if (!cur.some((d) => under(folder, d))) st.included = [...cur.filter((d) => !under(d, folder)), folder]
+      rebuild()
+    }
+    return { added: Math.max(0, tracks.length - before), total: tracks.length, inFolder: folder ? tracksUnder(folder).length : tracks.length }
+  },
+  showAllMusic: async () => { st.included = null; st.excluded = []; rebuild(); return true },
   refreshLibrary: async () => {
     const before = new Set(tracks.map((t) => t.id))
     await scanDevice()
@@ -360,9 +379,11 @@ const api: Record<string, any> = {
     return { path: dir, root, sep: '/', folders, tracks: direct.sort(byName), total_tracks: rows.length }
   },
   getFolderTracks: async (dir: string, recursive: boolean) => { const pre = dir + '/'; const list = tracksUnder(dir).filter((t) => recursive || !t.file_path.slice(pre.length).includes('/')); return list.sort((a, b) => collator.compare(a.file_path.slice(pre.length), b.file_path.slice(pre.length))) },
-  removeRoot: async (p: string) => { if (!st.excluded.includes(p)) st.excluded.push(p); rebuild(); return true },
+  removeRoot: async (p: string) => { if (st.included) st.included = st.included.filter((d) => d !== p); else if (!st.excluded.includes(p)) st.excluded.push(p); rebuild(); return true },
 
-  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId) }),
+  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId) }),
+  recToggleLike: async (trackId: number) => { const a = (st.likes ||= []); const i = a.indexOf(trackId); if (i >= 0) a.splice(i, 1); else { a.push(trackId); const j = st.disT.indexOf(trackId); if (j >= 0) st.disT.splice(j, 1) } save(); return i < 0 },
+  recFeedbackSummary: async () => null, recSetActAuto: async () => null, recResetFeedback: async () => null,
   recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const arr = kind === 'track' ? st.disT : st.disA; const i = arr.indexOf(id); if (i >= 0) arr.splice(i, 1); else arr.push(id); save(); return i < 0 },
   recRadio: radio,
   recGetStyles: async () => stylesList(),

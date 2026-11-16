@@ -1,11 +1,16 @@
 package com.kauto.musicplayer;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.database.Cursor;
+import android.net.Uri;
 import android.os.Build;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+
+import androidx.activity.result.ActivityResult;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -13,6 +18,7 @@ import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
@@ -67,6 +73,36 @@ public class MediaLibraryPlugin extends Plugin {
     }
 
     /** כל קבצי המוזיקה במכשיר. */
+    /** בחירת תיקייה מהסייר של אנדרואיד. מחזיר את הנתיב בקובץ-מערכת (כמו שמופיע ב-MediaStore) כדי לסנן לפיו את הספרייה. */
+    @PluginMethod
+    public void pickFolder(PluginCall call) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        startActivityForResult(call, i, "pickFolderResult");
+    }
+
+    @ActivityCallback
+    private void pickFolderResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        JSObject r = new JSObject();
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+            r.put("cancelled", true);
+            call.resolve(r);
+            return;
+        }
+        try {
+            Uri uri = result.getData().getData();
+            String docId = DocumentsContract.getTreeDocumentId(uri); // למשל primary:Music/Hebrew
+            int c = docId.indexOf(':');
+            String vol = c < 0 ? docId : docId.substring(0, c);
+            String rel = c < 0 ? "" : docId.substring(c + 1);
+            String base = "primary".equals(vol) ? "/storage/emulated/0" : "/storage/" + vol;
+            r.put("path", rel.isEmpty() ? base : base + "/" + rel);
+            call.resolve(r);
+        } catch (Exception e) {
+            call.reject("pickFolder failed: " + e.getMessage());
+        }
+    }
+
     @PluginMethod
     public void scan(PluginCall call) {
         new Thread(() -> {

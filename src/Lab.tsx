@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 
 // מסך מעבדה (ניסיוני): סריקת שירים למנוע ההמלצות. שלב 1 - בקרות סריקה, התקדמות, שירים ארוכים ושגיאות.
 type Prog = { running: boolean; done: number; skipped: number; errors: number; total: number; perMinute: number; etaMinutes: number | null; current: string | null; message: string | null };
-type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; progress: Prog };
+type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number }; autoScan: boolean; progress: Prog };
 type Row = { id: number; title: string; duration: number; error?: string; artist_name?: string };
 
 const api = () => (window as any).electronAPI;
@@ -28,6 +28,8 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
   const find = async (text: string) => setFound(await api().recFind(text));
   const [selId, setSelId] = useState<number | null>(null);
   const showNeighbors = async (t: any) => { setSelId(t.id); setNb(await api().recNeighbors(t.id)); };
+  const [fb, setFb] = useState<any>(null);
+  useEffect(() => { api().recFeedbackSummary().then(setFb).catch(() => {}); }, []);
   const [dg, setDg] = useState<any>(null);
   const [dgBusy, setDgBusy] = useState(false);
   const runDiag = async () => { if (selId == null) return; setDgBusy(true); try { setDg(await api().recDiagnose(selId)); } finally { setDgBusy(false); } };
@@ -57,6 +59,12 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
         <div className="bg-[#3a2a1a] text-[#ffb35c] rounded-md p-3 text-sm mb-4">קובץ המודל לא נמצא. שים את <b>effnet.onnx</b> בתיקייה <b>models</b> בתוך תיקיית הפרויקט.</div>
       )}
 
+      {sum?.pending && (
+        <div className="bg-[#181818] rounded-lg px-4 py-3 mb-3 text-sm flex flex-wrap items-center gap-x-5 gap-y-2">
+          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated})</span></span>
+          <label className="flex items-center gap-2 cursor-pointer text-xs text-[#b3b3b3]"><input type="checkbox" checked={!!sum.autoScan} onChange={async (e) => { await api().recSetAutoScan(e.target.checked); setSum(await api().recSummary()); }} className="accent-[#1ed760]" /> סרוק אוטומטית שירים חדשים אחרי הוספה או ריענון</label>
+        </div>
+      )}
       {sum && (
         <div className="grid grid-cols-4 gap-3 mb-6 text-center">
           {[['נותחו', sum.done], ['דולגו (ארוכים)', sum.skippedLong], ['שגיאות', sum.errors], ['מחוץ לרדיו (מחרוזות)', sum.excludedFromRadio]].map(([l, v]) => (
@@ -114,7 +122,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             ))}
           </div>
           <label className="block mb-3 text-[11px] text-[#b3b3b3]">משקל סגנונות (Discogs) בציון: <b className="text-white">{(nb.actWeight ?? 0).toFixed(2)}</b> (0 = וקטור בלבד)
-            <input type="range" min={0} max={0.8} step={0.05} value={nb.actWeight ?? 0} onChange={async (e) => { await api().recSetRadioOpts({ actWeight: Number(e.target.value) }); if (selId != null) { setNb(await api().recNeighbors(selId)); setDg(null); } }} className="w-full accent-[#1ed760]" />
+            <input type="range" min={0} max={0.8} step={0.05} value={nb.actWeight ?? 0} onChange={async (e) => { await api().recSetRadioOpts({ actWeight: Number(e.target.value) }); api().recFeedbackSummary().then(setFb).catch(() => {}); if (selId != null) { setNb(await api().recNeighbors(selId)); setDg(null); } }} className="w-full accent-[#1ed760]" />
           </label>
           {nb.duplicateCount > 0 && <div className="text-[11px] text-[#ffb35c] mb-2">{nb.duplicateCount} עותקים זהים של השיר הזה בספרייה הוסתרו מהרשימה</div>}
           {nb.neighbors.map((n: any, i: number) => (
@@ -155,6 +163,24 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
           </div>
         </div>
       )}
+
+      <h2 className="font-bold mb-2">משוב ולמידה</h2>
+      {fb ? (
+        <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">
+          <p className="text-xs text-[#b3b3b3] mb-3">כל "אהבתי" או "פחות אהוב" על שיר שהתור החכם הציע מתועד יחד עם מה דחף אותו: הצליל הכללי או הסגנונות. אחרי {fb.needed} סימונים כאלה המשקל של הסגנונות מותאם בעדינות למה שאהבת ולמה שלא.</p>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-3 text-center">
+            <div><div className="text-lg font-bold">{fb.likes}</div><div className="text-[11px] text-[#b3b3b3]">אהבתי</div></div>
+            <div><div className="text-lg font-bold">{fb.dislikes}</div><div className="text-[11px] text-[#b3b3b3]">פחות אהוב</div></div>
+            <div><div className="text-lg font-bold" dir="ltr">{fb.attributed}/{fb.needed}</div><div className="text-[11px] text-[#b3b3b3]">סימונים ללמידה</div></div>
+            <div><div className="text-lg font-bold text-[#1ed760]" dir="ltr">{fb.effective.toFixed(2)}</div><div className="text-[11px] text-[#b3b3b3]">משקל סגנונות בשימוש</div></div>
+          </div>
+          <div className="text-xs text-[#b3b3b3] mb-3" dir="rtl">ידני: <b className="text-white" dir="ltr">{fb.base.toFixed(2)}</b> {fb.learned != null ? <>· נלמד: <b className="text-white" dir="ltr">{fb.learned.toFixed(2)}</b></> : '· עוד אין מספיק משוב ללמידה'}</div>
+          <div className="flex items-center gap-4">
+            <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={fb.auto} onChange={async (e) => setFb(await api().recSetActAuto(e.target.checked))} className="accent-[#1ed760]" /> התאמה אוטומטית של המשקל</label>
+            <button onClick={async () => { if (confirm('לאפס את המשוב שנאסף ללמידה? ("אהבתי" ו"פחות אהוב" עצמם נשארים)')) setFb(await api().recResetFeedback()); }} className="text-xs underline text-[#b3b3b3] hover:text-white">אפס למידה</button>
+          </div>
+        </div>
+      ) : <div className="text-sm text-[#b3b3b3] mb-6">טוען...</div>}
 
       <h2 className="font-bold mb-2">לא נסרקו (ארוכים מ-{sum ? Math.round(sum.maxSeconds / 60) : 8} דקות)</h2>
       {longRows.length === 0 ? <div className="text-sm text-[#b3b3b3] mb-6">אין.</div> : (

@@ -103,6 +103,22 @@ export function setupDB() {
       id INTEGER NOT NULL,
       PRIMARY KEY (kind, id)
     );
+    CREATE TABLE IF NOT EXISTS rec_likes (  -- לייק על שיר
+      track_id INTEGER PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS rec_picks (  -- שירים שהתור החכם הציע, ומה דחף כל אחד (וקטור מול סגנונות), ללמידת המשקל
+      track_id INTEGER PRIMARY KEY,
+      vec_dev REAL NOT NULL,
+      act_dev REAL NOT NULL,
+      ts INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS rec_feedback (  -- משוב (לייק/פחות אהוב) על שירים שהוצעו; שיר אחד = סימון אחרון
+      track_id INTEGER PRIMARY KEY,
+      positive INTEGER NOT NULL,
+      vec_dev REAL NOT NULL,
+      act_dev REAL NOT NULL,
+      ts INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS rec_settings (
       key TEXT PRIMARY KEY,
       value TEXT
