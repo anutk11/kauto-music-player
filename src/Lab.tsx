@@ -228,6 +228,8 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
         <button disabled={expBusy} onClick={async () => { setExpBusy(true); try { setExp(await api().recExport(half)); } finally { setExpBusy(false); } }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5 disabled:opacity-50">{expBusy ? 'מייצא...' : 'ייצא ניתוח'}</button>
         {exp && (
           <div className="mt-3 text-xs text-[#b3b3b3]">
+            <div className="mb-1 text-sm text-white">נשמר בתיקייה: <span dir="ltr" className="select-all">{exp.dir}</span> <button onClick={() => api().recOpenPath(exp.dir)} className="underline text-[#1ed760] mr-2">פתח תיקייה</button></div>
+            <div className="mb-1">מעבירים לטלפון את שלושת הקבצים: manifest.json, vectors.bin, acts.bin.</div>
             יוצאו {exp.count} שירים ({(exp.bytes / 1048576).toFixed(0)}MB, {exp.dtype}).
             {exp.dtype === 'f16' && <> הפרש דמיון מרבי שנמדד על 2000 זוגות אקראיים: {exp.maxCosineError.toFixed(5)}.</>}
             {exp.fingerprintsComputed > 0 && <> חושבה טביעת אצבע ל-{exp.fingerprintsComputed} שירים.</>}

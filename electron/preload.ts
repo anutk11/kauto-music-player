@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   recSetWeights: (w: any) => ipcRenderer.invoke('rec-set-weights', w),
   recToggleDislike: (kind: 'track' | 'artist', id: number) => ipcRenderer.invoke('rec-toggle-dislike', kind, id),
   recSetAutoScan: (on: boolean) => ipcRenderer.invoke('rec-set-auto-scan', on),
+  recOpenPath: (p: string) => ipcRenderer.invoke('rec-open-path', p),
   recToggleLike: (trackId: number) => ipcRenderer.invoke('rec-toggle-like', trackId),
   recFeedbackSummary: () => ipcRenderer.invoke('rec-feedback-summary'),
   recSetActAuto: (on: boolean) => ipcRenderer.invoke('rec-set-act-auto', on),

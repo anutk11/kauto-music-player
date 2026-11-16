@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, protocol, net } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
@@ -349,8 +349,11 @@ app.whenReady().then(() => {
     if (!win) return null
     const pick = await dialog.showOpenDialog(win, { title: 'בחר תיקייה לייצוא', properties: ['openDirectory', 'createDirectory'] })
     if (pick.canceled) return null
-    return scanner.exportAnalysis(path.join(pick.filePaths[0], 'kauto-analysis'), !!half)
+    const dir = path.join(pick.filePaths[0], 'kauto-analysis')
+    const res = await scanner.exportAnalysis(dir, !!half)
+    return { ...res, dir }
   })
+  ipcMain.handle('rec-open-path', async (_e, p: string) => { try { return (await shell.openPath(p)) === '' } catch { return false } })
   app.on('before-quit', () => scanner.shutdown())
 
   ipcMain.handle('select-folder', async () => {
