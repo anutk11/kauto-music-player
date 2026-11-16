@@ -1,0 +1,66 @@
+import { contextBridge, ipcRenderer } from 'electron'
+
+const listen = (channel: string) => (callback: (data: any) => void) => {
+  ipcRenderer.removeAllListeners(channel)
+  ipcRenderer.on(channel, (_event, data) => callback(data))
+}
+
+contextBridge.exposeInMainWorld('electronAPI', {
+  selectFolder: () => ipcRenderer.invoke('select-folder'),
+  scanFolder: (folderPath: string) => ipcRenderer.invoke('scan-folder', folderPath),
+  refreshLibrary: () => ipcRenderer.invoke('refresh-library'),
+  onScanProgress: listen('scan-progress'),
+
+  fetchMissingCovers: (force?: boolean) => ipcRenderer.invoke('fetch-missing-covers', force),
+  setCoversPaused: (paused: boolean) => ipcRenderer.invoke('covers-set-paused', paused),
+  onCoverProgress: listen('cover-progress'),
+  fetchArtistImage: (artistId: number) => ipcRenderer.invoke('fetch-artist-image', artistId),
+  setArtistImage: (artistId: number) => ipcRenderer.invoke('set-artist-image', artistId),
+
+  getArtists: () => ipcRenderer.invoke('get-artists'),
+  getArtistTracks: (artistId: number) => ipcRenderer.invoke('get-artist-tracks', artistId),
+  getTracksByArtists: (artistIds: number[]) => ipcRenderer.invoke('get-tracks-by-artists', artistIds),
+  getAllTracks: () => ipcRenderer.invoke('get-all-tracks'),
+  search: (query: string) => ipcRenderer.invoke('search', query),
+  getRadioTracks: (artistIds: number[], excludeIds: number[], limit?: number) =>
+    ipcRenderer.invoke('get-radio-tracks', artistIds, excludeIds, limit),
+
+  findDuplicateArtists: (mode?: 'normal' | 'separated') => ipcRenderer.invoke('find-duplicate-artists', mode),
+  markArtistsDifferent: (pairs: [number, number][]) => ipcRenderer.invoke('mark-artists-different', pairs),
+  mergeArtists: (targetId: number, sourceIds: number[], newName?: string) =>
+    ipcRenderer.invoke('merge-artists', targetId, sourceIds, newName),
+  renameArtist: (artistId: number, name: string) => ipcRenderer.invoke('rename-artist', artistId, name),
+
+  exportM3U: (trackIds: number[], name: string) => ipcRenderer.invoke('export-m3u', trackIds, name),
+
+  getPlaylists: () => ipcRenderer.invoke('get-playlists'),
+  createPlaylist: (name: string, artistIds: number[]) => ipcRenderer.invoke('create-playlist', name, artistIds),
+  updatePlaylist: (id: number, patch: { name?: string; artistIds?: number[] }) => ipcRenderer.invoke('update-playlist', id, patch),
+  deletePlaylist: (id: number) => ipcRenderer.invoke('delete-playlist', id),
+  getPlaylistTracks: (id: number) => ipcRenderer.invoke('get-playlist-tracks', id),
+
+  searchLibrary: (q: string) => ipcRenderer.invoke('search-library', q),
+  browseFolder: (dir: string | null) => ipcRenderer.invoke('browse-folder', dir),
+  getFolderTracks: (dir: string, recursive: boolean) => ipcRenderer.invoke('get-folder-tracks', dir, recursive),
+  removeRoot: (rootPath: string) => ipcRenderer.invoke('remove-root', rootPath),
+  recSummary: () => ipcRenderer.invoke('rec-summary'),
+  recStart: (limit: number) => ipcRenderer.invoke('rec-start', limit),
+  recStop: () => ipcRenderer.invoke('rec-stop'),
+  recScanOne: (trackId: number) => ipcRenderer.invoke('rec-scan-one', trackId),
+  recSkippedLong: () => ipcRenderer.invoke('rec-skipped-long'),
+  recErrors: () => ipcRenderer.invoke('rec-errors'),
+  recSetMaxSeconds: (s: number) => ipcRenderer.invoke('rec-set-max-seconds', s),
+  recNeighbors: (trackId: number) => ipcRenderer.invoke('rec-neighbors', trackId),
+  recFind: (q: string) => ipcRenderer.invoke('rec-find', q),
+  recSetWeights: (w: any) => ipcRenderer.invoke('rec-set-weights', w),
+  recToggleDislike: (kind: 'track' | 'artist', id: number) => ipcRenderer.invoke('rec-toggle-dislike', kind, id),
+  recGetPrefs: (trackId: number, artistId: number | null) => ipcRenderer.invoke('rec-get-prefs', trackId, artistId),
+  recSmoke: () => ipcRenderer.invoke('rec-smoke'),
+  recRadio: (seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => ipcRenderer.invoke('rec-radio', seedIds, historyIds, excludeIds, count),
+  recGetRadioOpts: () => ipcRenderer.invoke('rec-get-radio-opts'),
+  recSetRadioOpts: (o: any) => ipcRenderer.invoke('rec-set-radio-opts', o),
+  recExport: (half: boolean) => ipcRenderer.invoke('rec-export', half),
+  onRecProgress: listen('rec-progress'),
+
+  moveTrack: (trackId: number, artistId: number | null, newName?: string) => ipcRenderer.invoke('move-track', trackId, artistId, newName),
+})

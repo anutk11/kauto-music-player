@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  padding: 0;
+  background: #000;
+  color: #fff;
+  font-family: 'Heebo', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* גלילה דקה בסגנון ספוטיפיי */
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.0); border-radius: 6px; border: 3px solid transparent; background-clip: padding-box; }
+*:hover::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.3); background-clip: padding-box; border: 3px solid transparent; }
+
+/* סליידר (התקדמות / עוצמה) */
+.spot-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  outline: none;
+  cursor: pointer;
+  --fill: #fff;
+  background: linear-gradient(to right, var(--fill) var(--p, 0%), #4d4d4d var(--p, 0%));
+}
+.spot-range:hover { --fill: #1ed760; }
+.spot-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  opacity: 0;
+  box-shadow: 0 1px 4px rgba(0,0,0,.5);
+}
+.spot-range:hover::-webkit-slider-thumb { opacity: 1; }
+
+@keyframes eq {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+.eq-bar { width: 3px; height: 14px; background: #1ed760; border-radius: 1px; transform-origin: bottom; animation: eq 0.9s ease-in-out infinite; }

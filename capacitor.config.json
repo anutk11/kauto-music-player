@@ -1,0 +1,7 @@
+{
+  "appId": "com.kauto.musicplayer",
+  "appName": "Kauto",
+  "webDir": "dist-android",
+  "backgroundColor": "#000000",
+  "android": { "allowMixedContent": false }
+}

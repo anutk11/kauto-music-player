@@ -1,0 +1,325 @@
+/*
+ * ה-API של אפליקציית הטלפון: ממלא את window.electronAPI באותה צורה שבה Electron עושה במחשב, כך שכל הממשק (App.tsx) זהה.
+ * במקום SQLite יש כאן ספרייה בזיכרון שנטענת מ-MediaStore של אנדרואיד (דרך התוסף MediaLibrary), ומצב מקומי ב-localStorage
+ * (פלייליסטים, "פחות אהוב", מיזוגי אמנים). הניתוח (וקטורים) מיובא מהמחשב ומאוחסן ב-IndexedDB.
+ */
+import { Capacitor, registerPlugin } from '@capacitor/core'
+import { App as CapApp } from '@capacitor/app'
+import { buildRadio, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { f16ToF32 } from '../../electron/rec/core'
+
+/* ----------------------------- תוסף אנדרואיד ----------------------------- */
+interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
+interface MediaLibraryPlugin {
+  ensurePermission(): Promise<{ granted: boolean }>
+  scan(): Promise<{ tracks: RawTrack[] }>
+  fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
+  setPlaying(o: { on: boolean; title?: string; artist?: string }): Promise<void>
+}
+// __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
+const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || registerPlugin<MediaLibraryPlugin>('MediaLibrary')
+
+/* --------------------------------- טיפוסים -------------------------------- */
+interface Track { id: number; title: string; artist_id: number; artist_name: string; album: string; file_path: string; duration: number; replay_gain: number | null; track_no: number | null; added_at: number }
+interface ArtistRow { id: number; name: string; image_path: null; image_source: null; track_count: number }
+interface State {
+  nextArtistId: number; artistIds: Record<string, number>
+  names: Record<string, string>              // שם תצוגה שנקבע ידנית (שינוי שם/מיזוג), לפי מפתח אמן
+  merge: Record<string, string>              // מפתח אמן -> מפתח היעד
+  trackArtist: Record<number, string>        // שיר שהועבר ידנית לאמן אחר
+  excluded: string[]                         // תיקיות שהוסרו מהספרייה
+  playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
+  disT: number[]; disA: number[]             // "פחות אהוב"
+  radio: Pick<RadioOpts, 'minScore' | 'maxPerArtist' | 'windowSize'>
+  vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number> }
+}
+const UNKNOWN = 'אמן לא ידוע'
+const KEY = 'kauto_state_v1'
+const defaults = (): State => ({
+  nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [],
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize }, vec: null,
+})
+let st: State = defaults()
+const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
+let saveT: number | undefined
+const save = () => { window.clearTimeout(saveT); saveT = window.setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(st)) } catch { /* ignore */ } }, 300) }
+
+const normKey = (s: string) => (s || '').normalize('NFKC').toLowerCase().replace(/[֑-ׇ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+const collator = new Intl.Collator('he', { numeric: true, sensitivity: 'base' })
+
+/* --------------------------------- ספרייה --------------------------------- */
+let raw: RawTrack[] = []
+let tracks: Track[] = []
+let byId = new Map<number, Track>()
+let artists: ArtistRow[] = []
+let keyOfId = new Map<number, string>()
+
+const resolve = (key: string) => { let k = key, n = 0; while (st.merge[k] && n++ < 20) k = st.merge[k]; return k }
+const rootOf = (p: string) => {
+  const m = /^(\/storage\/emulated\/\d+\/[^/]+)\//.exec(p) || /^(\/storage\/(?!emulated)[^/]+\/[^/]+)\//.exec(p)
+  return m ? m[1] : p.slice(0, p.lastIndexOf('/'))
+}
+const under = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith('/') ? dir : dir + '/')
+
+function rebuild() {
+  const display = new Map<string, string>()
+  const list: Track[] = []
+  for (const r of raw) {
+    if (st.excluded.some((e) => under(r.path, e))) continue
+    const base = r.path.slice(r.path.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '')
+    const nm = (st.trackArtist[r.id] ?? r.artist ?? '').trim() || UNKNOWN
+    const key = resolve(normKey(nm) || normKey(UNKNOWN))
+    if (!display.has(key)) display.set(key, nm)
+    if (!st.artistIds[key]) st.artistIds[key] = st.nextArtistId++
+    list.push({ id: r.id, title: (r.title || '').trim() || base, artist_id: st.artistIds[key], artist_name: '', album: r.album || 'סינגל/לא ידוע', file_path: r.path, duration: r.durationSec || 0, replay_gain: null, track_no: r.trackNo || null, added_at: r.addedAt })
+  }
+  keyOfId = new Map(Object.entries(st.artistIds).map(([k, id]) => [id, k]))
+  const nameOf = (id: number) => { const k = keyOfId.get(id)!; return st.names[k] || display.get(k) || UNKNOWN }
+  const counts = new Map<number, number>()
+  for (const t of list) { t.artist_name = nameOf(t.artist_id); counts.set(t.artist_id, (counts.get(t.artist_id) || 0) + 1) }
+  tracks = list; byId = new Map(list.map((t) => [t.id, t]))
+  artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: null, image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
+  dirIdx = null
+  // פלייליסטים שהצביעו על אמן שמוזג: מעבירים ליעד
+  const live = new Set(counts.keys())
+  for (const p of st.playlists) p.artist_ids = [...new Set(p.artist_ids.map((a) => { const k = keyOfId.get(a); const t = k ? st.artistIds[resolve(k)] : a; return t ?? a }))].filter((a) => live.has(a) || true)
+  save()
+}
+
+async function scanDevice() {
+  const perm = await Native.ensurePermission()
+  if (!perm.granted) return false
+  raw = (await Native.scan()).tracks
+  rebuild()
+  return true
+}
+
+/* --------------------------------- תיקיות --------------------------------- */
+let dirIdx: Map<string, number> | null = null
+const getDirIndex = () => {
+  if (dirIdx) return dirIdx
+  const m = new Map<string, number>()
+  for (const t of tracks) {
+    const root = rootOf(t.file_path)
+    let d = t.file_path.slice(0, t.file_path.lastIndexOf('/'))
+    for (;;) { m.set(d, (m.get(d) || 0) + 1); if (d === root || d.length <= 1) break; d = d.slice(0, d.lastIndexOf('/')) }
+  }
+  return (dirIdx = m)
+}
+const roots = () => [...new Set(tracks.map((t) => rootOf(t.file_path)))].sort((a, b) => collator.compare(a, b))
+const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
+const tracksUnder = (dir: string) => { const pre = dir + '/'; return tracks.filter((t) => t.file_path.startsWith(pre)) }
+const byName = (a: Track, b: Track) => collator.compare(baseName(a.file_path), baseName(b.file_path))
+
+/* ---------------------------- ניתוח מיובא (וקטורים) ---------------------------- */
+const IDB = 'kauto_vectors'
+const idb = (): Promise<IDBDatabase> => new Promise((res, rej) => { const r = indexedDB.open(IDB, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error) })
+const idbGet = async (k: string) => { const d = await idb(); return new Promise<any>((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error) }) }
+const idbSet = async (k: string, v: any) => { const d = await idb(); return new Promise<void>((res, rej) => { const q = d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); q.onsuccess = () => res(); q.onerror = () => rej(q.error) }) }
+
+const DIMS = 1280
+let LUT: Float32Array | null = null
+const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
+
+interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array }
+let index: Index | null = null
+let indexLoading: Promise<Index | null> | null = null
+async function getIndex(): Promise<Index | null> {
+  if (index) return index
+  if (!st.vec) return null
+  if (!indexLoading) indexLoading = (async () => {
+    const rec = await idbGet('vectors'); if (!rec) return null
+    const half = rec.dtype === 'f16'
+    const src16 = half ? new Uint16Array(rec.buf) : null, src32 = half ? null : new Float32Array(rec.buf)
+    const ids: number[] = [], rows: number[] = []
+    for (const [tid, row] of Object.entries(st.vec!.rowOf)) { if (byId.has(Number(tid))) { ids.push(Number(tid)); rows.push(row) } }
+    const vecs = new Float32Array(ids.length * DIMS), excl = new Uint8Array(ids.length), L = half ? lut() : null
+    rows.forEach((row, i) => {
+      const o = i * DIMS, s = row * DIMS
+      if (half) for (let d = 0; d < DIMS; d++) vecs[o + d] = L![src16![s + d]]
+      else vecs.set(src32!.subarray(s, s + DIMS), o)
+      excl[i] = rec.excl[row]
+    })
+    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl }
+    return index
+  })()
+  return indexLoading
+}
+
+const dotv = (a: Float32Array, ao: number, b: Float32Array, bo: number) => { let s = 0; for (let d = 0; d < DIMS; d++) s += a[ao + d] * b[bo + d]; return s }
+
+async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m: string) => void) {
+  onStep('קורא קבצים...')
+  const man = JSON.parse(await manifestFile.text())
+  if (man.format !== 'kauto-analysis' || man.dims !== DIMS) throw new Error('קובץ manifest לא תקין')
+  const buf = await vectorsFile.arrayBuffer()
+  const bpv = man.dtype === 'f16' ? 2 : 4
+  if (buf.byteLength !== man.count * DIMS * bpv) throw new Error('גודל vectors.bin לא תואם ל-manifest')
+  const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean }[] = man.tracks
+
+  // שלב 1: טביעת אצבע, רק לקבצים שגודלם מופיע בייצוא (חוסך קריאת כל הספרייה)
+  const rowByFp = new Map<string, number>(), sizes = new Set<number>()
+  mt.forEach((t, i) => { if (t.fp) { rowByFp.set(t.fp, i); sizes.add(Number(t.fp.split('-')[0])) } })
+  const sizeOf = new Map(raw.map((r) => [r.id, r.size]))
+  const cand = tracks.filter((t) => sizes.has(sizeOf.get(t.id) || -1))
+  const rowOf: Record<number, number> = {}
+  let byFp = 0
+  for (let i = 0; i < cand.length; i += 100) {
+    onStep(`מתאים לפי טביעת אצבע ${Math.min(i + 100, cand.length)}/${cand.length}`)
+    const { fp } = await Native.fingerprints({ paths: cand.slice(i, i + 100).map((t) => t.file_path) })
+    for (const t of cand.slice(i, i + 100)) { const r = fp[t.file_path] !== undefined ? rowByFp.get(fp[t.file_path]) : undefined; if (r !== undefined) { rowOf[t.id] = r; byFp++ } }
+  }
+  // שלב 2: שאר השירים לפי כותרת+אמן+משך (קובץ שהומר/קודד מחדש)
+  onStep('מתאים לפי שם...')
+  const byKey = new Map<string, number[]>()
+  mt.forEach((t, i) => { const k = normKey(t.title) + '|' + normKey(t.artist); (byKey.get(k) || byKey.set(k, []).get(k)!).push(i) })
+  let byName = 0, unmatched = 0
+  const rawById = new Map(raw.map((r) => [r.id, r]))
+  for (const t of tracks) {
+    if (rowOf[t.id] !== undefined) continue
+    const r = rawById.get(t.id)!
+    const rows = byKey.get(normKey(t.title) + '|' + normKey(r.artist || ''))
+    const hit = rows?.find((i) => Math.abs((mt[i].durationSec ?? 0) - (t.duration || 0)) <= 3)
+    if (hit !== undefined) { rowOf[t.id] = hit; byName++ } else unmatched++
+  }
+  onStep('שומר...')
+  await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))) })
+  st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf }
+  index = null; indexLoading = null
+  save()
+  await getIndex()
+  return { exported: man.count, byFp, byName, unmatched, total: tracks.length }
+}
+
+/* ---------------------------------- רדיו ---------------------------------- */
+const W = { sameArtist: 0.05, dislikeTrack: 0.15, dislikeArtist: 0.1 }
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<Track[]> {
+  const ix = await getIndex(); if (!ix) return []
+  const seedIdx = seedIds.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+  if (!seedIdx.length) return []
+  const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
+  const q = new Float32Array(DIMS)
+  for (const si of seedIdx) for (let d = 0; d < DIMS; d++) q[d] += ix.vecs[si * DIMS + d]
+  let nn = 0; for (let d = 0; d < DIMS; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
+  for (let d = 0; d < DIMS; d++) q[d] /= nn
+  const skip = new Set<number>([...excludeIds, ...historyIds])
+  const sims: { i: number; s: number }[] = []
+  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i])) continue; sims.push({ i, s: dotv(q, 0, ix.vecs, i * DIMS) }) }
+  sims.sort((a, b) => b.s - a.s)
+  const disT = new Set(st.disT), disA = new Set(st.disA)
+  const seedArtists = new Set(seedIds.map((id) => byId.get(id)?.artist_id))
+  const cands: RadioCandidate[] = sims.slice(0, 600).map(({ i, s }) => {
+    const t = byId.get(ix.ids[i])!, a = t.artist_id
+    return { idx: i, artistId: a, score: s - (seedArtists.has(a) ? W.sameArtist : 0) - (disT.has(t.id) ? W.dislikeTrack : 0) - (disA.has(a) ? W.dislikeArtist : 0) }
+  })
+  const hist = historyIds.map((id) => byId.get(id)?.artist_id ?? null)
+  return buildRadio(ix.vecs, DIMS, seedIdx, cands, hist, count, opts).map((i) => byId.get(ix.ids[i])!)
+}
+
+/* ---------------------------------- ה-API ---------------------------------- */
+const sortArtistTracks = (a: Track, b: Track) => collator.compare(a.album, b.album) || (a.track_no ?? 0) - (b.track_no ?? 0) || collator.compare(a.title, b.title)
+const shuffled = <T,>(a: T[]) => { const r = [...a]; for (let i = r.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [r[i], r[j]] = [r[j], r[i]] } return r }
+
+const api: Record<string, any> = {
+  selectFolder: async () => { const ok = await scanDevice(); return ok ? 'device' : null },
+  scanFolder: async () => { const before = tracks.length; await scanDevice(); return { added: Math.max(0, tracks.length - before), total: tracks.length } },
+  refreshLibrary: async () => {
+    const before = new Set(tracks.map((t) => t.id))
+    await scanDevice()
+    const now = new Set(tracks.map((t) => t.id))
+    return { added: [...now].filter((i) => !before.has(i)).length, relinked: 0, changed: 0, removed: [...before].filter((i) => !now.has(i)).length, offline: 0, removalSkipped: false }
+  },
+  onScanProgress: () => {}, onCoverProgress: () => {}, onRecProgress: () => {},
+  fetchMissingCovers: async () => ({ total: 0, found: 0 }), setCoversPaused: async () => {}, fetchArtistImage: async () => null, setArtistImage: async () => null,
+
+  getArtists: async () => artists,
+  getArtistTracks: async (id: number) => tracks.filter((t) => t.artist_id === id).sort(sortArtistTracks),
+  getTracksByArtists: async (ids: number[]) => { const s = new Set(ids || []); return tracks.filter((t) => s.has(t.artist_id)) },
+  getAllTracks: async () => shuffled(tracks).slice(0, 3000),
+  search: async (query: string) => {
+    const q = (query || '').trim().toLowerCase(); if (!q) return { artists: [], tracks: [] }
+    return { artists: artists.filter((a) => a.name.toLowerCase().includes(q)).slice(0, 60), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q) || t.album.toLowerCase().includes(q)).slice(0, 300) }
+  },
+  getRadioTracks: async (artistIds: number[], excludeIds: number[], limit = 20) => {
+    const ex = new Set(excludeIds || []), ar = new Set(artistIds || [])
+    let r = shuffled(tracks.filter((t) => ar.has(t.artist_id) && !ex.has(t.id))).slice(0, limit)
+    if (r.length < limit) r = r.concat(shuffled(tracks.filter((t) => !ex.has(t.id) && !r.some((x) => x.id === t.id))).slice(0, limit - r.length))
+    return r
+  },
+
+  findDuplicateArtists: async () => [], markArtistsDifferent: async () => true,
+  mergeArtists: async (targetId: number, sourceIds: number[], newName?: string) => {
+    const tk = keyOfId.get(targetId); if (!tk) return false
+    for (const s of sourceIds.filter((x) => x !== targetId)) { const sk = keyOfId.get(s); if (sk && sk !== tk) st.merge[sk] = tk }
+    if (newName && newName.trim()) st.names[tk] = newName.trim()
+    rebuild(); return true
+  },
+  renameArtist: async (id: number, name: string) => { const k = keyOfId.get(id); if (!k || !name.trim()) return false; st.names[k] = name.trim(); rebuild(); return true },
+  moveTrack: async (trackId: number, targetId: number | null, newName?: string) => {
+    const t = byId.get(trackId); if (!t) return null
+    const name = targetId != null ? artists.find((a) => a.id === targetId)?.name : (newName || '').trim()
+    if (!name) return null
+    st.trackArtist[trackId] = name; rebuild()
+    return { artistId: byId.get(trackId)?.artist_id ?? null }
+  },
+  exportM3U: async () => false,
+
+  getPlaylists: async () => st.playlists.map((p) => ({ id: p.id, name: p.name, artist_ids: p.artist_ids, track_count: tracks.filter((t) => p.artist_ids.includes(t.artist_id)).length })).reverse(),
+  createPlaylist: async (name: string, artistIds: number[]) => { const id = st.nextPl++; st.playlists.push({ id, name: (name || '').trim() || 'פלייליסט חדש', artist_ids: [...new Set(artistIds || [])], created: Date.now() }); save(); return id },
+  updatePlaylist: async (id: number, patch: { name?: string; artistIds?: number[] }) => { const p = st.playlists.find((x) => x.id === id); if (!p) return false; if (patch.name?.trim()) p.name = patch.name.trim(); if (patch.artistIds) p.artist_ids = [...new Set(patch.artistIds)]; save(); return true },
+  deletePlaylist: async (id: number) => { st.playlists = st.playlists.filter((p) => p.id !== id); save(); return true },
+  getPlaylistTracks: async (id: number) => { const p = st.playlists.find((x) => x.id === id); if (!p) return []; const s = new Set(p.artist_ids); return tracks.filter((t) => s.has(t.artist_id)).sort((a, b) => collator.compare(a.artist_name, b.artist_name) || sortArtistTracks(a, b)) },
+
+  searchLibrary: async (query: string) => {
+    const q = (query || '').trim().toLowerCase(); if (!q) return { folders: [], tracks: [] }
+    const tokens = q.split(/\s+/).filter(Boolean)
+    const folders: any[] = []
+    for (const [d, n] of getDirIndex()) {
+      const name = baseName(d) || d, low = name.toLowerCase()
+      if (!tokens.every((t) => low.includes(t))) continue
+      folders.push({ path: d, name, parent: baseName(d.slice(0, d.lastIndexOf('/'))), track_count: n, rank: low === q ? 0 : low.startsWith(tokens[0]) ? 1 : 2 })
+    }
+    folders.sort((a, b) => a.rank - b.rank || b.track_count - a.track_count || a.path.length - b.path.length)
+    return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q)).slice(0, 150) }
+  },
+  browseFolder: async (dir: string | null) => {
+    const rs = roots()
+    const countUnder = (r: string) => getDirIndex().get(r) || 0
+    if (!dir) { const folders = rs.map((r) => ({ name: baseName(r) || r, path: r, track_count: countUnder(r) })); return { path: null, root: null, sep: '/', folders, tracks: [], total_tracks: folders.reduce((s, f) => s + f.track_count, 0) } }
+    const root = rs.find((r) => under(dir, r)) ?? null
+    const prefix = dir + '/', rows = tracksUnder(dir)
+    const sub = new Map<string, number>(), direct: Track[] = []
+    for (const t of rows) { const rel = t.file_path.slice(prefix.length), i = rel.indexOf('/'); if (i === -1) direct.push(t); else { const n = rel.slice(0, i); sub.set(n, (sub.get(n) || 0) + 1) } }
+    const folders = [...sub.entries()].map(([name, c]) => ({ name, path: prefix + name, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
+    return { path: dir, root, sep: '/', folders, tracks: direct.sort(byName), total_tracks: rows.length }
+  },
+  getFolderTracks: async (dir: string, recursive: boolean) => { const pre = dir + '/'; const list = tracksUnder(dir).filter((t) => recursive || !t.file_path.slice(pre.length).includes('/')); return list.sort((a, b) => collator.compare(a.file_path.slice(pre.length), b.file_path.slice(pre.length))) },
+  removeRoot: async (p: string) => { if (!st.excluded.includes(p)) st.excluded.push(p); rebuild(); return true },
+
+  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId) }),
+  recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const arr = kind === 'track' ? st.disT : st.disA; const i = arr.indexOf(id); if (i >= 0) arr.splice(i, 1); else arr.push(id); save(); return i < 0 },
+  recRadio: radio,
+  recGetRadioOpts: async () => ({ ...st.radio }),
+  recSetRadioOpts: async (o: any) => {
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100] }
+    for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
+    save(); return { ...st.radio }
+  },
+  recSummary: async () => null, recStart: async () => null, recStop: async () => null, recScanOne: async () => null, recSkippedLong: async () => [], recErrors: async () => [],
+  recSetMaxSeconds: async () => null, recNeighbors: async () => ({ error: 'לא זמין בטלפון' }), recFind: async () => [], recSetWeights: async () => null, recSmoke: async () => null, recExport: async () => null,
+}
+
+export async function installAndroidApi() {
+  loadState()
+  ;(window as any).electronAPI = api
+  ;(window as any).__kauto = {
+    isAndroid: true,
+    mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
+    importAnalysis,
+    importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
+    setPlaying: (on: boolean, title?: string, artist?: string) => Native.setPlaying({ on, title, artist }).catch(() => {}),
+    minimize: () => CapApp.minimizeApp(),
+  }
+  CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
+  try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
+}

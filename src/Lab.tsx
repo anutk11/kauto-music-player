@@ -1,0 +1,168 @@
+import React, { useEffect, useState } from 'react';
+
+// מסך מעבדה (ניסיוני): סריקת שירים למנוע ההמלצות. שלב 1 - בקרות סריקה, התקדמות, שירים ארוכים ושגיאות.
+type Prog = { running: boolean; done: number; skipped: number; errors: number; total: number; perMinute: number; etaMinutes: number | null; current: string | null; message: string | null };
+type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; progress: Prog };
+type Row = { id: number; title: string; duration: number; error?: string; artist_name?: string };
+
+const api = () => (window as any).electronAPI;
+const fmtTime = (s: number) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+
+export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
+  const [sum, setSum] = useState<Summary | null>(null);
+  const [prog, setProg] = useState<Prog | null>(null);
+  const [limit, setLimit] = useState(500);
+  const [longRows, setLongRows] = useState<Row[]>([]);
+  const [errRows, setErrRows] = useState<Row[]>([]);
+  const [smoke, setSmoke] = useState<any>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
+  const [q, setQ] = useState('');
+  const [found, setFound] = useState<any[]>([]);
+  const [nb, setNb] = useState<any>(null);
+  const [exp, setExp] = useState<any>(null);
+  const [expBusy, setExpBusy] = useState(false);
+  const [half, setHalf] = useState(true);
+  const find = async (text: string) => setFound(await api().recFind(text));
+  const [selId, setSelId] = useState<number | null>(null);
+  const showNeighbors = async (t: any) => { setSelId(t.id); setNb(await api().recNeighbors(t.id)); };
+  const setW = async (key: string, v: number) => { await api().recSetWeights({ [key]: v }); if (selId != null) setNb(await api().recNeighbors(selId)); };
+
+  const refresh = async () => {
+    setSum(await api().recSummary());
+    setLongRows(await api().recSkippedLong());
+    setErrRows(await api().recErrors());
+  };
+  useEffect(() => {
+    refresh();
+    api().onRecProgress((p: Prog) => { setProg(p); if (!p.running) refresh(); });
+  }, []);
+
+  const p = prog ?? sum?.progress ?? null;
+  const running = !!p?.running;
+  const finished = p ? p.done + p.skipped + p.errors : 0;
+
+  return (
+    <div className="p-8 max-w-3xl" dir="rtl">
+      <h1 className="text-2xl font-bold mb-1">מעבדה</h1>
+      <p className="text-sm text-[#b3b3b3] mb-6">ניתוח שירים להמלצות. רץ ברקע בתהליך נפרד, בעדיפות נמוכה, בלי אינטרנט.</p>
+
+      {sum && !sum.modelFound && (
+        <div className="bg-[#3a2a1a] text-[#ffb35c] rounded-md p-3 text-sm mb-4">קובץ המודל לא נמצא. שים את <b>effnet.onnx</b> בתיקייה <b>models</b> בתוך תיקיית הפרויקט.</div>
+      )}
+
+      {sum && (
+        <div className="grid grid-cols-4 gap-3 mb-6 text-center">
+          {[['נותחו', sum.done], ['דולגו (ארוכים)', sum.skippedLong], ['שגיאות', sum.errors], ['מחוץ לרדיו (מחרוזות)', sum.excludedFromRadio]].map(([l, v]) => (
+            <div key={l as string} className="bg-[#181818] rounded-lg py-3"><div className="text-2xl font-bold">{v}</div><div className="text-[11px] text-[#b3b3b3]">{l}</div></div>
+          ))}
+        </div>
+      )}
+
+      {sum && sum.skippedShort > 0 && <div className="text-[11px] text-[#b3b3b3] -mt-4 mb-4">{sum.skippedShort} קבצים קצרים מדי (כנראה לא שירים) דולגו.</div>}
+      <div className="bg-[#181818] rounded-lg p-4 mb-6">
+        <div className="flex items-center gap-3 mb-3 flex-wrap">
+          <label className="text-sm text-[#b3b3b3]">כמה שירים לסרוק (0 = כולם)</label>
+          <input type="number" min={0} value={limit} onChange={(e) => setLimit(Number(e.target.value))} disabled={running} className="w-24 bg-[#2a2a2a] rounded px-2 py-1 text-sm" />
+          {!running
+            ? <button disabled={!sum?.modelFound} onClick={() => api().recStart(limit)} className="bg-[#1ed760] text-black font-bold rounded-full px-5 py-1.5 text-sm disabled:opacity-40">התחל סריקה</button>
+            : <button onClick={() => api().recStop()} className="bg-white text-black font-bold rounded-full px-5 py-1.5 text-sm">עצור</button>}
+        </div>
+        {p && p.total > 0 && (
+          <>
+            <div className="h-1.5 bg-[#333] rounded overflow-hidden mb-2"><div className="h-full bg-[#1ed760]" style={{ width: `${(finished / p.total) * 100}%` }} /></div>
+            <div className="text-xs text-[#b3b3b3]">
+              {finished} / {p.total} · {p.perMinute} שירים בדקה{p.etaMinutes != null && running ? ` · נשארו בערך ${p.etaMinutes} דקות` : ''}
+              {p.current && running ? ` · ${p.current}` : ''}
+            </div>
+          </>
+        )}
+        {p?.message && <div className="text-xs text-[#ffb35c] mt-2">{p.message}</div>}
+      </div>
+
+
+      <h2 className="font-bold mb-2">בדיקת שכנים: האם ההמלצות מתאימות?</h2>
+      <p className="text-xs text-[#b3b3b3] mb-2">בחר שיר, ותראה את 5 השירים הקרובים אליו. לחץ על שם כדי להשמיע ולשפוט באוזן.</p>
+      <div className="flex gap-2 mb-2">
+        <input value={q} onChange={(e) => { setQ(e.target.value); find(e.target.value); }} placeholder="חפש שיר או אמן שנותחו..." className="flex-1 bg-[#2a2a2a] rounded px-3 py-1.5 text-sm" />
+        <button onClick={() => { setQ(''); find(''); }} className="text-sm bg-[#2a2a2a] rounded-full px-4">10 אקראיים</button>
+      </div>
+      {found.length > 0 && (
+        <div className="max-h-48 overflow-auto mb-3">
+          {found.map((t) => (
+            <div key={t.id} onClick={() => showNeighbors(t)} className="py-1.5 px-2 text-sm cursor-pointer hover:bg-white/10 rounded truncate">{t.title}<span className="text-[#b3b3b3]"> · {t.artist_name || ''}</span></div>
+          ))}
+        </div>
+      )}
+      {nb?.error && <div className="text-sm text-[#ffb35c] mb-3">{nb.error}</div>}
+      {nb?.query && (
+        <div className="bg-[#181818] rounded-lg p-4 mb-6">
+          <div className="text-xs text-[#b3b3b3] mb-1">שיר נבחר ({nb.analyzedCount} שירים מנותחים בסך הכול)</div>
+          <div className="font-bold cursor-pointer hover:underline" onClick={() => onPlay(nb.query.track)}>{nb.query.track.title}<span className="font-normal text-[#b3b3b3]"> · {nb.query.track.artist_name || ''}</span></div>
+          <div className="text-xs text-[#b3b3b3] mb-3" dir="ltr">{nb.query.styles.map((s: any) => `${s.name} (${s.p})`).join('  ·  ')}</div>
+          <div className="grid grid-cols-3 gap-3 mb-3 text-[11px] text-[#b3b3b3]">
+            {[['sameArtist', 'קנס: אותו אמן'], ['dislikeTrack', 'קנס: שיר "פחות אהוב"'], ['dislikeArtist', 'קנס: אמן "פחות אהוב"']].map(([key, label]) => (
+              <label key={key} className="block">{label}: <b className="text-white">{(nb.weights?.[key] ?? 0).toFixed(2)}</b>
+                <input type="range" min={0} max={0.4} step={0.01} value={nb.weights?.[key] ?? 0} onChange={(e) => setW(key, Number(e.target.value))} className="w-full accent-[#1ed760]" />
+              </label>
+            ))}
+          </div>
+          {nb.duplicateCount > 0 && <div className="text-[11px] text-[#ffb35c] mb-2">{nb.duplicateCount} עותקים זהים של השיר הזה בספרייה הוסתרו מהרשימה</div>}
+          {nb.neighbors.map((n: any, i: number) => (
+            <div key={n.track.id} className="py-2 border-t border-white/5">
+              <div className="flex items-center gap-3">
+                <span className="text-[#1ed760] font-bold w-12 text-sm" dir="ltr">{n.score.toFixed(3)}</span>
+                <span className="flex-1 truncate cursor-pointer hover:underline text-sm" onClick={() => onPlay(n.track)}>{i + 1}. {n.track.title}<span className="text-[#b3b3b3]"> · {n.track.artist_name || ''}</span></span>
+                {n.rawScore !== n.score && <span className="text-[10px] text-[#b3b3b3]" dir="ltr">({n.rawScore.toFixed(3)})</span>}
+                {n.sameArtist && <span className="text-[10px] text-[#b3b3b3]">אותו אמן</span>}
+                {(n.dislikedTrack || n.dislikedArtist) && <span className="text-[10px] text-[#ff7b7b]">פחות אהוב</span>}
+                {n.excludedFromRadio && <span className="text-[10px] text-[#ffb35c]">מחרוזת</span>}
+              </div>
+              <div className="text-[11px] text-[#b3b3b3] pr-14" dir="ltr">{n.styles.map((s: any) => s.name).join('  ·  ')}{n.shared.length ? `   | משותף: ${n.shared.join(', ')}` : ''}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <h2 className="font-bold mb-2">לא נסרקו (ארוכים מ-{sum ? Math.round(sum.maxSeconds / 60) : 8} דקות)</h2>
+      {longRows.length === 0 ? <div className="text-sm text-[#b3b3b3] mb-6">אין.</div> : (
+        <div className="mb-6 max-h-60 overflow-auto">
+          {longRows.map((r) => (
+            <div key={r.id} className="flex items-center gap-3 py-1.5 text-sm border-b border-white/5">
+              <span className="flex-1 truncate">{r.title}<span className="text-[#b3b3b3]"> · {r.artist_name || ''}</span></span>
+              <span className="text-xs text-[#b3b3b3]">{fmtTime(r.duration || 0)}</span>
+              <button disabled={busyId === r.id} onClick={async () => { setBusyId(r.id); await api().recScanOne(r.id); setBusyId(null); refresh(); }} className="text-xs underline text-[#1ed760] disabled:opacity-40">{busyId === r.id ? 'סורק...' : 'סרוק בכל זאת'}</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {errRows.length > 0 && (
+        <>
+          <h2 className="font-bold mb-2">שגיאות</h2>
+          <div className="mb-6 max-h-48 overflow-auto text-xs">
+            {errRows.map((r) => <div key={r.id} className="py-1 border-b border-white/5"><span>{r.title}</span> <span className="text-[#ff7b7b]">— {r.error}</span></div>)}
+          </div>
+        </>
+      )}
+
+      <h2 className="font-bold mb-2">ייצוא לאפליקציית האנדרואיד</h2>
+      <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">
+        <p className="text-[#b3b3b3] mb-3">כותב לתיקייה שתבחר את הווקטורים ואת פרטי השירים (עם טביעת אצבע להתאמה בטלפון), יחד עם קובץ מפרט.</p>
+        <label className="flex items-center gap-2 mb-3 cursor-pointer"><input type="checkbox" checked={half} onChange={(e) => setHalf(e.target.checked)} className="accent-[#1ed760] w-4 h-4" /> חצי דיוק (קובץ קטן פי 2; הפגיעה בדמיון נמדדת ומוצגת)</label>
+        <button disabled={expBusy} onClick={async () => { setExpBusy(true); try { setExp(await api().recExport(half)); } finally { setExpBusy(false); } }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5 disabled:opacity-50">{expBusy ? 'מייצא...' : 'ייצא ניתוח'}</button>
+        {exp && (
+          <div className="mt-3 text-xs text-[#b3b3b3]">
+            יוצאו {exp.count} שירים ({(exp.bytes / 1048576).toFixed(0)}MB, {exp.dtype}).
+            {exp.dtype === 'f16' && <> הפרש דמיון מרבי שנמדד על 2000 זוגות אקראיים: {exp.maxCosineError.toFixed(5)}.</>}
+            {exp.fingerprintsComputed > 0 && <> חושבה טביעת אצבע ל-{exp.fingerprintsComputed} שירים.</>}
+            {exp.withoutFingerprint > 0 && <span className="text-[#ffb35c]"> {exp.withoutFingerprint} שירים בלי טביעה (קובץ חסר).</span>}
+          </div>
+        )}
+      </div>
+
+      <h2 className="font-bold mb-2">בדיקת עשן (אריזה)</h2>
+      <button onClick={async () => setSmoke(await api().recSmoke())} className="text-sm bg-[#2a2a2a] rounded-full px-4 py-1.5 mb-2">הרץ בדיקה</button>
+      {smoke && <pre dir="ltr" className="text-[11px] bg-[#181818] rounded p-3 overflow-auto">{JSON.stringify(smoke, null, 2)}</pre>}
+    </div>
+  );
+}

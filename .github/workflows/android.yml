@@ -1,0 +1,36 @@
+name: Build Android APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Install web dependencies (בלי הרכיבים של Electron)
+        run: npm ci --ignore-scripts
+      - name: Build web UI and sync Capacitor
+        run: npm run android:sync
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk kauto-music-player.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: kauto-music-player-apk, path: kauto-music-player.apk }
+      - name: Publish release (קישור קבוע להורדה)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release delete apk-latest -y --cleanup-tag || true
+          gh release create apk-latest kauto-music-player.apk --title "Kauto APK (latest)" --notes "גרסת דיבאג מהקומיט ${GITHUB_SHA::7}. להתקנה: הורד, אשר התקנה ממקור לא ידוע."

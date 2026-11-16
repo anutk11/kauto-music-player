@@ -1,0 +1,79 @@
+/*
+ * תור חכם (רדיו): ליבה טהורה, בלי Electron ובלי מסד נתונים, כדי שאפשר יהיה להעתיק אותה כמו שהיא ל-Kotlin.
+ * הקורא (scanner.ts) מכין את המועמדים: הציון הסופי שלהם (דמיון לשיר המקור פחות קנסות) והאמן של כל אחד.
+ *
+ * כללים:
+ *  - סף: מועמד עם ציון סופי מתחת ל-minScore לא נכנס לתור בכלל.
+ *  - נגד סחף: הבחירה משלבת את הדמיון למקור (משקל גבוה) עם הדמיון לשירים שנבחרו אחרונים (משקל נמוך), והסף נקבע תמיד מול המקור.
+ *  - אמן: לא פעמיים ברצף, ולא יותר מ-maxPerArtist בכל חלון של windowSize שירים (כולל מה שכבר הושמע).
+ *  - שירים זהים (דמיון ≥ DUP) לשיר שכבר נבחר או לשיר המקור נחשבים אותו שיר ומדולגים.
+ *  - הבחירה אקראית משוקללת מתוך הטובים ביותר, כדי שהתור לא יהיה צפוי.
+ */
+import { dot } from './core'
+
+export const DUP = 0.995
+
+export interface RadioOpts {
+  minScore: number        // סף ציון סופי
+  maxPerArtist: number    // מקסימום שירים לאמן בתוך החלון
+  windowSize: number      // גודל החלון (מספר שירים)
+  recentWeight: number    // משקל הדמיון לשירים שנבחרו אחרונים (0..1); השאר = משקל המקור
+  topN: number            // מתוך כמה מהטובים בוחרים אקראית
+}
+
+export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15 }
+
+export interface RadioCandidate { idx: number; artistId: number | null; score: number }
+
+/**
+ * @param vecs        כל הווקטורים (מנורמלים), שורה לכל שיר
+ * @param dims        אורך וקטור
+ * @param seedIdx     אינדקסי שירי המקור (נספרים כ"כבר נבחרו" לצורך כפילויות)
+ * @param cands       מועמדים שכבר סוננו מעל הסף ושאינם מוחרגים
+ * @param history     אמנים של השירים שהושמעו לאחרונה (מהישן לחדש), לחלון האמנים
+ * @param count       כמה שירים לבחור
+ * @param rand        מחולל אקראי (להזרקה בבדיקות)
+ * @returns אינדקסי השירים שנבחרו, לפי הסדר (יכול להיות פחות מ-count אם נגמרו מועמדים כשירים)
+ */
+export function buildRadio(vecs: Float32Array, dims: number, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random): number[] {
+  const row = (i: number) => vecs.subarray(i * dims, (i + 1) * dims)
+  const picked: number[] = []
+  const pool = cands.filter((c) => c.score >= opts.minScore)
+  const taken = new Set<number>(seedIdx)
+  const win: (number | null)[] = history.slice(-opts.windowSize)
+
+  while (picked.length < count && pool.length) {
+    // הדמיון לשירים האחרונים שנבחרו (או למקור, אם עוד לא נבחר כלום)
+    const recentIds = picked.length ? picked.slice(-3) : seedIdx.slice(-3)
+    const rc = new Float32Array(dims)
+    for (const r of recentIds) { const v = row(r); for (let d = 0; d < dims; d++) rc[d] += v[d] }
+    let n = 0; for (let d = 0; d < dims; d++) n += rc[d] * rc[d]; n = Math.sqrt(n) || 1
+    for (let d = 0; d < dims; d++) rc[d] /= n
+
+    const last = win.length ? win[win.length - 1] : undefined
+    const perArtist = new Map<number, number>()
+    for (const a of win) if (a != null) perArtist.set(a, (perArtist.get(a) || 0) + 1)
+
+    const scored: { c: RadioCandidate; s: number }[] = []
+    for (const c of pool) {
+      if (taken.has(c.idx)) continue
+      if (c.artistId != null && (c.artistId === last || (perArtist.get(c.artistId) || 0) >= opts.maxPerArtist)) continue
+      const v = row(c.idx)
+      let dup = false
+      for (const t of taken) if (dot(v, row(t)) >= DUP) { dup = true; break }
+      if (dup) { taken.add(c.idx); continue } // עותק של שיר שכבר נבחר: לא יחזור בכלל
+      scored.push({ c, s: (1 - opts.recentWeight) * c.score + opts.recentWeight * dot(rc, v) })
+    }
+    if (!scored.length) break
+    scored.sort((a, b) => b.s - a.s)
+    const top = scored.slice(0, opts.topN)
+    const floor = top[top.length - 1].s
+    const w = top.map((t) => (t.s - floor + 0.02) ** 2)
+    let r = rand() * w.reduce((a, b) => a + b, 0), k = 0
+    while (k < w.length - 1 && (r -= w[k]) > 0) k++
+    const pick = top[k].c
+    picked.push(pick.idx); taken.add(pick.idx)
+    win.push(pick.artistId); if (win.length > opts.windowSize) win.shift()
+  }
+  return picked
+}

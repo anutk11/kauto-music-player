@@ -1,0 +1,401 @@
+/*
+ * מנהל הסריקה בתהליך הראשי: תור משימות מה-DB, תהליך עבודה (utilityProcess), כתיבת תוצאות, התקדמות.
+ */
+import { utilityProcess, app, type UtilityProcess } from 'electron'
+import path from 'node:path'
+import fs from 'node:fs'
+import os from 'node:os'
+import crypto from 'node:crypto'
+import { fingerprintFile } from './fingerprint'
+import { buildRadio, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
+import { f32ToF16Bytes, f16ToF32 } from './core'
+import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS } from './core'
+
+type Progress = {
+  running: boolean; done: number; skipped: number; errors: number; total: number
+  perMinute: number; etaMinutes: number | null; current: string | null; message: string | null
+}
+
+export function createScanner(db: any, send: (channel: string, data: any) => void) {
+  let child: UtilityProcess | null = null
+  let ready: Promise<void> | null = null
+  let running = false, stopRequested = false
+  let stats = { done: 0, skipped: 0, errors: 0, total: 0, startedAt: 0, current: null as string | null, message: null as string | null }
+
+  const getSetting = (k: string, d: string) => db.prepare('SELECT value FROM rec_settings WHERE key = ?').get(k)?.value ?? d
+  const setSetting = (k: string, v: string) => db.prepare('INSERT INTO rec_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(k, v)
+
+  const maxSeconds = () => Number(getSetting('max_seconds', String(DEFAULT_MAX_SECONDS))) || DEFAULT_MAX_SECONDS
+
+  /** המודל לא נשלח עם האפליקציה (רישיון CC BY-NC-SA): מחפשים אותו בכמה מקומות */
+  function findModel(): string | null {
+    const cands = [
+      path.join(app.getPath('userData'), 'models', 'effnet.onnx'),
+      path.join(process.cwd(), 'models', 'effnet.onnx'),
+      path.join(process.resourcesPath || '', 'models', 'effnet.onnx'),
+    ]
+    return cands.find((c) => fs.existsSync(c)) || null
+  }
+  function ffmpegBin(): string {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const p: string = require('ffmpeg-static')
+    return p.replace('app.asar', 'app.asar.unpacked') // בגרסה ארוזה הקובץ יושב מחוץ ל-asar
+  }
+
+  const progress = (): Progress => {
+    const elapsed = (Date.now() - stats.startedAt) / 60000
+    const finished = stats.done + stats.skipped + stats.errors
+    const perMinute = elapsed > 0.05 ? finished / elapsed : 0
+    return {
+      running, done: stats.done, skipped: stats.skipped, errors: stats.errors, total: stats.total,
+      perMinute: Math.round(perMinute * 10) / 10,
+      etaMinutes: perMinute > 0 ? Math.round((stats.total - finished) / perMinute) : null,
+      current: stats.current, message: stats.message,
+    }
+  }
+  /* ----------------- שכנים (בדיקת איכות במעבדה) ----------------- */
+  // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
+  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array } | null = null
+  let labels: string[] | null = null
+  function loadIndex() {
+    if (index) return index
+    const rows: any[] = db.prepare("SELECT track_id, vector, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?").all(ALGO_VERSION)
+    const vecs = new Float32Array(rows.length * EMB_DIMS), ids: number[] = [], excl = new Uint8Array(rows.length)
+    rows.forEach((r, i) => { vecs.set(bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), i * EMB_DIMS); ids.push(r.track_id); excl[i] = r.exclude_radio ? 1 : 0 })
+    return (index = { ids, vecs, excl })
+  }
+  function styleLabels(): string[] {
+    if (labels) return labels
+    const m = findModel()
+    try { labels = JSON.parse(fs.readFileSync(path.join(path.dirname(m || ''), 'effnet.json'), 'utf8')).classes } catch { labels = [] }
+    return labels!
+  }
+  /** סגנונות מובילים של שיר, מתוך ה-activations השמורים: [{name, p}] */
+  function topStyles(trackId: number, n: number) {
+    const row = db.prepare('SELECT activations FROM track_analysis WHERE track_id = ?').get(trackId)
+    if (!row?.activations) return []
+    const a = bytesToF32(new Uint8Array(row.activations.buffer, row.activations.byteOffset, row.activations.byteLength))
+    const L = styleLabels()
+    return Array.from(a, (p, i) => ({ name: (L[i] || String(i)).replace('---', ' / '), p: Math.round(p * 100) / 100 }))
+      .sort((x, y) => y.p - x.p).slice(0, n)
+  }
+  const trackRow = (id: number) => db.prepare('SELECT t.*, a.name AS artist_name FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id WHERE t.id = ?').get(id)
+
+  /* משקלי הציון (נקודות שמורידים מהדמיון). ערכי ברירת המחדל הם ניחוש התחלתי - מכוונים במעבדה לפי האוזן */
+  const WEIGHT_DEFAULTS = { sameArtist: 0.05, dislikeTrack: 0.15, dislikeArtist: 0.1 }
+  type Weights = typeof WEIGHT_DEFAULTS
+  const getWeights = (): Weights => {
+    const w: any = { ...WEIGHT_DEFAULTS }
+    for (const k of Object.keys(WEIGHT_DEFAULTS)) { const v = Number(getSetting('w_' + k, '')); if (getSetting('w_' + k, '') !== '' && Number.isFinite(v)) w[k] = v }
+    return w
+  }
+  const setWeights = (w: Partial<Weights>) => { for (const [k, v] of Object.entries(w)) if (k in WEIGHT_DEFAULTS) setSetting('w_' + k, String(Math.max(0, Math.min(1, Number(v))))) }
+
+  const isDisliked = (kind: 'track' | 'artist', id: number | null | undefined) => id != null && !!db.prepare('SELECT 1 FROM rec_dislikes WHERE kind = ? AND id = ?').get(kind, id)
+  /** סימון/ביטול "פחות אהוב". מחזיר את המצב החדש */
+  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
+    if (isDisliked(kind, id)) { db.prepare('DELETE FROM rec_dislikes WHERE kind = ? AND id = ?').run(kind, id); return false }
+    db.prepare('INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES (?, ?)').run(kind, id); return true
+  }
+  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId) })
+
+  /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
+  // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
+  async function exportAnalysis(dir: string, half: boolean) {
+    const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, ar.name AS artist
+      FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id
+      WHERE a.status = 'done' AND a.algo_version = ? ORDER BY a.track_id`).all(ALGO_VERSION)
+    let computed = 0
+    const setFp = db.prepare('UPDATE track_analysis SET fingerprint = ? WHERE track_id = ?')
+    for (const r of rows) if (!r.fingerprint) { try { r.fingerprint = await fingerprintFile(r.file_path); setFp.run(r.fingerprint, r.track_id); computed++ } catch { /* הקובץ חסר: השיר ייוצא בלי טביעה, ויותאם בטלפון לפי שם ומשך */ } }
+    const bpv = half ? 2 : 4
+    const buf = Buffer.alloc(rows.length * EMB_DIMS * bpv)
+    let maxErr = 0
+    rows.forEach((r, i) => {
+      const v = bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength))
+      const out = half ? f32ToF16Bytes(v) : f32ToBytes(v)
+      buf.set(out, i * EMB_DIMS * bpv)
+    })
+    // מדידת הפגיעה בדיוק (רק בייצוא חצי דיוק): הפרש מרבי בדמיון על זוגות אקראיים מהנתונים שלך
+    if (half && rows.length > 1) {
+      const rd = (i: number) => { const o = new Float32Array(EMB_DIMS); const b = buf.subarray(i * EMB_DIMS * 2, (i + 1) * EMB_DIMS * 2); for (let d = 0; d < EMB_DIMS; d++) o[d] = f16ToF32(b.readUInt16LE(d * 2)); return o }
+      const full = (i: number) => bytesToF32(new Uint8Array(rows[i].vector.buffer, rows[i].vector.byteOffset, rows[i].vector.byteLength))
+      for (let k = 0; k < 2000; k++) { const a = Math.floor(Math.random() * rows.length), b = Math.floor(Math.random() * rows.length); maxErr = Math.max(maxErr, Math.abs(dot(full(a), full(b)) - dot(rd(a), rd(b)))) }
+    }
+    const manifest = {
+      format: 'kauto-analysis', version: 1, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
+      tracks: rows.map((r) => ({ fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio })),
+    }
+    await fs.promises.mkdir(dir, { recursive: true })
+    await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
+    await fs.promises.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+    await fs.promises.writeFile(path.join(dir, 'README.txt'), EXPORT_README)
+    return { count: rows.length, bytes: buf.length, dtype: manifest.dtype, fingerprintsComputed: computed, withoutFingerprint: rows.filter((r) => !r.fingerprint).length, maxCosineError: half ? maxErr : 0 }
+  }
+
+  /* ----------------- תור חכם ----------------- */
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize']
+  const getRadioOpts = (): RadioOpts => {
+    const o: any = { ...RADIO_DEFAULTS }
+    for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
+    return o
+  }
+  const setRadioOpts = (p: Partial<RadioOpts>) => {
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100] }
+    for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
+    return getRadioOpts()
+  }
+  /** שירים להמשך התור לפי דמיון לשירי המקור. מחזיר [] אם אף שיר מקור לא נותח (הקורא חוזר לשיטה הישנה). */
+  function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number) {
+    const ix = loadIndex()
+    const seedIdx = seedIds.map((id) => ix.ids.indexOf(id)).filter((i) => i >= 0)
+    if (!seedIdx.length) return []
+    const opts = getRadioOpts(), w = getWeights()
+    // וקטור המקור: ממוצע שירי המקור, מנורמל
+    const q = new Float32Array(EMB_DIMS)
+    for (const si of seedIdx) { const v = ix.vecs.subarray(si * EMB_DIMS, (si + 1) * EMB_DIMS); for (let d = 0; d < EMB_DIMS; d++) q[d] += v[d] }
+    let nn = 0; for (let d = 0; d < EMB_DIMS; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
+    for (let d = 0; d < EMB_DIMS; d++) q[d] /= nn
+
+    const skip = new Set<number>([...excludeIds, ...historyIds])
+    const raw: { i: number; s: number }[] = []
+    for (let i = 0; i < ix.ids.length; i++) {
+      if (ix.excl[i] || skip.has(ix.ids[i])) continue
+      raw.push({ i, s: dot(q, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) })
+    }
+    raw.sort((a, b) => b.s - a.s)
+    const top = raw.slice(0, 600) // מספיק למאגר מועמדים; השאר רחוקים מהמקור
+
+    const artistOf = new Map<number, number | null>()
+    const ask = (ids: number[]) => {
+      for (let i = 0; i < ids.length; i += 500) {
+        const chunk = ids.slice(i, i + 500)
+        for (const r of db.prepare(`SELECT id, artist_id FROM tracks WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as any[]) artistOf.set(r.id, r.artist_id)
+      }
+    }
+    ask([...top.map((t) => ix.ids[t.i]), ...historyIds, ...seedIds])
+    const disT = new Set<number>(), disA = new Set<number>()
+    for (const r of db.prepare('SELECT kind, id FROM rec_dislikes').all() as any[]) (r.kind === 'track' ? disT : disA).add(r.id)
+    const seedArtists = new Set(seedIds.map((id) => artistOf.get(id)).filter((a) => a != null))
+
+    const cands = top.map(({ i, s }) => {
+      const id = ix.ids[i], a = artistOf.get(id) ?? null
+      const score = s - (a != null && seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(id) ? w.dislikeTrack : 0) - (a != null && disA.has(a) ? w.dislikeArtist : 0)
+      return { idx: i, artistId: a, score }
+    })
+    const hist = historyIds.map((id) => artistOf.get(id) ?? null)
+    const picked = buildRadio(ix.vecs, EMB_DIMS, seedIdx, cands, hist, count, opts)
+    return picked.map((i) => trackRow(ix.ids[i]))
+  }
+
+  function neighbors(trackId: number, k = 5) {
+    const ix = loadIndex()
+    const qi = ix.ids.indexOf(trackId)
+    if (qi < 0) return { error: 'השיר הזה עוד לא נותח' }
+    const q = ix.vecs.subarray(qi * EMB_DIMS, (qi + 1) * EMB_DIMS)
+    const scored: { i: number; s: number }[] = []
+    for (let i = 0; i < ix.ids.length; i++) { if (i !== qi) scored.push({ i, s: dot(q, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) }) }
+    scored.sort((a, b) => b.s - a.s)
+
+    // מאגר מועמדים לפי דמיון גולמי, ואז מחילים קנסות ומדרגים מחדש: אותו אמן יורד, "פחות אהוב" יורד
+    const w = getWeights()
+    const qTrack = trackRow(trackId)
+    const info = db.prepare('SELECT artist_id FROM tracks WHERE id = ?')
+    const head = scored.slice(0, 150)
+    const duplicateCount = head.filter((x) => x.s >= DUP).length // עותקים זהים של אותו שיר בספרייה: לא מוצגים כהתאמה
+    const pool = head.filter((x) => x.s < DUP).map(({ i, s }) => {
+      const id = ix.ids[i]
+      const artistId = info.get(id)?.artist_id ?? null
+      const sameArtist = artistId != null && artistId === qTrack?.artist_id
+      const dTrack = isDisliked('track', id), dArtist = isDisliked('artist', artistId)
+      const final = s - (sameArtist ? w.sameArtist : 0) - (dTrack ? w.dislikeTrack : 0) - (dArtist ? w.dislikeArtist : 0)
+      return { i, s, final, sameArtist, dTrack, dArtist }
+    }).sort((a, b) => b.final - a.final).slice(0, k)
+
+    const qStyles = topStyles(trackId, 5)
+    const qSet = new Set(qStyles.map((x) => x.name))
+    return {
+      query: { track: qTrack, styles: qStyles.slice(0, 3) },
+      analyzedCount: ix.ids.length, weights: w, duplicateCount,
+      neighbors: pool.map((c) => {
+        const id = ix.ids[c.i], st = topStyles(id, 5)
+        return {
+          track: trackRow(id), score: Math.round(c.final * 1000) / 1000, rawScore: Math.round(c.s * 1000) / 1000,
+          sameArtist: c.sameArtist, dislikedTrack: c.dTrack, dislikedArtist: c.dArtist,
+          styles: st.slice(0, 3), shared: st.filter((x) => qSet.has(x.name)).map((x) => x.name), excludedFromRadio: !!ix.excl[c.i],
+        }
+      }),
+    }
+  }
+  /** חיפוש בין שירים שנותחו (ריק = 10 אקראיים) */
+  function findAnalyzed(query: string) {
+    const q = `%${(query || '').trim()}%`
+    const base = `SELECT t.*, ar.name AS artist_name FROM tracks t JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' LEFT JOIN artists ar ON ar.id = t.artist_id`
+    return q === '%%' ? db.prepare(`${base} ORDER BY RANDOM() LIMIT 10`).all()
+      : db.prepare(`${base} WHERE t.title LIKE ? OR ar.name LIKE ? LIMIT 30`).all(q, q)
+  }
+
+  const emit = () => send('rec-progress', progress())
+
+  function startChild(modelPath: string): Promise<void> {
+    if (ready && child) return ready
+    child = utilityProcess.fork(path.join(__dirname, 'scan-worker.js'), [], { serviceName: 'kauto-scan' })
+    try { if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL) } catch { /* לא קריטי */ }
+    child.on('exit', () => { child = null; ready = null })
+    ready = new Promise<void>((resolve, reject) => {
+      const onMsg = (m: any) => {
+        if (m.type === 'ready') { child?.off('message', onMsg); resolve() }
+        else if (m.type === 'init-error') { child?.off('message', onMsg); reject(new Error(m.error)) }
+      }
+      child!.on('message', onMsg)
+      child!.postMessage({ type: 'init', modelPath, ffmpegPath: ffmpegBin(), threads: 1 })
+    })
+    return ready
+  }
+
+  function runJob(job: any): Promise<any> {
+    return new Promise((resolve) => {
+      const cleanup = () => { child?.off('message', onMsg); child?.off('exit', onExit) }
+      const onMsg = (m: any) => { if (m.type === 'result' && m.trackId === job.trackId) { cleanup(); resolve(m) } }
+      const onExit = () => { cleanup(); resolve({ type: 'result', trackId: job.trackId, status: 'error', error: 'תהליך הסריקה נעצר באמצע' }) }
+      child!.on('message', onMsg); child!.on('exit', onExit)
+      child!.postMessage({ type: 'job', ...job })
+    })
+  }
+
+  const upsert = db.prepare(`
+    INSERT INTO track_analysis (track_id, status, algo_version, vector, activations, patches, duration_sec, decode_ms, infer_ms, fingerprint, exclude_radio, error, analyzed_at)
+    VALUES (@track_id, @status, @algo_version, @vector, @activations, @patches, @duration_sec, @decode_ms, @infer_ms, @fingerprint, @exclude_radio, @error, @analyzed_at)
+    ON CONFLICT(track_id) DO UPDATE SET status=excluded.status, algo_version=excluded.algo_version, vector=excluded.vector, activations=excluded.activations,
+      patches=excluded.patches, duration_sec=excluded.duration_sec, decode_ms=excluded.decode_ms, infer_ms=excluded.infer_ms, fingerprint=excluded.fingerprint,
+      exclude_radio=excluded.exclude_radio, error=excluded.error, analyzed_at=excluded.analyzed_at`)
+
+  function save(t: any, r: any) {
+    const done = r.status === 'done'
+    upsert.run({
+      track_id: t.id, status: r.status, algo_version: ALGO_VERSION,
+      vector: done ? Buffer.from(f32ToBytes(r.vector)) : null,
+      activations: done ? Buffer.from(f32ToBytes(r.activations)) : null,
+      patches: r.patches ?? null, duration_sec: r.durationSec ?? t.duration ?? null,
+      decode_ms: r.decodeMs ?? null, infer_ms: r.inferMs ?? null, fingerprint: r.fingerprint ?? null,
+      exclude_radio: looksLikeMix(t.title) ? 1 : 0, error: r.error ?? null, analyzed_at: Date.now(),
+    })
+  }
+
+  /** מתחיל סריקה של שירים שעוד לא נותחו (או שנותחו בגרסת אלגוריתם אחרת). limit=0 => כולם */
+  async function start(limit: number) {
+    if (running) return progress()
+    const model = findModel()
+    if (!model) { stats.message = 'קובץ המודל לא נמצא. שים את effnet.onnx בתיקיית models ליד הפרויקט.'; emit(); return progress() }
+
+    const rows: any[] = db.prepare(`
+      SELECT t.id, t.title, t.file_path, t.duration FROM tracks t
+      LEFT JOIN track_analysis a ON a.track_id = t.id
+      WHERE a.track_id IS NULL OR a.status = 'error' OR (a.status = 'done' AND a.algo_version != ?)
+      ORDER BY RANDOM() ${limit > 0 ? 'LIMIT ' + Math.floor(limit) : ''}`).all(ALGO_VERSION)
+    if (!fs.existsSync(ffmpegBin())) {
+      stats.message = 'ffmpeg.exe לא נמצא. הרץ בתיקיית הפרויקט: node node_modules\\ffmpeg-static\\install.js'
+      emit(); return progress()
+    }
+    stats = { done: 0, skipped: 0, errors: 0, total: rows.length, startedAt: Date.now(), current: null, message: null }
+    running = true; stopRequested = false; emit()
+
+    ;(async () => {
+      try {
+        await startChild(model)
+        const limitSec = maxSeconds()
+        for (const t of rows) {
+          if (stopRequested) break
+          stats.current = t.title; 
+          let r: any
+          if (isTooLong(t.duration, limitSec)) r = { status: 'skipped_long', durationSec: t.duration } // תגית אומרת שארוך: לא מפענחים בכלל
+          else {
+            // קובץ זהה (אותה טביעת אצבע) שכבר נותח, למשל עותק בתיקייה אחרת: מעתיקים את הניתוח במקום לפענח שוב
+            let fp: string | null = null
+            try { fp = await fingerprintFile(t.file_path) } catch { /* הקובץ חסר: ייכשל בפענוח ויירשם כשגיאה */ }
+            const same = fp && db.prepare("SELECT * FROM track_analysis WHERE fingerprint = ? AND status = 'done' AND algo_version = ? AND track_id != ? LIMIT 1").get(fp, ALGO_VERSION, t.id)
+            if (same) {
+              r = { status: 'done', vector: bytesToF32(new Uint8Array(same.vector.buffer, same.vector.byteOffset, same.vector.byteLength)), activations: bytesToF32(new Uint8Array(same.activations.buffer, same.activations.byteOffset, same.activations.byteLength)), patches: same.patches, durationSec: same.duration_sec, decodeMs: 0, inferMs: 0 }
+            } else {
+              r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES })
+            }
+            if (fp) r.fingerprint = fp
+          }
+          if (r.status === 'error' && /ENOENT|EACCES|נעצר באמצע/.test(r.error || '')) {
+            stats.message = 'הסריקה נעצרה: ' + r.error; break // בעיית תשתית, לא בעיה בשיר - לא מסמנים אותו כשגיאה
+          }
+          save(t, r); if (r.status === 'done') index = null
+          if (r.status === 'done') stats.done++; else if (r.status === 'skipped_long' || r.status === 'skipped_short') stats.skipped++; else stats.errors++
+          emit()
+        }
+      } catch (e: any) {
+        stats.message = 'שגיאה בהפעלת הסריקה: ' + String(e?.message || e)
+      } finally {
+        running = false; stats.current = null; emit()
+      }
+    })()
+    return progress()
+  }
+
+  /** "סרוק בכל זאת" לשיר בודד שדולג בגלל אורך */
+  async function scanOne(trackId: number) {
+    const model = findModel(); if (!model) return { ok: false, error: 'המודל לא נמצא' }
+    const t = db.prepare('SELECT id, title, file_path, duration FROM tracks WHERE id = ?').get(trackId)
+    if (!t) return { ok: false, error: 'שיר לא נמצא' }
+    await startChild(model)
+    const r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec: 3600, rejectLonger: false, hintSec: t.duration || 0, patches: DEFAULT_PATCHES })
+    try { r.fingerprint = await fingerprintFile(t.file_path) } catch { /* ignore */ }
+    save(t, r); index = null
+    return { ok: r.status === 'done', error: r.error }
+  }
+
+  function summary() {
+    const c = (s: string) => db.prepare('SELECT COUNT(*) n FROM track_analysis WHERE status = ?').get(s).n
+    const withModel = !!findModel()
+    return {
+      modelFound: withModel, algoVersion: ALGO_VERSION, maxSeconds: maxSeconds(),
+      totalTracks: db.prepare('SELECT COUNT(*) n FROM tracks').get().n,
+      done: c('done'), skippedLong: c('skipped_long'), skippedShort: c('skipped_short'), errors: c('error'),
+      excludedFromRadio: db.prepare('SELECT COUNT(*) n FROM track_analysis WHERE exclude_radio = 1').get().n,
+      progress: progress(),
+    }
+  }
+  const listByStatus = (status: string) => db.prepare(`
+    SELECT t.id, t.title, t.duration, a.error, ar.name AS artist_name
+    FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id
+    WHERE a.status = ? ORDER BY t.duration DESC LIMIT 300`).all(status)
+
+  /** בדיקת עשן: ONNX + ffmpeg נטענים מתוך התהליך (רלוונטי במיוחד באפליקציה ארוזה) */
+  async function smoke() {
+    const model = findModel(); if (!model) return { error: 'המודל לא נמצא' }
+    try { await startChild(model) } catch (e: any) { return { error: 'טעינה נכשלה: ' + e.message } }
+    return new Promise((resolve) => {
+      const on = (m: any) => { if (m.type === 'smoke-result') { child?.off('message', on); resolve({ ...m, packaged: app.isPackaged, modelSha256: crypto.createHash('sha256').update(fs.readFileSync(model)).digest('hex') }) } }
+      child!.on('message', on); child!.postMessage({ type: 'smoke' })
+    })
+  }
+
+  return {
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, progress, neighbors, findAnalyzed, getWeights, setWeights, toggleDislike, getPrefs,
+    stop: () => { stopRequested = true },
+    setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
+    listSkippedLong: () => listByStatus('skipped_long'),
+    listErrors: () => listByStatus('error'),
+    shutdown: () => { try { child?.kill() } catch { /* ignore */ } },
+  }
+}
+
+const EXPORT_README = `ייצוא ניתוח של Kauto (לאפליקציית האנדרואיד)
+
+קבצים:
+  vectors.bin    count שורות; כל שורה = dims מספרים (dtype), little-endian. הווקטורים כבר מנורמלים (אורך 1), לכן דמיון = מכפלה סקלרית.
+  manifest.json  מטא-דאטה לכל שורה, באותו סדר: { fp, title, artist, album, durationSec, excludeRadio }.
+
+טביעת אצבע (fp) של קובץ שמע, להתאמת שיר בין מכשירים גם כששמו שונה:
+  "<גודל הקובץ בבתים>-<20 התווים הראשונים של SHA-1 בהקס>"
+  ה-SHA-1 מחושב על 64KB מאמצע הקובץ (מתחיל ב-max(0, size/2 - 32768), חלוקה שלמה) ואחריהם 64KB מהסוף (מתחיל ב-max(0, size-65536)); אם הקובץ קצר יותר קוראים מה שיש.
+  התאמה: זהה בבתים בלבד (קובץ שהומר/קודד מחדש לא יותאם; אז מתאימים לפי כותרת+אמן+משך).
+
+דמיון בין שירים: cos = dot(a, b). שירים עם דמיון >= 0.995 נחשבים אותו שיר.
+אלגוריתם הניתוח (algo) חייב להיות זהה בין המכשירים, אחרת אי אפשר להשוות וקטורים.
+`

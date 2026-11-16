@@ -1,0 +1,54 @@
+{
+  "name": "kauto-music-player",
+  "version": "1.0.0",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "vite",
+    "postinstall": "electron-builder install-app-deps",
+    "build": "tsc && vite build && electron-builder",
+    "android:web": "vite build --config vite.android.config.ts",
+    "android:sync": "npm run android:web && npx cap sync android"
+  },
+  "build": {
+    "appId": "com.kauto.musicplayer",
+    "files": [
+      "dist",
+      "dist-electron",
+      "package.json",
+      "!node_modules/onnxruntime-node/bin/napi-v3/{linux,darwin}/**"
+    ],
+    "asarUnpack": [
+      "node_modules/better-sqlite3/**",
+      "node_modules/onnxruntime-node/**",
+      "node_modules/ffmpeg-static/**"
+    ]
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.3",
+    "@capacitor/app": "^6.0.3",
+    "@capacitor/core": "^6.2.3",
+    "better-sqlite3": "^11.0.0",
+    "ffmpeg-static": "^5.3.0",
+    "lucide-react": "^0.378.0",
+    "music-metadata": "^7.14.0",
+    "onnxruntime-node": "^1.31.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.3",
+    "@types/better-sqlite3": "^7.6.10",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "autoprefixer": "^10.4.19",
+    "electron": "^30.0.0",
+    "electron-builder": "^24.13.3",
+    "postcss": "^8.4.38",
+    "tailwindcss": "^3.4.3",
+    "typescript": "^5.4.5",
+    "vite": "^5.2.11",
+    "vite-plugin-electron": "^0.28.6",
+    "vite-plugin-electron-renderer": "^0.14.5"
+  }
+}

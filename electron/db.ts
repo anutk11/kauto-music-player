@@ -1,0 +1,105 @@
+import Database from 'better-sqlite3';
+import path from 'node:path';
+import { app } from 'electron';
+
+function addColumn(db: Database.Database, table: string, column: string, def: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+  }
+}
+
+export function setupDB() {
+  const dbPath = path.join(app.getPath('userData'), 'music-app-v3.sqlite');
+  const db = new Database(dbPath);
+
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = NORMAL');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS artists (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      mbid TEXT,
+      image_path TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS tracks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      artist_id INTEGER,
+      album TEXT,
+      file_path TEXT UNIQUE NOT NULL,
+      duration INTEGER,
+      FOREIGN KEY(artist_id) REFERENCES artists(id)
+    );
+  `);
+
+  // מיגרציות - מוסיפות עמודות חדשות למסד קיים בלי למחוק אותו
+  addColumn(db, 'artists', 'image_source', 'TEXT');            // embedded | web | manual
+  addColumn(db, 'artists', 'image_checked', 'INTEGER DEFAULT 0'); // ניסינו להוריד ולא נמצא
+  addColumn(db, 'tracks', 'replay_gain', 'REAL');              // dB, לנרמול עוצמה
+  addColumn(db, 'tracks', 'track_no', 'INTEGER');
+  addColumn(db, 'tracks', 'added_at', 'INTEGER');
+  addColumn(db, 'tracks', 'file_mtime', 'INTEGER');            // זמן שינוי הקובץ בעת הקריאה האחרונה (לריענון)
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist_id);
+    CREATE INDEX IF NOT EXISTS idx_artists_name ON artists(name);
+  `);
+
+  // פלייליסטים שמורים (אוסף אמנים) ושורשי התיקיות שיובאו לספרייה
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS playlists (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      created_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS playlist_artists (
+      playlist_id INTEGER NOT NULL,
+      artist_id INTEGER NOT NULL,
+      PRIMARY KEY (playlist_id, artist_id)
+    );
+    CREATE TABLE IF NOT EXISTS library_roots (
+      path TEXT PRIMARY KEY
+    );
+  `);
+
+  // מנוע ההמלצות: תוצאת ניתוח לכל שיר + הגדרות. נמחק אוטומטית יחד עם השיר (טריגר, כי foreign_keys כבוי)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS track_analysis (
+      track_id INTEGER PRIMARY KEY,
+      status TEXT NOT NULL,          -- done | skipped_long | error
+      algo_version TEXT,
+      vector BLOB,                   -- 1280 float32, מנורמל L2
+      activations BLOB,              -- 400 float32 (סגנונות Discogs)
+      patches INTEGER,
+      duration_sec REAL,
+      decode_ms INTEGER,
+      infer_ms INTEGER,
+      fingerprint TEXT,              -- גודל + hash של אמצע וסוף הקובץ, לזיהוי שיר בין מכשירים
+      exclude_radio INTEGER DEFAULT 0, -- מחרוזת/מיקס לפי השם: מוצא מהרדיו בלבד
+      error TEXT,
+      analyzed_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_analysis_status ON track_analysis(status);
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_analysis AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_analysis WHERE track_id = OLD.id; END;
+    CREATE TABLE IF NOT EXISTS artist_not_same (  -- זוגות אמנים שהמשתמש קבע שהם שונים (a < b)
+      a INTEGER NOT NULL,
+      b INTEGER NOT NULL,
+      PRIMARY KEY (a, b)
+    );
+    CREATE TABLE IF NOT EXISTS rec_dislikes (  -- 'פחות אהוב' ידני, על שיר או על אמן
+      kind TEXT NOT NULL,              -- track | artist
+      id INTEGER NOT NULL,
+      PRIMARY KEY (kind, id)
+    );
+    CREATE TABLE IF NOT EXISTS rec_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );
+  `);
+
+  return db;
+}
