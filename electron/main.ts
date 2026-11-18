@@ -337,7 +337,10 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-reset-feedback', () => scanner.resetFeedback())
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
-  ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20))
+  ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => {
+    try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20) }
+    catch (e: any) { console.error('rec-radio failed', e); return { tracks: [], seeds: [], reason: 'error', error: String(e?.message || e) } } // השגיאה מוצגת למשתמש במקום לדלג בשקט לשירים אקראיים
+  })
   ipcMain.handle('rec-compute-clusters', () => scanner.computeClusters())
   ipcMain.handle('rec-cluster-summary', () => scanner.clusterSummary())
   ipcMain.handle('rec-get-styles', () => scanner.getStyles())
@@ -701,9 +704,12 @@ app.whenReady().then(() => {
   })
 
   // גיבוי כשאין שיר מנותח להסתמך עליו: שירים אקראיים, אמן אחד לכל היותר בכל מקבץ, ובלי האמנים שנמצאים עכשיו בתור (אותו אמן לא חוזר ברצף)
-  ipcMain.handle('get-radio-tracks', (_e, avoidArtistIds: number[], excludeIds: number[], limit: number = 20) => {
+  ipcMain.handle('get-radio-tracks', (_e, avoidArtistIds: number[], excludeIds: number[], limit: number = 20, opts?: { analyzedOnly?: boolean; lastArtistId?: number | null }) => {
     const exclude = new Set(excludeIds || []), avoid = new Set(avoidArtistIds || [])
-    const rows = (db.prepare(`${TRACK_SELECT} ORDER BY RANDOM() LIMIT 1500`).all() as any[]).filter((t) => !exclude.has(t.id))
+    // אם יש ניתוח בספרייה, ההמשך האקראי לוקח רק שירים שנותחו (שלא ייכנסו לתור שירים שהמנוע לא מכיר)
+    const hasAnalysis = ((db.prepare("SELECT COUNT(*) n FROM track_analysis WHERE status = 'done'").get() as any).n || 0) > 0
+    const only = !!opts?.analyzedOnly && hasAnalysis
+    const rows = (db.prepare(`${TRACK_SELECT} ${only ? "WHERE t.id IN (SELECT track_id FROM track_analysis WHERE status = 'done' AND exclude_radio = 0)" : ''} ORDER BY RANDOM() LIMIT 1500`).all() as any[]).filter((t) => !exclude.has(t.id) && (opts?.lastArtistId == null || t.artist_id !== opts.lastArtistId))
     const picked: any[] = [], seen = new Set<number>()
     for (const pass of [0, 1]) { // מעבר 0: רק אמנים שלא בתור. מעבר 1 (אם חסר): גם הם, עדיין אחד לאמן
       for (const t of rows) {

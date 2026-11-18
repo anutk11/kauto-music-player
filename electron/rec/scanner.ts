@@ -192,7 +192,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     rows.forEach((r, ri) => { const i = posA.get(r.track_id); if (i === undefined || !hasAct[ri]) return; const v = ixa.ac.subarray(i * ACT_DIMS_N, (i + 1) * ACT_DIMS_N); abuf.set(half ? f32ToF16Bytes(v) : f32ToBytes(v), ri * ACT_DIMS_N * bpv) })
     const manifest = {
       format: 'kauto-analysis', version: 1, acts: { file: 'acts.bin', dims: ACT_DIMS_N, k: ixa.k }, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
-      tracks: rows.map((r, ri) => ({ hasAct: hasAct[ri], fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 })),
+      tracks: rows.map((r, ri) => ({ hasAct: hasAct[ri], file: String(r.file_path || '').split(/[\\/]/).pop() || null, fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 })),
       clusterCos: cl ? cl.cos : null,
     }
     await fs.promises.mkdir(dir, { recursive: true })
@@ -333,7 +333,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const idxOf = new Map<number, number>(ix.ids.map((id, i) => [id, i]))
     const usable = seedIds.filter((id) => idxOf.has(id)).slice(-5)
     const seedIdx = usable.map((id) => idxOf.get(id)!)
-    if (!seedIdx.length) return { tracks: [], seeds: [] }
+    if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
     seedIds = usable
     const opts = getRadioOpts(), w = getWeights()
     // וקטור המקור: ממוצע שירי המקור, מנורמל (בווקטורים המשולבים עם הסגנונות)
@@ -377,7 +377,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
     const { picked } = buildRadioAdaptive(sv.vecs, SD, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
     recordPicks(ix, seedIdx, top.map((t) => t.i), picked, getActWeight())
-    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable }
+    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch' }
   }
 
   function neighbors(trackId: number, k = 5) {

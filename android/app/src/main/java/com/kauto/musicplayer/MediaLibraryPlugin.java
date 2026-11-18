@@ -114,8 +114,9 @@ public class MediaLibraryPlugin extends Plugin {
                     MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.TRACK, MediaStore.Audio.Media.DATE_ADDED
                 };
                 JSArray out = new JSArray();
-                try (Cursor c = cr.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols,
-                        MediaStore.Audio.Media.IS_MUSIC + " != 0", null, null)) {
+                // כל קובץ שמע שהמכשיר מכיר, חוץ מצלצולים/התראות/שעוני מעורר. (בעבר: רק IS_MUSIC, וקבצים בתיקיות כמו Audiobooks/Podcasts/Recordings נפלו)
+                String sel = MediaStore.Audio.Media.IS_RINGTONE + " = 0 AND " + MediaStore.Audio.Media.IS_ALARM + " = 0 AND " + MediaStore.Audio.Media.IS_NOTIFICATION + " = 0";
+                try (Cursor c = cr.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols, sel, null, null)) {
                     if (c != null) {
                         while (c.moveToNext()) {
                             String data = c.getString(5);

@@ -34,7 +34,7 @@ declare global {
       getTracksByArtists: (ids: number[]) => Promise<Track[]>;
       getAllTracks: () => Promise<Track[]>;
       search: (q: string) => Promise<{ artists: Artist[]; tracks: Track[] }>;
-      getRadioTracks: (artistIds: number[], excludeIds: number[], limit?: number) => Promise<Track[]>;
+      getRadioTracks: (artistIds: number[], excludeIds: number[], limit?: number, opts?: { analyzedOnly?: boolean; lastArtistId?: number | null }) => Promise<Track[]>;
       findDuplicateArtists: (mode?: 'normal' | 'separated') => Promise<DupGroup[]>;
       markArtistsDifferent: (pairs: [number, number][]) => Promise<boolean>;
       mergeArtists: (targetId: number, sourceIds: number[], newName?: string) => Promise<boolean>;
@@ -59,6 +59,8 @@ const api = window.electronAPI;
 /* -------------------------------- עזרים -------------------------------- */
 const K: any = (window as any).__kauto; // קיים רק באפליקציית האנדרואיד
 const isAndroid = !!K?.isAndroid;
+/** למה התור החכם לא מצא המשך לפי הדמיון (מוצג כשהוא נופל לשירים מגוונים) */
+const RADIO_WHY: Record<string, string> = { noSeed: 'אף אחד מהשירים האחרונים בתור עוד לא נותח', noMatch: 'אין שירים מנותחים דומים מספיק לשירים האחרונים', noIndex: 'אין ניתוח מיובא בטלפון' };
 const mediaUrl = (p: string) => (isAndroid ? K.mediaUrl(p) : `media://file/${encodeURIComponent(p.replace(/\\/g, '/'))}`);
 
 const formatTime = (s: number) => {
@@ -395,7 +397,14 @@ export default function App() {
     try {
       const acts = list.find((f) => /acts\.bin$/i.test(f.name));
       const r = await K.importAnalysis(man, vec, setImportMsg, acts);
-      setImportMsg(`הושלם: ${r.byFp + r.byName} מתוך ${r.total} שירים בטלפון הותאמו (${r.byFp} לפי טביעת אצבע, ${r.byName} לפי שם). ${r.unmatched} בלי התאמה.`);
+      const matched = r.byFp + r.byFile + r.byName;
+      setImportMsg([
+        `הושלם: הותאמו ${r.exported - r.notClaimed} מתוך ${r.exported} השירים שנותחו במחשב.`,
+        `בטלפון נמצאו ${r.phoneTotal} שירים (${r.byFp} הותאמו לפי טביעת אצבע, ${r.byFile} לפי שם קובץ וגודל, ${r.byName} לפי שם שיר).`,
+        r.notClaimed > 0 ? `${r.notClaimed} שירים מהייצוא לא הותאמו: ${r.missingOnPhone} אין בטלפון (בספרייה שלו) קובץ באותו גודל, ${r.sameSizeOnPhone} יש קובץ באותו גודל אבל התוכן שונה.` : '',
+        r.notClaimed > 0 ? `דוגמאות:\n${(r.sample as string[]).join('\n')}` : '',
+        matched < r.total ? `${r.total - matched} שירים בטלפון בלי ניתוח (הם לא יופיעו בהמלצות).` : '',
+      ].filter(Boolean).join('\n'));
     } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); }
     setImportBusy(false);
   };
@@ -539,7 +548,7 @@ export default function App() {
     await refreshDuplicates();
     setIsScanning(false);
     setLibTab('folders');
-    showToast(isAndroid ? ((res.inFolder ?? 0) > 0 ? `הספרייה כוללת עכשיו את התיקייה שבחרת (${res.inFolder} שירים)` : 'לא נמצאו שירים בתיקייה. ייתכן שהיא עדיין לא נסרקה על ידי המכשיר') : res.added > 0 ? `נוספו ${res.added} שירים חדשים. אפשר להוריד עכשיו תמונות אמנים` : 'לא נמצאו שירים חדשים בתיקייה');
+    showToast(isAndroid ? ((res.inFolder ?? 0) > 0 ? `הספרייה כוללת עכשיו את התיקייה שבחרת (${res.inFolder} שירים)` : `לא נמצאו שירים בתיקייה (הספרייה לא שונתה). נבחר: ${(res as any).debug?.picked}. דוגמה לנתיב שיר במכשיר: ${(res as any).debug?.sample ?? 'אין שירים'}`) : res.added > 0 ? `נוספו ${res.added} שירים חדשים. אפשר להוריד עכשיו תמונות אמנים` : 'לא נמצאו שירים חדשים בתיקייה');
   };
 
   // אנדרואיד: חזרה לכל המוזיקה במכשיר (במקום תיקיות נבחרות)
@@ -821,7 +830,7 @@ export default function App() {
   };
 
   const removeRoot = async (rootPath: string) => {
-    if (!window.confirm('להסיר את התיקייה מהספרייה? הקבצים עצמם לא יימחקו.')) return;
+    if (!window.confirm(isAndroid ? 'להסתיר את התיקייה מהספרייה? הקבצים עצמם לא יימחקו, ואפשר להחזיר אותם דרך "הצג את כל המוזיקה במכשיר".' : 'להסיר את התיקייה מהספרייה? הקבצים עצמם לא יימחקו.')) return;
     await api.removeRoot(rootPath);
     setExpanded((e) => e.filter((x) => x !== rootPath && !x.startsWith(rootPath)));
     await Promise.all([loadArtists(), loadPlaylists()]);
@@ -978,7 +987,7 @@ export default function App() {
     }
     // תור חכם: ממשיכים אוטומטית לפי דמיון לשירי המקור; אם הם לא נותחו, חוזרים לשירים מאותם אמנים
     if (autoplay && queue.length > 0) {
-      let more: Track[] = [];
+      let more: Track[] = [], radioWhy = '';
       try {
         // מקור: השירים שכבר נותחו מבין האחרונים בתור (שירים שלא נותחו מדולגים). ננעל אחרי הצלחה, כדי שהתור לא יסחף
         const seeds = radioSeeds.current ?? queue.slice(-40).map((q) => q.track.id);
@@ -986,18 +995,21 @@ export default function App() {
         const r = await (window as any).electronAPI.recRadio(seeds, played, queue.map((q) => q.track.id), 20);
         more = r.tracks;
         if (more.length && !radioSeeds.current) radioSeeds.current = r.seeds;
-      } catch { more = []; }
+        if (!more.length) radioWhy = RADIO_WHY[r.reason as string] || (r.error ? `שגיאה: ${r.error}` : '');
+      } catch (e: any) { more = []; radioWhy = `שגיאה: ${String(e?.message || e)}`; }
       if (!more.length) {
-        // אין שיר מנותח להסתמך עליו: שירים מגוונים, בלי האמנים שהיו לאחרונה בתור
-        const artistIds = [...new Set(queue.slice(-10).map((q) => q.track.artist_id))];
-        more = await api.getRadioTracks(artistIds, queue.map((q) => q.track.id), 20);
+        // אין המשך מתאים לפי הדמיון: שירים מגוונים משירים שנותחו (אם יש ניתוח בספרייה), בלי האמנים האחרונים ובלי אמן השיר האחרון
+        const artistIds = [...new Set(queue.slice(-30).map((q) => q.track.artist_id))];
+        more = await api.getRadioTracks(artistIds, queue.map((q) => q.track.id), 20, { analyzedOnly: true, lastArtistId: queue[queue.length - 1]?.track.artist_id ?? null });
+        if (more.length) showToast(`אין המשך דומה מספיק${radioWhy ? ` (${radioWhy})` : ''}. מוסיף שירים מגוונים שנותחו`);
       }
       if (more.length) {
         setQueue((q) => [...q, ...more.map(mk)]);
         setIdx(idx + 1);
-        showToast('התור הורחב אוטומטית עם שירים נוספים');
+        if (!radioWhy) showToast('התור הורחב אוטומטית עם שירים נוספים');
         return;
       }
+      showToast(`התור החכם לא מצא המשך${radioWhy ? `: ${radioWhy}` : ''}`);
     }
     setIsPlaying(false);
   };
@@ -1839,8 +1851,8 @@ export default function App() {
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playFolder(folderMenu.path, false, false); setFolderMenu(null); }}><Folder size={14} /> נגן רק את התיקייה הזו</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playFolder(folderMenu.path, true); setFolderMenu(null); }}><Shuffle size={14} /> ערבוב</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { queueFolder(folderMenu.path); setFolderMenu(null); }}><ListMusic size={14} /> הוסף לתור</button>
-          {folderMenu.isRoot && (
-            <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2 border-t border-white/10 mt-1" onClick={() => { const p = folderMenu.path; setFolderMenu(null); removeRoot(p); }}><Trash2 size={14} /> הסר מהספרייה</button>
+          {(folderMenu.isRoot || isAndroid) && (
+            <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2 border-t border-white/10 mt-1" onClick={() => { const p = folderMenu.path; setFolderMenu(null); removeRoot(p); }}><Trash2 size={14} /> {folderMenu.isRoot ? 'הסר מהספרייה' : 'הסתר תיקייה זו'}</button>
           )}
         </FloatingMenu>
       )}
@@ -1935,7 +1947,7 @@ export default function App() {
               {importBusy ? 'מייבא...' : 'בחר קבצים'}
               <input type="file" multiple disabled={importBusy} onChange={(e) => doImport(e.target.files)} className="hidden" />
             </label>
-            {importMsg && <div className="mt-4 text-sm">{importMsg}</div>}
+            {importMsg && <div className="mt-4 text-sm whitespace-pre-line max-h-64 overflow-y-auto select-text">{importMsg}</div>}
             <div><button disabled={importBusy} onClick={() => setImportOpen(false)} className="mt-5 text-sm text-[#b3b3b3] underline disabled:opacity-40">סגור</button></div>
           </div>
         </div>

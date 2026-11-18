@@ -67,7 +67,15 @@ const rootOf = (p: string) => {
   const m = /^(\/storage\/emulated\/\d+\/[^/]+)\//.exec(p) || /^(\/storage\/(?!emulated)[^/]+\/[^/]+)\//.exec(p)
   return m ? m[1] : p.slice(0, p.lastIndexOf('/'))
 }
-const under = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith('/') ? dir : dir + '/')
+/** נרמול נתיב להשוואה: NFC, אותיות קטנות, וצורות שונות של אותו נפח אחסון (sdcard, self/primary, media_rw) */
+const npCache = new Map<string, string>()
+const np = (p: string) => {
+  let v = npCache.get(p); if (v !== undefined) return v
+  v = p.normalize('NFC').replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\/sdcard(?=\/|$)/i, '/storage/emulated/0').replace(/^\/storage\/self\/primary(?=\/|$)/i, '/storage/emulated/0').replace(/^\/mnt\/media_rw\//i, '/storage/').replace(/^\/mnt\/user\/\d+\/primary(?=\/|$)/i, '/storage/emulated/0').toLowerCase()
+  if (npCache.size > 200000) npCache.clear()
+  npCache.set(p, v); return v
+}
+const under = (p: string, dir: string) => { const a = np(p), b = np(dir); return a === b || a.startsWith(b + '/') }
 
 function rebuild() {
   const display = new Map<string, string>()
@@ -117,7 +125,7 @@ const getDirIndex = () => {
 }
 const roots = () => [...new Set(tracks.map((t) => rootOf(t.file_path)))].sort((a, b) => collator.compare(a, b))
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
-const tracksUnder = (dir: string) => { const pre = dir + '/'; return tracks.filter((t) => t.file_path.startsWith(pre)) }
+const tracksUnder = (dir: string) => tracks.filter((t) => under(t.file_path, dir) && np(t.file_path) !== np(dir))
 const byName = (a: Track, b: Track) => collator.compare(baseName(a.file_path), baseName(b.file_path))
 
 /* ---------------------------- ניתוח מיובא (וקטורים) ---------------------------- */
@@ -192,6 +200,16 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     const { fp } = await Native.fingerprints({ paths: cand.slice(i, i + 100).map((t) => t.file_path) })
     for (const t of cand.slice(i, i + 100)) { const r = fp[t.file_path] !== undefined ? rowByFp.get(fp[t.file_path]) : undefined; if (r !== undefined) { rowOf[t.id] = r; byFp++ } }
   }
+  // שלב 1ב: אותו שם קובץ ואותו גודל (למקרה שקריאת הקובץ לטביעת אצבע נכשלה)
+  const byFileKey = new Map<string, number>()
+  mt.forEach((t: any, i) => { if (t.file && t.fp) byFileKey.set(Number(t.fp.split('-')[0]) + '|' + np(t.file), i) })
+  let byFile = 0
+  const rawById0 = new Map(raw.map((r) => [r.id, r]))
+  for (const t of tracks) {
+    if (rowOf[t.id] !== undefined) continue
+    const r = rawById0.get(t.id)!, hit = byFileKey.get(r.size + '|' + np(r.path.slice(r.path.lastIndexOf('/') + 1)))
+    if (hit !== undefined) { rowOf[t.id] = hit; byFile++ }
+  }
   // שלב 2: שאר השירים לפי כותרת+אמן+משך (קובץ שהומר/קודד מחדש)
   onStep('מתאים לפי שם...')
   const byKey = new Map<string, number[]>()
@@ -214,11 +232,22 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     await idbSet('acts', { buf: abuf, dtype: man.dtype, k: man.acts.k ?? 0 })
   } else await idbSet('acts', null)
   await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))), cluster: Int16Array.from(mt.map((t) => t.cluster ?? -1)) })
+  // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
+  const claimed = new Set(Object.values(rowOf))
+  const phoneSizes = new Set(raw.map((r) => r.size))
+  let missingOnPhone = 0, sameSizeOnPhone = 0
+  const sample: string[] = []
+  mt.forEach((t, i) => {
+    if (claimed.has(i)) return
+    const size = t.fp ? Number(t.fp.split('-')[0]) : -1
+    if (phoneSizes.has(size)) sameSizeOnPhone++; else missingOnPhone++
+    if (sample.length < 12) sample.push(`${t.title} · ${t.artist}${phoneSizes.has(size) ? ' (יש בטלפון קובץ באותו גודל)' : ''}`)
+  })
   st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf, clusterCos: man.clusterCos ?? null }
   index = null; indexLoading = null
   save()
   await getIndex()
-  return { exported: man.count, byFp, byName, unmatched, total: tracks.length }
+  return { exported: man.count, byFp, byFile, byName, unmatched, total: tracks.length, notClaimed: man.count - claimed.size, missingOnPhone, sameSizeOnPhone, sample, phoneTotal: raw.length }
 }
 
 /* ---------------------------------- רדיו ---------------------------------- */
@@ -239,12 +268,12 @@ function groupsFor(ix: Index): Int16Array {
   groupCache = { key, ix, g }
   return g
 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[] }> {
-  const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [] }
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string }> {
+  const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [], reason: 'noIndex' }
   // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
   const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
   const seedIdx = usable.map((id) => ix.rowOfId.get(id)!)
-  if (!seedIdx.length) return { tracks: [], seeds: [] }
+  if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
   seedIds = usable
   const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
   const sv = simIndex(ix, opts.actWeight), SD = sv.dims
@@ -294,12 +323,24 @@ const api: Record<string, any> = {
   scanFolder: async (folder?: string) => {
     if (!raw.length) await scanDevice()
     const before = tracks.length
+    let used = folder, inFolder = tracks.length
     if (folder && folder !== 'device') {
-      const cur = (st.included ??= [])
-      if (!cur.some((d) => under(folder, d))) st.included = [...cur.filter((d) => !under(d, folder)), folder]
-      rebuild()
+      // מחפשים שירים תחת הנתיב שנבחר; אם אין (נפח או קידומת אחרים), מנסים לפי הנתיב היחסי בלי הנפח
+      const has = (d: string) => raw.some((r) => under(r.path, d))
+      if (!has(folder)) {
+        const rel = np(folder).replace(/^\/storage\/[^/]+\//, '')
+        const hit = rel ? raw.find((r) => np(r.path).includes('/' + rel + '/')) : undefined
+        if (hit) { const i = hit.path.toLowerCase().indexOf('/' + rel + '/'); if (i >= 0) used = hit.path.slice(0, i + rel.length + 1) }
+      }
+      if (used && has(used)) {
+        // רק אם נמצאו שירים: מגבילים את הספרייה לתיקייה. כך בחירה שלא תאמה לא מרוקנת את הספרייה
+        const cur = (st.included ??= [])
+        if (!cur.some((d) => under(used!, d))) st.included = [...cur.filter((d) => !under(d, used!)), used]
+        rebuild()
+        inFolder = tracksUnder(used).length
+      } else inFolder = 0
     }
-    return { added: Math.max(0, tracks.length - before), total: tracks.length, inFolder: folder ? tracksUnder(folder).length : tracks.length }
+    return { added: Math.max(0, tracks.length - before), total: tracks.length, inFolder, debug: { picked: folder, used, sample: raw[0]?.path ?? null, rawCount: raw.length } }
   },
   showAllMusic: async () => { st.included = null; st.excluded = []; rebuild(); return true },
   refreshLibrary: async () => {
@@ -320,9 +361,10 @@ const api: Record<string, any> = {
     return { artists: artists.filter((a) => a.name.toLowerCase().includes(q)).slice(0, 60), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q) || t.album.toLowerCase().includes(q)).slice(0, 300) }
   },
   // גיבוי כשאין שיר מנותח: אקראי, אמן אחד לכל היותר במקבץ, ובלי האמנים שכרגע בתור
-  getRadioTracks: async (avoidArtistIds: number[], excludeIds: number[], limit = 20) => {
+  getRadioTracks: async (avoidArtistIds: number[], excludeIds: number[], limit = 20, opts?: { analyzedOnly?: boolean; lastArtistId?: number | null }) => {
     const ex = new Set(excludeIds || []), avoid = new Set(avoidArtistIds || [])
-    const rows = shuffled(tracks.filter((t) => !ex.has(t.id)))
+    const ix = opts?.analyzedOnly ? await getIndex() : null // אם יש ניתוח מיובא, ההמשך האקראי רק משירים שנותחו
+    const rows = shuffled(tracks.filter((t) => !ex.has(t.id) && (!ix || (ix.rowOfId.has(t.id) && !ix.excl[ix.rowOfId.get(t.id)!])) && (opts?.lastArtistId == null || t.artist_id !== opts.lastArtistId)))
     const picked: Track[] = [], seen = new Set<number>()
     for (const pass of [0, 1]) {
       for (const t of rows) { if (picked.length >= limit) break; if (seen.has(t.artist_id) || (pass === 0 && avoid.has(t.artist_id))) continue; seen.add(t.artist_id); picked.push(t) }
@@ -379,7 +421,8 @@ const api: Record<string, any> = {
     return { path: dir, root, sep: '/', folders, tracks: direct.sort(byName), total_tracks: rows.length }
   },
   getFolderTracks: async (dir: string, recursive: boolean) => { const pre = dir + '/'; const list = tracksUnder(dir).filter((t) => recursive || !t.file_path.slice(pre.length).includes('/')); return list.sort((a, b) => collator.compare(a.file_path.slice(pre.length), b.file_path.slice(pre.length))) },
-  removeRoot: async (p: string) => { if (st.included) st.included = st.included.filter((d) => d !== p); else if (!st.excluded.includes(p)) st.excluded.push(p); rebuild(); return true },
+  // הסרת תיקייה (גם תת-תיקייה): תיקייה שנבחרה מהסייר יוצאת מרשימת הנבחרות, כל תיקייה אחרת נוספת לרשימת ההחרגות. הקבצים לא נמחקים
+  removeRoot: async (p: string) => { if (st.included?.some((d) => np(d) === np(p))) st.included = st.included.filter((d) => np(d) !== np(p)); else if (!st.excluded.some((d) => np(d) === np(p))) st.excluded.push(p); rebuild(); return true },
 
   recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId) }),
   recToggleLike: async (trackId: number) => { const a = (st.likes ||= []); const i = a.indexOf(trackId); if (i >= 0) a.splice(i, 1); else { a.push(trackId); const j = st.disT.indexOf(trackId); if (j >= 0) st.disT.splice(j, 1) } save(); return i < 0 },
