@@ -5,10 +5,11 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
-import { buildCombined } from '../../electron/rec/blend'
+import { createSimSpace, type SimSpace } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { f16ToF32 } from '../../electron/rec/core'
 import { clusterPenalty } from '../../electron/rec/cluster'
+import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
 interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
@@ -39,6 +40,12 @@ interface State {
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
   radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight">
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
+  weights?: { sameArtist: number; dislikeTrack: number; dislikeArtist: number }  // קנסות הניקוד, מיובאים מהמחשב
+  stylesLocal?: boolean                      // סומנה קבוצת סגנון בטלפון אחרי הייבוא: מחשבים קבוצות כאן במקום להשתמש בקבוצות של המחשב
+  // למידה ממשוב, כמו במחשב (rec_picks / rec_feedback): v/a = כמה הווקטור וכמה הסגנונות דחפו את השיר מעל המועמד הטיפוסי
+  picks?: Record<number, { v: number; a: number; ts: number }>
+  fb?: Record<number, { p: 0 | 1; v: number; a: number; ts: number }>
+  actAuto?: boolean                          // התאמה אוטומטית של משקל הסגנונות (ברירת מחדל: פעילה, כמו במחשב)
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
@@ -139,7 +146,10 @@ const DIMS = 1280
 let LUT: Float32Array | null = null
 const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
 
-interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array; cluster: Int16Array; ac: Float32Array | null; k: number }
+interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array; cluster: Int16Array; ac: Float32Array | null; k: number
+  pcArtist: Int32Array | null   // מזהה האמן במחשב לכל שיר (אחרי מיזוגי אמנים שנעשו שם), -1 = לא ידוע
+  grp: Int16Array | null; grpNames: string[]  // קבוצת הסגנון שהמחשב חישב לכל שיר, -1 = בלי קבוצה
+}
 let index: Index | null = null
 let indexLoading: Promise<Index | null> | null = null
 async function getIndex(): Promise<Index | null> {
@@ -155,30 +165,32 @@ async function getIndex(): Promise<Index | null> {
     const a16 = arec && ahalf ? new Uint16Array(arec.buf) : null, a32 = arec && !ahalf ? new Float32Array(arec.buf) : null
     const ac = arec ? new Float32Array(ids.length * 400) : null
     const vecs = new Float32Array(ids.length * DIMS), excl = new Uint8Array(ids.length), cluster = new Int16Array(ids.length).fill(-1), L = half ? lut() : null
+    const pcArtist = rec.pcArtist ? new Int32Array(ids.length).fill(-1) : null
+    const grpNames: string[] = rec.grpNames || [], grp = rec.grp ? new Int16Array(ids.length).fill(-1) : null
     rows.forEach((row, i) => {
       const o = i * DIMS, s = row * DIMS
       if (half) for (let d = 0; d < DIMS; d++) vecs[o + d] = L![src16![s + d]]
       else vecs.set(src32!.subarray(s, s + DIMS), o)
       excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
+      if (pcArtist) pcArtist[i] = rec.pcArtist[row]
+      if (grp) grp[i] = rec.grp[row]
       if (ac) { const so = row * 400; if (a16) for (let d = 0; d < 400; d++) ac[i * 400 + d] = L2![a16[so + d]]; else ac.set(a32!.subarray(so, so + 400), i * 400) }
     })
-    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k: arec?.k ?? 0 }
+    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k: arec?.k ?? 0, pcArtist, grp, grpNames }
     return index
   })()
   return indexLoading
 }
 
-const dotv = (a: Float32Array, ao: number, b: Float32Array, bo: number, n = DIMS) => { let s = 0; for (let d = 0; d < n; d++) s += a[ao + d] * b[bo + d]; return s }
 let lastPickedUri: string | null = null
-let combined: { ix: Index; key: string; vecs: Float32Array; dims: number } | null = null
-/** הווקטורים המשולבים עם סגנונות דיסקוגס לפי המשקל (אם יובא acts.bin); אחרת הווקטור לבד */
-function simIndex(ix: Index, w: number): { vecs: Float32Array; dims: number } {
-  if (!ix.ac || !ix.k || w <= 0) return { vecs: ix.vecs, dims: DIMS }
+let combined: { ix: Index; key: string; space: SimSpace } | null = null
+/** מרחב הדמיון: משולב עם סגנונות דיסקוגס לפי המשקל (אם יובא acts.bin), אחרת הווקטור לבד. אותו חישוב כמו במחשב, בלי עותק בזיכרון */
+function simIndex(ix: Index, w: number): SimSpace {
   const key = w.toFixed(3)
-  if (combined && combined.ix === ix && combined.key === key) return combined
-  const c = buildCombined(ix.vecs, DIMS, ix.ac, ix.ids.length, w, ix.k)
-  combined = { ix, key, vecs: c.vecs, dims: c.dims }
-  return combined
+  if (combined && combined.ix === ix && combined.key === key) return combined.space
+  const space = createSimSpace(ix.vecs, DIMS, ix.ac, ix.ids.length, w, ix.k)
+  combined = { ix, key, space }
+  return space
 }
 
 async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m: string) => void, actsFile?: File) {
@@ -233,7 +245,19 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     if (abuf.byteLength !== man.count * 400 * bpv) throw new Error('גודל acts.bin לא תואם ל-manifest')
     await idbSet('acts', { buf: abuf, dtype: man.dtype, k: man.acts.k ?? 0 })
   } else await idbSet('acts', null)
-  await idbSet('vectors', { buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))), cluster: Int16Array.from(mt.map((t) => t.cluster ?? -1)) })
+  // מזהה האמן במחשב וקבוצת הסגנון שהמחשב חישב: כך "אותו אמן" וחסימת סגנונות זהים בשני המכשירים
+  const hasPcArtist = mt.some((t: any) => t.artistId != null), hasGrp = mt.some((t: any) => t.group !== undefined)
+  const grpNames = [...new Set(mt.map((t: any) => t.group).filter(Boolean))] as string[]
+  const gIdx = new Map(grpNames.map((g, i) => [g, i]))
+  await idbSet('vectors', {
+    buf, dtype: man.dtype, excl: Uint8Array.from(mt.map((t) => (t.excludeRadio ? 1 : 0))), cluster: Int16Array.from(mt.map((t) => t.cluster ?? -1)),
+    pcArtist: hasPcArtist ? Int32Array.from(mt.map((t: any) => t.artistId ?? -1)) : null,
+    grp: hasGrp ? Int16Array.from(mt.map((t: any) => (t.group ? gIdx.get(t.group)! : -1))) : null, grpNames,
+  })
+  // הגדרות התור של המחשב (כולל משקל הסגנונות שנלמד שם): הטלפון מתנהג אותו דבר. ייבוא חוזר מעדכן אותן
+  if (man.radio) { st.radio = { ...defaults().radio, ...st.radio }; for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) st.radio[k] = v } }
+  if (man.weights) st.weights = { ...W, ...man.weights }
+  st.stylesLocal = false
   // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
   const claimed = new Set(Object.values(rowOf))
   const phoneSizes = new Set(raw.map((r) => r.size))
@@ -254,9 +278,64 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
 
 /* ---------------------------------- רדיו ---------------------------------- */
 const W = { sameArtist: 0.05, dislikeTrack: 0.15, dislikeArtist: 0.1 }
+const weights = () => ({ ...W, ...(st.weights || {}) })
+
+/* ------------------------- למידה ממשוב (כמו scanner.ts במחשב) ------------------------- */
+const MAX_PICKS = 3000
+const fbEvents = (): FeedbackEvent[] => Object.values(st.fb || {}).map((e) => ({ positive: e.p === 1, vecDev: e.v, actDev: e.a }))
+/** ה-share הממוצע של כל ההצעות, בלי קשר למשוב (מה "רגיל") */
+const baseShare = () => { const ps = Object.values(st.picks || {}); if (!ps.length) return 0; let s = 0; for (const p of ps) s += p.a / (Math.abs(p.v) + Math.abs(p.a) + 1e-9); return s / ps.length }
+/** המשקל שבשימוש: הנלמד (אם הלמידה האוטומטית פעילה ויש מספיק משוב), אחרת הידני / המיובא מהמחשב */
+function effectiveActWeight(): number {
+  const base = st.radio.actWeight
+  if (st.actAuto === false) return base
+  const ev = fbEvents(); if (ev.length < MIN_EVENTS) return base
+  return learnWeight(base, ev, baseShare()).weight
+}
+/** משוב על שיר שהוצע: נשמר רק אם התור החכם הציע אותו (אז יודעים מה דחף אותו); סימון חדש מחליף את הקודם; null מבטל */
+function setFeedback(trackId: number, positive: boolean | null) {
+  st.fb ||= {}
+  if (positive === null) { delete st.fb[trackId]; return }
+  const p = st.picks?.[trackId]; if (!p) return
+  st.fb[trackId] = { p: positive ? 1 : 0, v: p.v, a: p.a, ts: Date.now() }
+}
+/** לכל שיר שהתור הציע: כמה הווקטור וכמה הסגנונות העלו אותו מעל המועמד הטיפוסי במאגר */
+function recordPicks(ix: Index, seedIdx: number[], poolIdx: number[], picked: number[], w: number) {
+  if (!picked.length || w <= 0 || !ix.k || !ix.ac || !poolIdx.length) return
+  const D = DIMS, A = 400, ac = ix.ac
+  const hasAct = (i: number) => { const o = i * A; for (let d = 0; d < A; d++) if (ac[o + d] !== 0) return true; return false }
+  const qe = new Float32Array(D), qa = new Float32Array(A)
+  for (const si of seedIdx) { for (let d = 0; d < D; d++) qe[d] += ix.vecs[si * D + d]; if (hasAct(si)) for (let d = 0; d < A; d++) qa[d] += ac[si * A + d] }
+  const nrm = (x: Float32Array) => { let t = 0; for (let d = 0; d < x.length; d++) t += x[d] * x[d]; t = Math.sqrt(t) || 1; for (let d = 0; d < x.length; d++) x[d] /= t }
+  nrm(qe); nrm(qa)
+  const se = (i: number) => { let s = 0; for (let d = 0; d < D; d++) s += qe[d] * ix.vecs[i * D + d]; return s }
+  const sa = (i: number) => { if (!hasAct(i)) return 0; let s = 0; for (let d = 0; d < A; d++) s += qa[d] * ac[i * A + d]; return s }
+  let me = 0, ma = 0
+  for (const i of poolIdx) { me += se(i); ma += sa(i) }
+  me /= poolIdx.length; ma /= poolIdx.length
+  const now = Date.now(), picks = (st.picks ||= {})
+  for (const i of picked) picks[ix.ids[i]] = { v: (1 - w) * (se(i) - me), a: hasAct(i) ? w * ix.k * (sa(i) - ma) : 0, ts: now }
+  const keys = Object.keys(picks)
+  if (keys.length > MAX_PICKS) { keys.sort((x, y) => picks[Number(y)].ts - picks[Number(x)].ts); for (const k of keys.slice(MAX_PICKS)) delete picks[Number(k)] }
+  save()
+}
+function feedbackSummary() {
+  const ev = fbEvents(), base = st.radio.actWeight, auto = st.actAuto !== false
+  const l = learnWeight(base, ev, baseShare())
+  return { likes: (st.likes || []).length, dislikes: st.disT.length, attributed: ev.length, needed: MIN_EVENTS, base, learned: l.learned ? l.weight : null, signal: l.signal, auto, effective: auto && l.learned ? l.weight : base }
+}
+/** זהות אמן לתור: המזהה מהמחשב לשירים שנותחו (כדי שמיזוגי אמנים שנעשו במחשב יחולו גם כאן), אחרת המזהה בטלפון */
+const PC_ARTIST = 1_000_000_000
+const artistKey = (ix: Index, trackId: number): number | null => {
+  const i = ix.rowOfId.get(trackId)
+  if (i !== undefined && ix.pcArtist && ix.pcArtist[i] >= 0) return PC_ARTIST + ix.pcArtist[i]
+  return byId.get(trackId)?.artist_id ?? null
+}
 /** קבוצת סגנון לכל שיר באינדקס: מסומנים לפי האמן, השאר לפי הקרבה למרכזי הקבוצות */
 let groupCache: { key: string; ix: Index; g: Int16Array } | null = null
 function groupsFor(ix: Index): Int16Array {
+  // כמו במחשב: הקבוצות שהמחשב חישב, אלא אם סומנו קבוצות בטלפון אחרי הייבוא
+  if (ix.grp && !st.stylesLocal) return ix.grp
   const names = [...new Set(Object.values(st.styles))]
   const key = JSON.stringify(st.styles) + '|' + ix.ids.length
   if (groupCache && groupCache.ix === ix && groupCache.key === key) return groupCache.g
@@ -270,7 +349,7 @@ function groupsFor(ix: Index): Int16Array {
   groupCache = { key, ix, g }
   return g
 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string }> {
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null }> {
   const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [], reason: 'noIndex' }
   // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
   const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
@@ -278,29 +357,28 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
   seedIds = usable
   const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
-  const sv = simIndex(ix, opts.actWeight), SD = sv.dims
-  const q = new Float32Array(SD)
-  for (const si of seedIdx) for (let d = 0; d < SD; d++) q[d] += sv.vecs[si * SD + d]
-  let nn = 0; for (let d = 0; d < SD; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
-  for (let d = 0; d < SD; d++) q[d] /= nn
+  const actW = effectiveActWeight()
+  const space = simIndex(ix, actW), w = weights()
+  const q = space.query(seedIdx)
   const skip = new Set<number>([...excludeIds, ...historyIds])
   const sims: { i: number; s: number }[] = []
-  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i])) continue; sims.push({ i, s: dotv(q, 0, sv.vecs, i * SD, SD) }) }
+  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i])) continue; sims.push({ i, s: space.score(q, i) }) }
   sims.sort((a, b) => b.s - a.s)
   const disT = new Set(st.disT), disA = new Set(st.disA)
-  const seedArtists = new Set(seedIds.map((id) => byId.get(id)?.artist_id))
+  const seedArtists = new Set(seedIds.map((id) => artistKey(ix, id)))
   // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
   const cos = st.vec?.clusterCos ?? null
   let seedCl = -1
   { const cnt = new Map<number, number>(); for (const si of seedIdx) { const c = ix.cluster[si]; if (c >= 0) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
   const cands: RadioCandidate[] = sims.slice(0, 600).map(({ i, s }) => {
-    const t = byId.get(ix.ids[i])!, a = t.artist_id
+    const t = byId.get(ix.ids[i])!, a = artistKey(ix, t.id)
     const cp = cos && seedCl >= 0 ? clusterPenalty(cos, seedCl, ix.cluster[i], opts.clusterPenalty) : 0
-    return { idx: i, artistId: a, score: s - cp - (seedArtists.has(a) ? W.sameArtist : 0) - (disT.has(t.id) ? W.dislikeTrack : 0) - (disA.has(a) ? W.dislikeArtist : 0) }
+    return { idx: i, artistId: a, score: s - cp - (seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(t.id) ? w.dislikeTrack : 0) - (disA.has(t.artist_id) ? w.dislikeArtist : 0) }
   })
-  const hist = historyIds.map((id) => byId.get(id)?.artist_id ?? null)
-  const { picked } = buildRadioAdaptive(sv.vecs, SD, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
-  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable }
+  const hist = historyIds.map((id) => artistKey(ix, id))
+  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+  try { recordPicks(ix, seedIdx, cands.map((c) => c.idx), picked, actW) } catch { /* הלמידה לא קריטית לניגון */ }
+  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null }
 }
 
 const stylesList = () => {
@@ -437,12 +515,24 @@ const api: Record<string, any> = {
   removeRoot: async (p: string) => { if (st.included?.some((d) => np(d) === np(p))) st.included = st.included.filter((d) => np(d) !== np(p)); else if (!st.excluded.some((d) => np(d) === np(p))) st.excluded.push(p); rebuild(); return true },
 
   recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId) }),
-  recToggleLike: async (trackId: number) => { const a = (st.likes ||= []); const i = a.indexOf(trackId); if (i >= 0) a.splice(i, 1); else { a.push(trackId); const j = st.disT.indexOf(trackId); if (j >= 0) st.disT.splice(j, 1) } save(); return i < 0 },
-  recFeedbackSummary: async () => null, recSetActAuto: async () => null, recResetFeedback: async () => null,
-  recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const arr = kind === 'track' ? st.disT : st.disA; const i = arr.indexOf(id); if (i >= 0) arr.splice(i, 1); else arr.push(id); save(); return i < 0 },
+  recToggleLike: async (trackId: number) => {
+    const a = (st.likes ||= []); const i = a.indexOf(trackId)
+    if (i >= 0) { a.splice(i, 1); setFeedback(trackId, null) }
+    else { a.push(trackId); const j = st.disT.indexOf(trackId); if (j >= 0) st.disT.splice(j, 1); setFeedback(trackId, true) } // לייק מבטל "פחות אהוב"
+    save(); return i < 0
+  },
+  recFeedbackSummary: async () => feedbackSummary(),
+  recSetActAuto: async (on: boolean) => { st.actAuto = !!on; save(); return feedbackSummary() },
+  recResetFeedback: async () => { st.fb = {}; st.picks = {}; save(); return feedbackSummary() },
+  recToggleDislike: async (kind: 'track' | 'artist', id: number) => {
+    const arr = kind === 'track' ? st.disT : st.disA; const i = arr.indexOf(id)
+    if (i >= 0) { arr.splice(i, 1); if (kind === 'track') setFeedback(id, null) }
+    else { arr.push(id); if (kind === 'track') { const a = st.likes || []; const j = a.indexOf(id); if (j >= 0) a.splice(j, 1); setFeedback(id, false) } } // "פחות אהוב" מבטל לייק, כמו במחשב
+    save(); return i < 0
+  },
   recRadio: radio,
   recGetStyles: async () => stylesList(),
-  recSetArtistStyle: async (artistId: number, name: string | null) => { const n = (name || '').trim(); if (n) st.styles[artistId] = n; else delete st.styles[artistId]; save(); return stylesList() },
+  recSetArtistStyle: async (artistId: number, name: string | null) => { const n = (name || '').trim(); if (n) st.styles[artistId] = n; else delete st.styles[artistId]; st.stylesLocal = true; groupCache = null; save(); return stylesList() },
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
   recGetRadioOpts: async () => ({ ...st.radio }),
   recSetRadioOpts: async (o: any) => {

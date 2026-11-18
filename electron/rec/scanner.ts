@@ -8,7 +8,7 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
-import { prepareActs, calibrate, buildCombined, ACT_DIMS_N } from './blend'
+import { prepareActs, calibrate, createSimSpace, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
@@ -61,9 +61,15 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
   let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number } | null = null
   let labels: string[] | null = null
-  let combined: { key: string; ix: any; vecs: Float32Array; dims: number } | null = null
+  let combined: { key: string; ix: any; space: SimSpace } | null = null
+  // בזמן סריקה לא טוענים מחדש את כל הווקטורים אחרי כל שיר (זה חוסם את התהליך הראשי בכל מעבר שיר):
+  // משתמשים באינדקס הקיים עד RELOAD_EVERY_MS, וטוענים מחדש בסוף הסריקה
+  const RELOAD_EVERY_MS = 10 * 60 * 1000
+  let indexDirty = false, indexLoadedAt = 0
+  const invalidateIndex = () => { if (running && index) indexDirty = true; else { index = null; indexDirty = false } }
   function loadIndex() {
-    if (index) return index
+    if (index && (!indexDirty || Date.now() - indexLoadedAt < RELOAD_EVERY_MS)) return index
+    index = null; indexDirty = false; indexLoadedAt = Date.now()
     const rows: any[] = db.prepare("SELECT track_id, vector, activations, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?").all(ALGO_VERSION)
     const n = rows.length
     const vecs = new Float32Array(n * EMB_DIMS), ids: number[] = [], excl = new Uint8Array(n), rawAct = new Float32Array(n * ACT_DIMS_N), hasAct = new Uint8Array(n)
@@ -74,13 +80,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const ac = prepareActs(rawAct, n, hasAct)
     return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct) })
   }
-  /** הווקטורים לשימוש התור החכם וההתאמות: משולבים עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד) */
-  function simIndex() {
+  /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
+  function simIndex(): SimSpace {
     const ix = loadIndex(), w = getActWeight()
     const key = w.toFixed(3)
-    if (combined && combined.ix === ix && combined.key === key) return combined
-    const c = buildCombined(ix.vecs, EMB_DIMS, ix.ac, ix.ids.length, w, ix.k)
-    return (combined = { key, ix, vecs: c.vecs, dims: c.dims })
+    if (combined && combined.ix === ix && combined.key === key) return combined.space
+    const space = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, ix.ids.length, w, ix.k)
+    combined = { key, ix, space }
+    return space
   }
   function styleLabels(): string[] {
     if (labels) return labels
@@ -164,7 +171,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
   // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
   async function exportAnalysis(dir: string, half: boolean) {
-    const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, ar.name AS artist, st.grp AS style_group
+    const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, t.artist_id, ar.name AS artist, st.grp AS style_group
       FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN artist_style st ON st.artist_id = t.artist_id
       WHERE a.status = 'done' AND a.algo_version = ? ORDER BY a.track_id`).all(ALGO_VERSION)
     const cl = getClusters()
@@ -187,13 +194,17 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     }
     // סגנונות דיסקוגס (400 פעילויות אחרי הכנה: שורש, מרכוז, נרמול), באותו סדר שורות; שורה בלי פעילויות = אפסים
     const ixa = loadIndex(), posA = new Map<number, number>(ixa.ids.map((id, i) => [id, i]))
+    // קבוצת הסגנון שהמחשב משתמש בה בפועל לכל שיר (מסומן לפי האמן, או משויך לפי הקרבה), כדי שהטלפון יחסום בדיוק אותם מעברים
+    const gr = groupsFor(ixa)
     const abuf = Buffer.alloc(rows.length * ACT_DIMS_N * bpv)
     const hasAct = rows.map((r) => { const i = posA.get(r.track_id); return i !== undefined && ixa.hasAct[i] === 1 })
     rows.forEach((r, ri) => { const i = posA.get(r.track_id); if (i === undefined || !hasAct[ri]) return; const v = ixa.ac.subarray(i * ACT_DIMS_N, (i + 1) * ACT_DIMS_N); abuf.set(half ? f32ToF16Bytes(v) : f32ToBytes(v), ri * ACT_DIMS_N * bpv) })
     const manifest = {
       format: 'kauto-analysis', version: 1, acts: { file: 'acts.bin', dims: ACT_DIMS_N, k: ixa.k }, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
-      tracks: rows.map((r, ri) => ({ hasAct: hasAct[ri], file: String(r.file_path || '').split(/[\\/]/).pop() || null, fp: r.fingerprint || null, title: r.title, artist: r.artist || '', album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 })),
+      tracks: rows.map((r, ri) => { const i = posA.get(r.track_id), g = i === undefined ? -1 : gr.groupOf[i]; return { hasAct: hasAct[ri], file: String(r.file_path || '').split(/[\\/]/).pop() || null, fp: r.fingerprint || null, title: r.title, artist: r.artist || '', artistId: r.artist_id ?? null, album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, group: g >= 0 ? gr.names[g] : null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 } }),
       clusterCos: cl ? cl.cos : null,
+      // ההגדרות שהמחשב משתמש בהן בפועל (כולל משקל הסגנונות שנלמד ממשוב), כדי שהתור בטלפון יתנהג אותו דבר
+      radio: { ...getRadioOpts(), actWeight: getActWeight() }, weights: getWeights(),
     }
     await fs.promises.mkdir(dir, { recursive: true })
     await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
@@ -270,7 +281,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   /* ----------------- קבוצות סגנון (בהגדרת המשתמש) ----------------- */
-  let groupCache: { key: string; ix: any; groupOf: Int16Array } | null = null
+  let groupCache: { key: string; ix: any; groupOf: Int16Array; names: string[] } | null = null
   const getStyles = () => {
     const rows = db.prepare('SELECT s.artist_id AS id, s.grp, a.name FROM artist_style s JOIN artists a ON a.id = s.artist_id ORDER BY a.name COLLATE NOCASE').all() as any[]
     const groups = new Map<string, { name: string; artists: { id: number; name: string }[] }>()
@@ -289,7 +300,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   function groupsFor(ix: { ids: number[]; vecs: Float32Array }) {
     const cnt = (db.prepare('SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS m FROM artist_style').get() as any)
     const key = `${cnt.c}|${cnt.m}|${ix.ids.length}`
-    if (groupCache && groupCache.ix === ix && groupCache.key === key) return groupCache.groupOf
+    if (groupCache && groupCache.ix === ix && groupCache.key === key) return groupCache
     const names = [...new Set((db.prepare('SELECT grp FROM artist_style').all() as any[]).map((r) => r.grp))]
     const labeled = new Int16Array(ix.ids.length).fill(-1)
     if (names.length) {
@@ -302,8 +313,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       ix.ids.forEach((id, i) => { const g = byTrack.get(id); if (g !== undefined) labeled[i] = g })
     }
     const groupOf = names.length ? assignGroups(ix.vecs, EMB_DIMS, ix.ids.length, labeled, names.length) : new Int16Array(ix.ids.length).fill(-1)
-    groupCache = { key, ix, groupOf }
-    return groupOf
+    groupCache = { key, ix, groupOf, names }
+    return groupCache
   }
 
   /** לכל שיר שהתור החכם הציע: כמה הווקטור וכמה הסגנונות העלו אותו מעל המועמד הטיפוסי במאגר (ללמידת המשקל ממשוב) */
@@ -337,17 +348,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     seedIds = usable
     const opts = getRadioOpts(), w = getWeights()
     // וקטור המקור: ממוצע שירי המקור, מנורמל (בווקטורים המשולבים עם הסגנונות)
-    const sv = simIndex(), SD = sv.dims
-    const q = new Float32Array(SD)
-    for (const si of seedIdx) { const v = sv.vecs.subarray(si * SD, (si + 1) * SD); for (let d = 0; d < SD; d++) q[d] += v[d] }
-    let nn = 0; for (let d = 0; d < SD; d++) nn += q[d] * q[d]; nn = Math.sqrt(nn) || 1
-    for (let d = 0; d < SD; d++) q[d] /= nn
+    const space = simIndex()
+    const q = space.query(seedIdx)
 
     const skip = new Set<number>([...excludeIds, ...historyIds])
     const raw: { i: number; s: number }[] = []
     for (let i = 0; i < ix.ids.length; i++) {
       if (ix.excl[i] || skip.has(ix.ids[i])) continue
-      raw.push({ i, s: dot(q, sv.vecs.subarray(i * SD, (i + 1) * SD)) })
+      raw.push({ i, s: space.score(q, i) })
     }
     raw.sort((a, b) => b.s - a.s)
     const top = raw.slice(0, 600) // מספיק למאגר מועמדים; השאר רחוקים מהמקור
@@ -375,19 +383,19 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       return { idx: i, artistId: a, score }
     })
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
-    const { picked } = buildRadioAdaptive(sv.vecs, SD, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix).groupOf)
     recordPicks(ix, seedIdx, top.map((t) => t.i), picked, getActWeight())
-    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch' }
+    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null }
   }
 
   function neighbors(trackId: number, k = 5) {
     const ix = loadIndex()
     const qi = ix.ids.indexOf(trackId)
     if (qi < 0) return { error: 'השיר הזה עוד לא נותח' }
-    const sv = simIndex(), SD = sv.dims
-    const q = sv.vecs.subarray(qi * SD, (qi + 1) * SD), qe = ix.vecs.subarray(qi * EMB_DIMS, (qi + 1) * EMB_DIMS)
+    const space = simIndex()
+    const qe = ix.vecs.subarray(qi * EMB_DIMS, (qi + 1) * EMB_DIMS)
     const scored: { i: number; s: number; dup: boolean }[] = []
-    for (let i = 0; i < ix.ids.length; i++) { if (i !== qi) scored.push({ i, s: dot(q, sv.vecs.subarray(i * SD, (i + 1) * SD)), dup: dot(qe, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) >= DUP }) }
+    for (let i = 0; i < ix.ids.length; i++) { if (i !== qi) scored.push({ i, s: space.pair(qi, i), dup: dot(qe, ix.vecs.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS)) >= DUP }) }
     scored.sort((a, b) => b.s - a.s)
 
     // מאגר מועמדים לפי דמיון גולמי, ואז מחילים קנסות ומדרגים מחדש: אותו אמן יורד, "פחות אהוב" יורד
@@ -430,13 +438,13 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const qi = ix.ids.indexOf(trackId)
     if (qi < 0) return { error: 'השיר הזה עוד לא נותח' }
     const D = EMB_DIMS, A = ACT_DIMS_N
-    const sv = simIndex(), SD = sv.dims
-    const qv = ix.vecs.subarray(qi * D, (qi + 1) * D), qa = ix.ac.subarray(qi * A, (qi + 1) * A), qs = sv.vecs.subarray(qi * SD, (qi + 1) * SD)
+    const space = simIndex()
+    const qv = ix.vecs.subarray(qi * D, (qi + 1) * D), qa = ix.ac.subarray(qi * A, (qi + 1) * A)
     const vec = new Float32Array(n), act = new Float32Array(n), mix = new Float32Array(n)
     for (let i = 0; i < n; i++) {
       vec[i] = dot(qv, ix.vecs.subarray(i * D, (i + 1) * D))
       act[i] = ix.hasAct[i] && ix.hasAct[qi] ? dot(qa, ix.ac.subarray(i * A, (i + 1) * A)) : -1
-      mix[i] = dot(qs, sv.vecs.subarray(i * SD, (i + 1) * SD))
+      mix[i] = space.pair(qi, i)
     }
     const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1
     const qTrack = trackRow(trackId)
@@ -551,14 +559,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
           if (r.status === 'error' && /ENOENT|EACCES|נעצר באמצע/.test(r.error || '')) {
             stats.message = 'הסריקה נעצרה: ' + r.error; break // בעיית תשתית, לא בעיה בשיר - לא מסמנים אותו כשגיאה
           }
-          save(t, r); if (r.status === 'done') index = null
+          save(t, r); if (r.status === 'done') invalidateIndex()
           if (r.status === 'done') stats.done++; else if (r.status === 'skipped_long' || r.status === 'skipped_short') stats.skipped++; else stats.errors++
           emit()
         }
       } catch (e: any) {
         stats.message = 'שגיאה בהפעלת הסריקה: ' + String(e?.message || e)
       } finally {
-        running = false; stats.current = null; emit()
+        running = false; stats.current = null; index = null; indexDirty = false; emit()
         void maybeClusters() // סגנונות שהתגלו: מחשבים מחדש אחרי סריקה אם מספר השירים המנותחים השתנה
       }
     })()
@@ -573,7 +581,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     await startChild(model)
     const r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec: 3600, rejectLonger: false, hintSec: t.duration || 0, patches: DEFAULT_PATCHES })
     try { r.fingerprint = await fingerprintFile(t.file_path) } catch { /* ignore */ }
-    save(t, r); index = null
+    save(t, r); invalidateIndex()
     return { ok: r.status === 'done', error: r.error }
   }
 
@@ -623,7 +631,9 @@ const EXPORT_README = `ייצוא ניתוח של Kauto (לאפליקציית ה
 
 קבצים:
   vectors.bin    count שורות; כל שורה = dims מספרים (dtype), little-endian. הווקטורים כבר מנורמלים (אורך 1), לכן דמיון = מכפלה סקלרית.
-  manifest.json  מטא-דאטה לכל שורה, באותו סדר: { fp, title, artist, album, durationSec, excludeRadio, hasAct }.
+  manifest.json  מטא-דאטה לכל שורה, באותו סדר: { fp, title, artist, artistId, album, durationSec, excludeRadio, hasAct, group, cluster }.
+                 artistId = מזהה האמן במחשב (אחרי מיזוגים), group = קבוצת הסגנון שהמחשב משתמש בה לשיר.
+                 manifest.radio / manifest.weights = הגדרות התור והקנסות שבשימוש במחשב, כדי שהטלפון יתנהג אותו דבר.
   acts.bin       (אופציונלי) count שורות של 400 מספרים באותו dtype: סגנונות דיסקוגס אחרי הכנה (שורש, חיסור ממוצע הספרייה, נרמול). manifest.acts.k הוא מקדם הכיול לשילוב:
                  sim = (1-w)*dot(vec) + w*k*dot(acts) + w*(1-k)   (ראו electron/rec/blend.ts). שורה עם hasAct=false היא אפסים.
 

@@ -57,7 +57,59 @@ export function calibrate(vecs: Float32Array, dims: number, ac: Float32Array, n:
   return Math.max(0, Math.min(1, se / sa))
 }
 
-/** הווקטור המשולב: [√(1-w)·וקטור, √(w·k)·סגנונות, √(w·(1-k))]. w=0 מחזיר את הווקטור המקורי כמו שהוא. */
+/**
+ * מרחב דמיון משולב בלי לבנות עותק: נותן בדיוק את אותם ציונים כמו dot על הווקטורים של buildCombined,
+ * אבל מחשב אותם ישירות משני המערכים (וקטור + סגנונות). חוסך את העותק המשולב (1681 ממדים לשיר):
+ * כ-270MB ל-40 אלף שירים במחשב, וכ-170MB ל-25 אלף בטלפון.
+ * שורה משולבת i = [α·e_i, β·a_i, γ], α=√(1-w), β=√(w·k), γ=√(w·(1-k)).
+ */
+export interface SimQuery { e: Float32Array; a: Float32Array | null; c: number }
+export interface SimSpace {
+  n: number
+  /** שאילתה מכמה שורות: ממוצע השורות המשולבות, מנורמל (כמו סכום + נרמול על buildCombined) */
+  query(rows: number[]): SimQuery
+  /** ציון של שורה מול שאילתה = dot(שאילתה, שורה משולבת) */
+  score(q: SimQuery, i: number): number
+  /** דמיון בין שתי שורות = dot(שורה משולבת i, שורה משולבת j) */
+  pair(i: number, j: number): number
+}
+export function createSimSpace(vecs: Float32Array, dims: number, ac: Float32Array | null, n: number, w: number, k: number): SimSpace {
+  const on = !!ac && w > 0 && k > 0 // כמו buildCombined: בלי סגנונות או בלי כיול, הווקטור לבד
+  const A = ACT_DIMS_N
+  const a2 = on ? 1 - w : 1, b2 = on ? w * k : 0, c2 = on ? w * (1 - k) : 0
+  const dotE = (x: Float32Array, i: number) => { let s = 0; const o = i * dims; for (let d = 0; d < dims; d++) s += x[d] * vecs[o + d]; return s }
+  const dotA = (x: Float32Array, i: number) => { let s = 0; const o = i * A; for (let d = 0; d < A; d++) s += x[d] * ac![o + d]; return s }
+  return {
+    n,
+    query(rows) {
+      const se = new Float64Array(dims), sa = on ? new Float64Array(A) : null
+      for (const i of rows) {
+        const o = i * dims; for (let d = 0; d < dims; d++) se[d] += vecs[o + d]
+        if (sa) { const p = i * A; for (let d = 0; d < A; d++) sa[d] += ac![p + d] }
+      }
+      let ee = 0; for (let d = 0; d < dims; d++) ee += se[d] * se[d]
+      let aa = 0; if (sa) for (let d = 0; d < A; d++) aa += sa[d] * sa[d]
+      const m = rows.length
+      const norm = Math.sqrt(a2 * ee + b2 * aa + c2 * m * m) || 1
+      const e = new Float32Array(dims); for (let d = 0; d < dims; d++) e[d] = (a2 * se[d]) / norm
+      let a: Float32Array | null = null
+      if (sa) { a = new Float32Array(A); for (let d = 0; d < A; d++) a[d] = (b2 * sa[d]) / norm }
+      return { e, a, c: (c2 * m) / norm }
+    },
+    score(q, i) { return dotE(q.e, i) + (q.a ? dotA(q.a, i) : 0) + q.c },
+    pair(i, j) {
+      let se = 0; const oi = i * dims, oj = j * dims
+      for (let d = 0; d < dims; d++) se += vecs[oi + d] * vecs[oj + d]
+      if (!on) return se
+      let sa = 0; const pi = i * A, pj = j * A
+      for (let d = 0; d < A; d++) sa += ac![pi + d] * ac![pj + d]
+      return a2 * se + b2 * sa + c2
+    },
+  }
+}
+
+/** הווקטור המשולב: [√(1-w)·וקטור, √(w·k)·סגנונות, √(w·(1-k))]. w=0 מחזיר את הווקטור המקורי כמו שהוא.
+ *  לא בשימוש בזמן ריצה (createSimSpace נותן אותם ציונים בלי העותק); נשאר כהגדרה ולבדיקות. */
 export function buildCombined(vecs: Float32Array, dims: number, ac: Float32Array, n: number, w: number, k: number): { vecs: Float32Array; dims: number } {
   if (w <= 0 || k <= 0) return { vecs, dims }
   const D = ACT_DIMS_N, nd = dims + D + 1
