@@ -488,7 +488,7 @@ export default function App() {
   const [normalize, setNormalize] = useState<boolean>(() => loadSetting('normalize', true));
   // גודל כרטיסי האמנים: רגיל / קטן / קטן מאוד (למסכים של 3-4 אינץ')
   const [artistSize, setArtistSize] = useState<'normal' | 'small' | 'tiny'>(() => loadSetting<'normal' | 'small' | 'tiny'>('artistSize', 'normal'));
-  const AS = { normal: { min: 170, extra: 64, gap: 16 }, small: { min: 118, extra: 52, gap: 10 }, tiny: { min: 84, extra: 40, gap: 6 } }[artistSize] ?? { min: 170, extra: 64, gap: 16 };
+  const AS = { normal: { min: isAndroid ? 140 : 170, extra: 64, gap: isAndroid ? 12 : 16 }, small: { min: 96, extra: 52, gap: 8 }, tiny: { min: 62, extra: 36, gap: 5 } }[artistSize] ?? { min: 170, extra: 64, gap: 16 };
   // לחיצה ארוכה על כפתורי העוצמה מעבירה שיר (אנדרואיד). נשמר גם בצד המכשיר, כי שם הכפתורים נקלטים
   const [volumeSkip, setVolumeSkip] = useState(false);
   useEffect(() => { if (isAndroid) K?.getVolumeSkip?.().then((v: boolean) => setVolumeSkip(!!v)); }, []);
@@ -1565,13 +1565,13 @@ export default function App() {
           {/* ----- עמוד אמן ----- */}
           {view === 'artist' && selectedArtist && (
             <div className="relative min-h-full">
-              <div className="sticky top-0 z-30 h-0"><button onClick={goBack} title="חזרה" className="absolute top-4 right-4 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur flex items-center justify-center"><ArrowRight size={20} /></button></div>
+              <div className="sticky top-0 z-30 h-0"><button onClick={goBack} title="חזרה" className="absolute top-4 right-4 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur hidden md:flex items-center justify-center"><ArrowRight size={20} /></button></div>
               <div className="absolute inset-x-0 top-0 h-[340px] bg-gradient-to-b from-[#535353] to-[#121212] opacity-80 pointer-events-none" />
               <div className="relative">
-                <div className="flex items-end gap-6 p-6 pt-10">
-                  <ArtistImg artist={selectedArtist} className="w-[232px] h-[232px] rounded-full shadow-[0_4px_60px_rgba(0,0,0,0.5)] shrink-0" />
+                <div className="flex items-end gap-3 sm:gap-6 p-3 pt-4 sm:p-6 sm:pt-10">
+                  <ArtistImg artist={selectedArtist} className="w-20 h-20 sm:w-[232px] sm:h-[232px] rounded-full shadow-[0_4px_60px_rgba(0,0,0,0.5)] shrink-0" />
                   <div className="min-w-0 pb-2">
-                    <div className="text-sm font-bold mb-2">אמן</div>
+                    <div className="text-xs sm:text-sm font-bold mb-1 sm:mb-2">אמן</div>
                     {renaming ? (
                       <form onSubmit={(e) => { e.preventDefault(); submitRename(); }} className="flex items-center gap-2 mb-4">
                         <input autoFocus value={renameValue} onChange={(e) => setRenameValue(e.target.value)} className="bg-black/40 rounded px-3 py-2 text-3xl font-black outline-none focus:ring-2 focus:ring-white select-text" />
@@ -1579,13 +1579,13 @@ export default function App() {
                         <button type="button" onClick={() => setRenaming(false)} className="bg-white/20 rounded-full p-2"><X size={20} /></button>
                       </form>
                     ) : (
-                      <h1 className="text-6xl font-black mb-4 leading-tight break-words">{selectedArtist.name}</h1>
+                      <h1 className="text-2xl sm:text-6xl font-black mb-1 sm:mb-4 leading-tight break-words">{selectedArtist.name}</h1>
                     )}
                     <div className="text-sm text-[#d0d0d0]">{viewTracks.length} שירים</div>
                   </div>
                 </div>
 
-                <div className="px-6 py-4 flex items-center gap-5">
+                <div className="px-3 sm:px-6 py-3 sm:py-4 flex items-center gap-3 sm:gap-5">
                   <button onClick={() => playList(viewTracks, 0)} className="w-14 h-14 rounded-full bg-[#1ed760] text-black flex items-center justify-center hover:scale-105 transition shadow-xl"><Play size={26} fill="currentColor" /></button>
                   <button onClick={() => playList(viewTracks, 0, true)} title="ערבוב" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Shuffle size={28} /></button>
                   <button onClick={() => fetchOneImage(selectedArtist)} disabled={imgBusy} title="הורד תמונה מהאינטרנט" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition disabled:opacity-50">
@@ -1674,13 +1674,13 @@ export default function App() {
           {/* ----- עמוד פלייליסט ----- */}
           {view === 'playlist' && selPl && (
             <div className="relative min-h-full">
-              <div className="sticky top-0 z-30 h-0"><button onClick={goBack} title="חזרה" className="absolute top-4 right-4 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur flex items-center justify-center"><ArrowRight size={20} /></button></div>
+              <div className="sticky top-0 z-30 h-0"><button onClick={goBack} title="חזרה" className="absolute top-4 right-4 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 backdrop-blur hidden md:flex items-center justify-center"><ArrowRight size={20} /></button></div>
               <div className="absolute inset-x-0 top-0 h-[340px] bg-gradient-to-b from-[#4a4a6a] to-[#121212] opacity-70 pointer-events-none" />
               <div className="relative">
-                <div className="flex items-end gap-6 p-6 pt-10">
-                  <PlaylistCover artists={plArtists} className="w-[232px] h-[232px] rounded-md shadow-[0_4px_60px_rgba(0,0,0,0.5)] shrink-0" />
+                <div className="flex items-end gap-3 sm:gap-6 p-3 pt-4 sm:p-6 sm:pt-10">
+                  <PlaylistCover artists={plArtists} className="w-20 h-20 sm:w-[232px] sm:h-[232px] rounded-md shadow-[0_4px_60px_rgba(0,0,0,0.5)] shrink-0" />
                   <div className="min-w-0 pb-2">
-                    <div className="text-sm font-bold mb-2">פלייליסט</div>
+                    <div className="text-xs sm:text-sm font-bold mb-1 sm:mb-2">פלייליסט</div>
                     {plRenaming ? (
                       <form onSubmit={(e) => { e.preventDefault(); submitPlRename(); }} className="flex items-center gap-2 mb-4">
                         <input autoFocus value={plRenameValue} onChange={(e) => setPlRenameValue(e.target.value)} className="bg-black/40 rounded px-3 py-2 text-3xl font-black outline-none focus:ring-2 focus:ring-white select-text" />
@@ -1688,13 +1688,13 @@ export default function App() {
                         <button type="button" onClick={() => setPlRenaming(false)} className="bg-white/20 rounded-full p-2"><X size={20} /></button>
                       </form>
                     ) : (
-                      <h1 className="text-6xl font-black mb-4 leading-tight break-words">{selPl.name}</h1>
+                      <h1 className="text-2xl sm:text-6xl font-black mb-1 sm:mb-4 leading-tight break-words">{selPl.name}</h1>
                     )}
                     <div className="text-sm text-[#d0d0d0]">{plArtists.length} אמנים • {playlistTracks.length} שירים</div>
                   </div>
                 </div>
 
-                <div className="px-6 py-4 flex items-center gap-5">
+                <div className="px-3 sm:px-6 py-3 sm:py-4 flex items-center gap-3 sm:gap-5">
                   <button onClick={() => playList(playlistTracks, 0)} className="w-14 h-14 rounded-full bg-[#1ed760] text-black flex items-center justify-center hover:scale-105 transition shadow-xl"><Play size={26} fill="currentColor" /></button>
                   <button onClick={() => playList(playlistTracks, 0, true)} title="ערבוב" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Shuffle size={28} /></button>
                   <button onClick={() => editPlaylist(selPl)} title="ערוך אמנים" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Users size={26} /></button>
