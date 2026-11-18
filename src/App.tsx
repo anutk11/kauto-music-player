@@ -488,7 +488,7 @@ export default function App() {
   const [normalize, setNormalize] = useState<boolean>(() => loadSetting('normalize', true));
   // גודל כרטיסי האמנים: רגיל / קטן / קטן מאוד (למסכים של 3-4 אינץ')
   const [artistSize, setArtistSize] = useState<'normal' | 'small' | 'tiny'>(() => loadSetting<'normal' | 'small' | 'tiny'>('artistSize', 'normal'));
-  const AS = { normal: { min: isAndroid ? 140 : 170, extra: 64, gap: isAndroid ? 12 : 16 }, small: { min: 96, extra: 52, gap: 8 }, tiny: { min: 62, extra: 36, gap: 5 } }[artistSize] ?? { min: 170, extra: 64, gap: 16 };
+  const AS = { normal: { min: isAndroid ? 140 : 170, extra: 64, gap: isAndroid ? 12 : 16 }, small: { min: 96, extra: 52, gap: 8 }, tiny: { min: 62, extra: 40, gap: 5 } }[artistSize] ?? { min: 170, extra: 64, gap: 16 };
   // לחיצה ארוכה על כפתורי העוצמה מעבירה שיר (אנדרואיד). נשמר גם בצד המכשיר, כי שם הכפתורים נקלטים
   const [volumeSkip, setVolumeSkip] = useState(false);
   useEffect(() => { if (isAndroid) K?.getVolumeSkip?.().then((v: boolean) => setVolumeSkip(!!v)); }, []);
@@ -1244,7 +1244,7 @@ export default function App() {
             </button>
           )}
         </div>
-        <div className={`font-bold text-white truncate ${artistSize === 'normal' ? '' : artistSize === 'small' ? 'text-sm' : 'text-xs'}`}>{artist.name}</div>
+        <div className={`font-bold text-white ${artistSize === 'normal' ? 'truncate' : artistSize === 'small' ? 'truncate text-sm' : 'text-[11px] leading-tight line-clamp-2 break-words'}`}>{artist.name}</div>
         {artistSize !== 'tiny' && <div className={`${artistSize === 'normal' ? 'text-sm mt-1' : 'text-xs'} text-[#b3b3b3] truncate`}>{artistSize === 'normal' ? 'אמן' : ''}{artist.track_count ? `${artistSize === 'normal' ? ' • ' : ''}${artist.track_count} שירים` : ''}</div>}
       </div>
     );
@@ -1585,7 +1585,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="px-3 sm:px-6 py-3 sm:py-4 flex items-center gap-3 sm:gap-5">
+                <div className="px-3 sm:px-6 py-3 sm:py-4 flex flex-wrap items-center gap-x-4 gap-y-2 sm:gap-5">
                   <button onClick={() => playList(viewTracks, 0)} className="w-14 h-14 rounded-full bg-[#1ed760] text-black flex items-center justify-center hover:scale-105 transition shadow-xl"><Play size={26} fill="currentColor" /></button>
                   <button onClick={() => playList(viewTracks, 0, true)} title="ערבוב" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Shuffle size={28} /></button>
                   <button onClick={() => fetchOneImage(selectedArtist)} disabled={imgBusy} title="הורד תמונה מהאינטרנט" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition disabled:opacity-50">
@@ -1597,8 +1597,8 @@ export default function App() {
                 </div>
 
                 <div className="px-6 pb-8">
-                  <div className="grid grid-cols-[40px_minmax(0,4fr)_minmax(0,3fr)_64px] gap-4 px-4 h-9 items-center text-[#b3b3b3] text-sm border-b border-white/10 mb-2 sticky top-0 bg-[#121212] z-10">
-                    <div className="text-center">#</div><div>כותרת</div><div>אלבום</div><div className="text-left"><Clock size={16} className="inline" /></div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_44px] sm:grid-cols-[40px_minmax(0,4fr)_minmax(0,3fr)_64px] gap-2 sm:gap-4 px-2 sm:px-4 h-9 items-center text-[#b3b3b3] text-sm border-b border-white/10 mb-2 sticky top-0 bg-[#121212] z-10">
+                    <div className="hidden sm:block text-center">#</div><div>כותרת</div><div className="hidden sm:block">אלבום</div><div className="text-left"><Clock size={16} className="inline" /></div>
                   </div>
                   <VirtualRows items={viewTracks} rowH={56} scrollRef={mainRef} keyOf={(t) => t.id} render={(t, i) => (
                     <TrackRow
@@ -1694,7 +1694,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="px-3 sm:px-6 py-3 sm:py-4 flex items-center gap-3 sm:gap-5">
+                <div className="px-3 sm:px-6 py-3 sm:py-4 flex flex-wrap items-center gap-x-4 gap-y-2 sm:gap-5">
                   <button onClick={() => playList(playlistTracks, 0)} className="w-14 h-14 rounded-full bg-[#1ed760] text-black flex items-center justify-center hover:scale-105 transition shadow-xl"><Play size={26} fill="currentColor" /></button>
                   <button onClick={() => playList(playlistTracks, 0, true)} title="ערבוב" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Shuffle size={28} /></button>
                   <button onClick={() => editPlaylist(selPl)} title="ערוך אמנים" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Users size={26} /></button>
@@ -1717,8 +1717,8 @@ export default function App() {
 
                 <div className="px-6 pb-8">
                   <h2 className="text-xl font-bold mb-3">שירים</h2>
-                  <div className="grid grid-cols-[40px_minmax(0,4fr)_minmax(0,3fr)_64px] gap-4 px-4 h-9 items-center text-[#b3b3b3] text-sm border-b border-white/10 mb-2">
-                    <div className="text-center">#</div><div>כותרת</div><div>אלבום</div><div className="text-left"><Clock size={16} className="inline" /></div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_44px] sm:grid-cols-[40px_minmax(0,4fr)_minmax(0,3fr)_64px] gap-2 sm:gap-4 px-2 sm:px-4 h-9 items-center text-[#b3b3b3] text-sm border-b border-white/10 mb-2">
+                    <div className="hidden sm:block text-center">#</div><div>כותרת</div><div className="hidden sm:block">אלבום</div><div className="text-left"><Clock size={16} className="inline" /></div>
                   </div>
                   <VirtualRows items={playlistTracks} rowH={56} scrollRef={mainRef} keyOf={(t) => t.id} render={(t, i) => (
                     <TrackRow
