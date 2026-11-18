@@ -388,6 +388,8 @@ export default function App() {
   const [importBusy, setImportBusy] = useState(false);
   const [importInfo, setImportInfo] = useState<any>(null);
   useEffect(() => { if (importOpen) setImportInfo(K?.importInfo?.() ?? null); }, [importOpen, importBusy]);
+  const [learnInfo, setLearnInfo] = useState<any>(null); // בטלפון: מצב הלמידה ממשוב (במחשב זה במעבדה)
+  useEffect(() => { if (importOpen) (window as any).electronAPI.recFeedbackSummary?.().then(setLearnInfo).catch(() => {}); }, [importOpen, importBusy]);
   const doImport = async (files: FileList | null) => {
     if (!files || !files.length) return;
     const list = Array.from(files);
@@ -999,7 +1001,7 @@ export default function App() {
     }
     // תור חכם: ממשיכים אוטומטית לפי דמיון לשירי המקור; אם הם לא נותחו, חוזרים לשירים מאותם אמנים
     if (autoplay && queue.length > 0) {
-      let more: Track[] = [], radioWhy = '';
+      let more: Track[] = [], radioWhy = '', radioReason = '', nearest = false;
       try {
         // מקור: השירים שכבר נותחו מבין האחרונים בתור (שירים שלא נותחו מדולגים). ננעל אחרי הצלחה, כדי שהתור לא יסחף
         const seeds = radioSeeds.current ?? queue.slice(-40).map((q) => q.track.id);
@@ -1007,9 +1009,11 @@ export default function App() {
         const r = await (window as any).electronAPI.recRadio(seeds, played, queue.map((q) => q.track.id), 20);
         more = r.tracks;
         if (more.length && !radioSeeds.current) radioSeeds.current = r.seeds;
-        if (!more.length) radioWhy = RADIO_WHY[r.reason as string] || (r.error ? `שגיאה: ${r.error}` : '');
-      } catch (e: any) { more = []; radioWhy = `שגיאה: ${String(e?.message || e)}`; }
-      if (!more.length) {
+        if (!more.length) { radioWhy = RADIO_WHY[r.reason as string] || (r.error ? `שגיאה: ${r.error}` : ''); radioReason = r.reason || 'error'; }
+        else if (r.mode === 'nearest') nearest = true;
+      } catch (e: any) { more = []; radioWhy = `שגיאה: ${String(e?.message || e)}`; radioReason = 'error'; }
+      // שירים אקראיים רק כשאין למנוע על מה להתבסס (השירים האחרונים לא נותחו / אין ניתוח). כשיש מקור אבל אין התאמה - לא ממלאים בשירים אקראיים מאמנים אחרים
+      if (!more.length && (radioReason === 'noSeed' || radioReason === 'noIndex')) {
         // אין המשך מתאים לפי הדמיון: שירים מגוונים משירים שנותחו (אם יש ניתוח בספרייה), בלי האמנים האחרונים ובלי אמן השיר האחרון
         const artistIds = [...new Set(queue.slice(-30).map((q) => q.track.artist_id))];
         more = await api.getRadioTracks(artistIds, queue.map((q) => q.track.id), 20, { analyzedOnly: true, lastArtistId: queue[queue.length - 1]?.track.artist_id ?? null });
@@ -1018,7 +1022,7 @@ export default function App() {
       if (more.length) {
         setQueue((q) => [...q, ...more.map(mk)]);
         setIdx(idx + 1);
-        if (!radioWhy) showToast('התור הורחב אוטומטית עם שירים נוספים');
+        if (!radioWhy) showToast(nearest ? 'אין המשך דומה מאוד: נוספו השירים הקרובים ביותר מאותו סגנון' : 'התור הורחב אוטומטית עם שירים נוספים');
         return;
       }
       showToast(`התור החכם לא מצא המשך${radioWhy ? `: ${radioWhy}` : ''}`);
@@ -1960,6 +1964,12 @@ export default function App() {
               <input type="file" multiple disabled={importBusy} onChange={(e) => doImport(e.target.files)} className="hidden" />
             </label>
             {importMsg && <div className="mt-4 text-sm whitespace-pre-line max-h-64 overflow-y-auto select-text">{importMsg}</div>}
+            {learnInfo && (
+              <div className="mt-4 text-xs text-[#b3b3b3] bg-[#1f1f1f] rounded-lg p-3">
+                למידה מ"אהבתי" / "פחות אהוב" על שירים שהתור הציע: {learnInfo.attributed}/{learnInfo.needed} סימונים{learnInfo.learned != null ? ` · משקל סגנונות נלמד: ${learnInfo.learned.toFixed(2)}` : ''}
+                {learnInfo.attributed > 0 && <button onClick={async () => { if (confirm('לאפס את מה שנלמד מהמשוב בטלפון? ("אהבתי" ו"פחות אהוב" עצמם נשארים)')) setLearnInfo(await (window as any).electronAPI.recResetFeedback()); }} className="underline mr-2 hover:text-white">אפס</button>}
+              </div>
+            )}
             <div><button disabled={importBusy} onClick={() => setImportOpen(false)} className="mt-5 text-sm text-[#b3b3b3] underline disabled:opacity-40">סגור</button></div>
           </div>
         </div>
