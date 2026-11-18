@@ -396,7 +396,8 @@ async function phoneStatus() {
   let phone = 0; for (const r of raw) if (byId.has(r.id) && (st.vec?.rowOf?.[r.id] === undefined) && lm.has(localKey(r))) phone++
   const pc = st.vec ? Object.keys(st.vec.rowOf).filter((id) => byId.has(Number(id))).length : 0
   const cmp = compare ? { n: compare.cos.length, pending: compare.pending.size, errors: compare.errors, avg: compare.cos.length ? compare.cos.reduce((a, b) => a + b, 0) / compare.cos.length : null, min: compare.cos.length ? Math.min(...compare.cos) : null } : null
-  return { ...nativeState, phone, pc, todo: todo.length, long: long + skip.filter((x) => x === 'l').length, errors: skip.filter((x) => x === 'e').length, total: tracks.length, compare: cmp, maxSeconds: maxSec }
+  // total/done = התקדמות הריצה הנוכחית; library = כל השירים בספרייה
+  return { ...nativeState, phone, pc, todo: todo.length, long: long + skip.filter((x) => x === 'l').length, errors: skip.filter((x) => x === 'e').length, library: tracks.length, compare: cmp, maxSeconds: maxSec }
 }
 async function phoneStart() {
   await ensureLocal(); await drainNow()

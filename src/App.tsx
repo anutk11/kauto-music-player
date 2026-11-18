@@ -1493,30 +1493,30 @@ export default function App() {
                 <h1 className="text-2xl sm:text-3xl font-black mb-4 sm:mb-6">{greeting()}</h1>
                 {artists.length > 0 && (
                   <>
-                    <div className="grid gap-3 mb-8 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
-                      {playlists.slice(0, 4).map((p) => (
+                    <div className={`grid ${artistSize === 'normal' ? 'gap-3 mb-8' : 'gap-1.5 mb-4'} [grid-template-columns:repeat(auto-fill,minmax(200px,1fr))]`}>
+                      {playlists.slice(0, artistSize === 'normal' ? 4 : 2).map((p) => (
                         <div key={'p' + p.id} onClick={() => openPlaylist(p)} className="group flex items-center gap-3 bg-white/10 hover:bg-white/20 rounded-md overflow-hidden cursor-pointer transition relative">
-                          <PlaylistCover artists={coverArtists(p)} className="w-16 h-16 shrink-0" />
-                          <span className="font-bold truncate flex-1">{p.name}</span>
+                          <PlaylistCover artists={coverArtists(p)} className={`${artistSize === 'normal' ? 'w-16 h-16' : 'w-10 h-10'} shrink-0`} />
+                          <span className={`font-bold truncate flex-1 ${artistSize === 'normal' ? '' : 'text-sm'}`}>{p.name}</span>
                           <button onClick={(e) => { e.stopPropagation(); playPlaylist(p); }} className="ml-3 w-10 h-10 rounded-full bg-[#1ed760] text-black flex items-center justify-center shadow-xl opacity-0 group-hover:opacity-100 hover:scale-105 transition-all shrink-0">
                             <Play size={18} fill="currentColor" />
                           </button>
                         </div>
                       ))}
-                      {artists.slice(0, 8 - Math.min(playlists.length, 4)).map((a) => (
+                      {artists.slice(0, (artistSize === 'normal' ? 8 : 4) - Math.min(playlists.length, artistSize === 'normal' ? 4 : 2)).map((a) => (
                         <div key={a.id} onClick={() => openArtist(a)} className="group flex items-center gap-3 bg-white/10 hover:bg-white/20 rounded-md overflow-hidden cursor-pointer transition relative">
-                          <ArtistImg artist={a} className="w-16 h-16 shrink-0" />
-                          <span className="font-bold truncate flex-1">{a.name}</span>
+                          <ArtistImg artist={a} className={`${artistSize === 'normal' ? 'w-16 h-16' : 'w-10 h-10'} shrink-0`} />
+                          <span className={`font-bold truncate flex-1 ${artistSize === 'normal' ? '' : 'text-sm'}`}>{a.name}</span>
                           <button onClick={(e) => { e.stopPropagation(); playArtist(a); }} className="ml-3 w-10 h-10 rounded-full bg-[#1ed760] text-black flex items-center justify-center shadow-xl opacity-0 group-hover:opacity-100 hover:scale-105 transition-all shrink-0">
                             <Play size={18} fill="currentColor" />
                           </button>
                         </div>
                       ))}
                     </div>
-                    <div className="flex items-center justify-between mb-4">
-                      <h2 className="text-2xl font-bold">כל האמנים</h2>
-                      <button onClick={async () => playList(await api.getAllTracks(), 0, true)} className="px-4 py-2 rounded-full bg-[#1ed760] text-black font-bold text-sm flex items-center gap-2 hover:scale-105 transition">
-                        <Shuffle size={16} /> מיקס אקראי מכל הספרייה
+                    <div className="flex items-center justify-between gap-2 mb-3 sm:mb-4">
+                      <h2 className="text-xl sm:text-2xl font-bold">כל האמנים</h2>
+                      <button onClick={async () => playList(await api.getAllTracks(), 0, true)} title="מיקס אקראי מכל הספרייה" className="px-3 sm:px-4 py-2 rounded-full bg-[#1ed760] text-black font-bold text-sm flex items-center gap-2 hover:scale-105 transition shrink-0">
+                        <Shuffle size={16} /> <span className="hidden sm:inline">מיקס אקראי מכל הספרייה</span><span className="sm:hidden">ערבוב</span>
                       </button>
                     </div>
                     <VirtualGrid items={artists} scrollRef={mainRef} keyOf={(a) => a.id} render={(a) => renderArtistCard(a)} minCol={AS.min} extra={AS.extra} gap={AS.gap} />
