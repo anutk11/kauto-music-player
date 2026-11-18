@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.database.Cursor;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
@@ -28,6 +29,14 @@ import org.json.JSONArray;
 import java.io.File;
 import java.io.RandomAccessFile;
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** קריאת הספרייה מהמכשיר (MediaStore), טביעת אצבע של קבצים, ושירות רקע לנגינה. */
 @CapacitorPlugin(
@@ -77,6 +86,7 @@ public class MediaLibraryPlugin extends Plugin {
     @PluginMethod
     public void pickFolder(PluginCall call) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(call, i, "pickFolderResult");
     }
 
@@ -91,16 +101,94 @@ public class MediaLibraryPlugin extends Plugin {
         }
         try {
             Uri uri = result.getData().getData();
-            String docId = DocumentsContract.getTreeDocumentId(uri); // למשל primary:Music/Hebrew
-            int c = docId.indexOf(':');
-            String vol = c < 0 ? docId : docId.substring(0, c);
-            String rel = c < 0 ? "" : docId.substring(c + 1);
-            String base = "primary".equals(vol) ? "/storage/emulated/0" : "/storage/" + vol;
-            r.put("path", rel.isEmpty() ? base : base + "/" + rel);
+            try { getContext().getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION); } catch (Exception ignored) { }
+            r.put("path", pathFromDocId(DocumentsContract.getTreeDocumentId(uri))); // למשל primary:Music/Hebrew
+            r.put("uri", uri.toString());
             call.resolve(r);
         } catch (Exception e) {
             call.reject("pickFolder failed: " + e.getMessage());
         }
+    }
+
+    /** מזהה מסמך של SAF (volume:relative/path) -> נתיב קובץ-מערכת כמו ב-MediaStore */
+    private static String pathFromDocId(String docId) {
+        int c = docId.indexOf(':');
+        String vol = c < 0 ? docId : docId.substring(0, c);
+        String rel = c < 0 ? "" : docId.substring(c + 1);
+        String base = "primary".equals(vol) ? "/storage/emulated/0" : "/storage/" + vol;
+        return rel.isEmpty() ? base : base + "/" + rel;
+    }
+
+    private static boolean looksAudio(String name, String mime) {
+        if (mime != null && mime.startsWith("audio/")) return true;
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        for (String e : new String[] { ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma", ".mp4a", ".amr" }) if (n.endsWith(e)) return true;
+        return false;
+    }
+
+    /** סורק את עץ התיקיות של SAF (גישה מלאה לתיקייה שהמשתמש בחר, בלי קשר ל-MediaStore). אוסף נתיבי קבצי שמע; סופר קבצי .nomedia ואפשר גם למחוק אותם. */
+    private int[] walkTree(Uri tree, boolean deleteNomedia, List<String> audio) {
+        ContentResolver cr = getContext().getContentResolver();
+        int[] counts = new int[] { 0, 0, 0 }; // [dirs, nomedia (נמצאו), nomedia (נמחקו)]
+        ArrayDeque<String> stack = new ArrayDeque<>();
+        stack.push(DocumentsContract.getTreeDocumentId(tree));
+        String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE };
+        while (!stack.isEmpty() && audio.size() < 200000) {
+            String dir = stack.pop();
+            counts[0]++;
+            List<String> toDelete = new ArrayList<>();
+            try (Cursor c = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dir), cols, null, null, null)) {
+                while (c != null && c.moveToNext()) {
+                    String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) stack.push(id);
+                    else if (".nomedia".equals(name)) { counts[1]++; if (deleteNomedia) toDelete.add(id); }
+                    else if (looksAudio(name, mime)) audio.add(pathFromDocId(id));
+                }
+            } catch (Exception ignored) { }
+            for (String id : toDelete) {
+                try { if (DocumentsContract.deleteDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, id))) counts[2]++; } catch (Exception ignored) { }
+            }
+        }
+        return counts;
+    }
+
+    /** מבקש מאנדרואיד לאנדקס קבצי שמע בתיקייה שנבחרה שעדיין לא ב-MediaStore (למשל קבצים שהועתקו מהמחשב ולא נסרקו). */
+    @PluginMethod
+    public void indexFolder(PluginCall call) {
+        final String uriStr = call.getString("uri");
+        final boolean fix = Boolean.TRUE.equals(call.getBoolean("deleteNomedia", false));
+        if (uriStr == null) { call.reject("missing uri"); return; }
+        new Thread(() -> {
+            try {
+                List<String> audio = new ArrayList<>();
+                int[] counts = walkTree(Uri.parse(uriStr), fix, audio);
+                // מה כבר ב-MediaStore
+                Set<String> known = new HashSet<>();
+                try (Cursor c = getContext().getContentResolver().query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, new String[] { MediaStore.Audio.Media.DATA }, null, null, null)) {
+                    while (c != null && c.moveToNext()) { String d = c.getString(0); if (d != null) known.add(d); }
+                }
+                List<String> todo = new ArrayList<>();
+                for (String p : audio) if (!known.contains(p)) todo.add(p);
+                final int[] ok = { 0 };
+                if (!todo.isEmpty()) {
+                    final CountDownLatch latch = new CountDownLatch(todo.size());
+                    MediaScannerConnection.scanFile(getContext(), todo.toArray(new String[0]), null, (path, uri) -> { if (uri != null) ok[0]++; latch.countDown(); });
+                    latch.await(180, TimeUnit.SECONDS);
+                }
+                JSObject r = new JSObject();
+                r.put("found", audio.size());
+                r.put("alreadyIndexed", audio.size() - todo.size());
+                r.put("requested", todo.size());
+                r.put("indexedNow", ok[0]);
+                r.put("dirs", counts[0]);
+                r.put("nomedia", counts[1]);
+                r.put("nomediaDeleted", counts[2]);
+                if (!todo.isEmpty()) r.put("sampleMissing", todo.get(0));
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject("indexFolder failed: " + e.getMessage());
+            }
+        }).start();
     }
 
     @PluginMethod

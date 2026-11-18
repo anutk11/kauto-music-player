@@ -15,7 +15,8 @@ interface RawTrack { id: number; title: string; artist: string; album: string; d
 interface MediaLibraryPlugin {
   ensurePermission(): Promise<{ granted: boolean }>
   scan(): Promise<{ tracks: RawTrack[] }>
-  pickFolder(): Promise<{ path?: string; cancelled?: boolean }>
+  pickFolder(): Promise<{ path?: string; uri?: string; cancelled?: boolean }>
+  indexFolder(o: { uri: string; deleteNomedia?: boolean }): Promise<{ found: number; alreadyIndexed: number; requested: number; indexedNow: number; dirs: number; nomedia: number; nomediaDeleted: number; sampleMissing?: string }>
   fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
   setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
@@ -168,6 +169,7 @@ async function getIndex(): Promise<Index | null> {
 }
 
 const dotv = (a: Float32Array, ao: number, b: Float32Array, bo: number, n = DIMS) => { let s = 0; for (let d = 0; d < n; d++) s += a[ao + d] * b[bo + d]; return s }
+let lastPickedUri: string | null = null
 let combined: { ix: Index; key: string; vecs: Float32Array; dims: number } | null = null
 /** הווקטורים המשולבים עם סגנונות דיסקוגס לפי המשקל (אם יובא acts.bin); אחרת הווקטור לבד */
 function simIndex(ix: Index, w: number): { vecs: Float32Array; dims: number } {
@@ -318,21 +320,31 @@ const api: Record<string, any> = {
   // בחירת תיקייה מהסייר: הספרייה מוגבלת לתיקיות שנבחרו (אפשר כמה). showAllMusic מחזיר לכל המוזיקה במכשיר.
   selectFolder: async () => {
     const perm = await Native.ensurePermission(); if (!perm.granted) return null
-    const r = await Native.pickFolder(); return r.cancelled || !r.path ? null : r.path
+    const r = await Native.pickFolder(); if (r.cancelled || !r.path) return null
+    lastPickedUri = r.uri ?? null; return r.path
   },
-  scanFolder: async (folder?: string) => {
+  scanFolder: async (folder?: string, deleteNomedia = false) => {
     if (!raw.length) await scanDevice()
     const before = tracks.length
-    let used = folder, inFolder = tracks.length
+    let used: string | undefined = folder, inFolder = tracks.length
+    let index: any = null
     if (folder && folder !== 'device') {
-      // מחפשים שירים תחת הנתיב שנבחר; אם אין (נפח או קידומת אחרים), מנסים לפי הנתיב היחסי בלי הנפח
       const has = (d: string) => raw.some((r) => under(r.path, d))
-      if (!has(folder)) {
+      // מחפשים שירים תחת הנתיב שנבחר; אם אין (נפח או קידומת אחרים), מנסים לפי הנתיב היחסי בלי הנפח
+      const locate = (): string | undefined => {
+        if (has(folder)) return folder
         const rel = np(folder).replace(/^\/storage\/[^/]+\//, '')
         const hit = rel ? raw.find((r) => np(r.path).includes('/' + rel + '/')) : undefined
-        if (hit) { const i = hit.path.toLowerCase().indexOf('/' + rel + '/'); if (i >= 0) used = hit.path.slice(0, i + rel.length + 1) }
+        if (hit) { const i = hit.path.toLowerCase().indexOf('/' + rel + '/'); if (i >= 0) return hit.path.slice(0, i + rel.length + 1) }
+        return undefined
       }
-      if (used && has(used)) {
+      used = locate()
+      // אין שירים ב-MediaStore תחת התיקייה: סורקים את התיקייה עצמה (גישת SAF) ומבקשים מאנדרואיד לאנדקס קבצים שעוד לא נסרקו
+      if (!used && lastPickedUri) {
+        try { index = await Native.indexFolder({ uri: lastPickedUri, deleteNomedia }) } catch (e: any) { index = { error: String(e?.message || e) } }
+        if (index && (index.indexedNow > 0 || index.nomediaDeleted > 0)) { await scanDevice(); used = locate() }
+      }
+      if (used) {
         // רק אם נמצאו שירים: מגבילים את הספרייה לתיקייה. כך בחירה שלא תאמה לא מרוקנת את הספרייה
         const cur = (st.included ??= [])
         if (!cur.some((d) => under(used!, d))) st.included = [...cur.filter((d) => !under(d, used!)), used]
@@ -340,7 +352,7 @@ const api: Record<string, any> = {
         inFolder = tracksUnder(used).length
       } else inFolder = 0
     }
-    return { added: Math.max(0, tracks.length - before), total: tracks.length, inFolder, debug: { picked: folder, used, sample: raw[0]?.path ?? null, rawCount: raw.length } }
+    return { added: Math.max(0, tracks.length - before), total: tracks.length, inFolder, index, debug: { picked: folder, used, sample: raw[0]?.path ?? null, rawCount: raw.length } }
   },
   showAllMusic: async () => { st.included = null; st.excluded = []; rebuild(); return true },
   refreshLibrary: async () => {

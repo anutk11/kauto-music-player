@@ -21,7 +21,7 @@ declare global {
   interface Window {
     electronAPI: {
       selectFolder: () => Promise<string | null>;
-      scanFolder: (path: string) => Promise<{ added: number; total: number; inFolder?: number }>;
+      scanFolder: (path: string, deleteNomedia?: boolean) => Promise<{ added: number; total: number; inFolder?: number; index?: any; debug?: any }>;
       refreshLibrary: () => Promise<{ added: number; relinked: number; changed: number; removed: number; offline: number; removalSkipped: boolean }>;
       onScanProgress: (cb: (d: { current: number; total: number; currentFile: string }) => void) => void;
       fetchMissingCovers: (force?: boolean) => Promise<{ total: number; found: number }>;
@@ -542,13 +542,25 @@ export default function App() {
     if (!folder) return;
     setIsScanning(true);
     setScanData({ current: 0, total: 0, currentFile: '' });
-    const res = await api.scanFolder(folder);
+    let res: any = await api.scanFolder(folder);
+    // אנדרואיד: אם בתיקייה יש קובץ .nomedia (מסתיר אותה מהספרייה), שואלים אם למחוק אותו ולאנדקס
+    if (isAndroid && (res.inFolder ?? 0) === 0 && res.index?.nomedia > 0 && window.confirm(`בתיקייה שבחרת יש ${res.index.nomedia} קבצי ‎.nomedia‎ שמסתירים אותה מהספרייה (נמצאו ${res.index.found} קבצי שמע). למחוק אותם ולהוסיף את התיקייה? זה משנה גם איך אפליקציות אחרות רואות את התיקייה.`)) {
+      res = await api.scanFolder(folder, true);
+    }
     await loadArtists();
     await refreshFolders();
     await refreshDuplicates();
     setIsScanning(false);
     setLibTab('folders');
-    showToast(isAndroid ? ((res.inFolder ?? 0) > 0 ? `הספרייה כוללת עכשיו את התיקייה שבחרת (${res.inFolder} שירים)` : `לא נמצאו שירים בתיקייה (הספרייה לא שונתה). נבחר: ${(res as any).debug?.picked}. דוגמה לנתיב שיר במכשיר: ${(res as any).debug?.sample ?? 'אין שירים'}`) : res.added > 0 ? `נוספו ${res.added} שירים חדשים. אפשר להוריד עכשיו תמונות אמנים` : 'לא נמצאו שירים חדשים בתיקייה');
+    if (!isAndroid) { showToast(res.added > 0 ? `נוספו ${res.added} שירים חדשים. אפשר להוריד עכשיו תמונות אמנים` : 'לא נמצאו שירים חדשים בתיקייה'); return; }
+    const ix = res.index;
+    if ((res.inFolder ?? 0) > 0) { showToast(`הספרייה כוללת עכשיו את התיקייה שבחרת (${res.inFolder} שירים)${ix?.indexedNow ? `. אנדרואיד אינדקס ${ix.indexedNow} קבצים חדשים` : ''}`); return; }
+    const why = !ix ? 'אין שירים בתיקייה לפי מסד המדיה של המכשיר.'
+      : ix.error ? `שגיאה בסריקת התיקייה: ${ix.error}`
+      : ix.found === 0 ? `בתיקייה (ובתיקיות שבתוכה, ${ix.dirs} בסך הכול) לא נמצאו קבצי שמע.`
+      : ix.nomedia > 0 ? `נמצאו ${ix.found} קבצי שמע אבל הם מוסתרים על ידי קובץ ‎.nomedia‎.`
+      : `נמצאו ${ix.found} קבצי שמע, אבל אנדרואיד לא אינדקס אותם (${ix.requested} נשלחו לאינדוקס, ${ix.indexedNow} הצליחו). אפשר לנסות הפעלה מחדש של הטלפון, והדבר חוזר.`;
+    window.alert(`${why}\n\nהספרייה לא שונתה.\nנבחר: ${res.debug?.picked}\nדוגמה לנתיב שיר שהמכשיר מכיר: ${res.debug?.sample ?? 'אין'}${ix?.sampleMissing ? `\nדוגמה לקובץ שלא אונדקס: ${ix.sampleMissing}` : ''}`);
   };
 
   // אנדרואיד: חזרה לכל המוזיקה במכשיר (במקום תיקיות נבחרות)
