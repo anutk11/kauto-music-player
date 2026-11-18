@@ -5,10 +5,10 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
-import { createSimSpace, type SimSpace } from '../../electron/rec/blend'
+import { createSimSpace, prepareActsWith, actsMean, calibrate, type SimSpace } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
-import { f16ToF32 } from '../../electron/rec/core'
-import { clusterPenalty } from '../../electron/rec/cluster'
+import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
+import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
@@ -21,7 +21,17 @@ interface MediaLibraryPlugin {
   fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
   setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
+  addListener(name: 'analysis', cb: (e: NativeAnalysis) => void): Promise<unknown>
+  // ניתוח בטלפון (AnalysisService)
+  analysisStatus(): Promise<NativeAnalysis>
+  startAnalysis(o: { tracks: { id: number; key: string; path: string; title: string }[]; maxSeconds: number; patches: number; threads?: number }): Promise<NativeAnalysis>
+  stopAnalysis(): Promise<NativeAnalysis>
+  drainAnalysis(): Promise<{ lines: string[] }>
+  pickModel(): Promise<{ ok?: boolean; cancelled?: boolean; size?: number; error?: string; activations?: boolean }>
+  setVolumeSkip(o: { on: boolean }): Promise<{ on: boolean }>
+  getVolumeSkip(): Promise<{ on: boolean }>
 }
+interface NativeAnalysis { running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
 // __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
 const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || registerPlugin<MediaLibraryPlugin>('MediaLibrary')
 
@@ -46,6 +56,10 @@ interface State {
   picks?: Record<number, { v: number; a: number; ts: number }>
   fb?: Record<number, { p: 0 | 1; v: number; a: number; ts: number }>
   actAuto?: boolean                          // התאמה אוטומטית של משקל הסגנונות (ברירת מחדל: פעילה, כמו במחשב)
+  // ניתוח בטלפון: שירים שדולגו (לפי מפתח "גודל|נתיב"): l = ארוך מהסף, s = קצר מדי, e = שגיאה
+  localSkip?: Record<string, 'l' | 's' | 'e'>
+  localErr?: Record<string, string>         // הודעת השגיאה האחרונה לשיר (לתצוגה), עד 200
+  pcAnalysis?: { maxSeconds: number; patches: number; actsMean: number[] | null } // מהייצוא של המחשב: אותם כללים בדיוק
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
@@ -142,44 +156,281 @@ const idb = (): Promise<IDBDatabase> => new Promise((res, rej) => { const r = in
 const idbGet = async (k: string) => { const d = await idb(); return new Promise<any>((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error) }) }
 const idbSet = async (k: string, v: any) => { const d = await idb(); return new Promise<void>((res, rej) => { const q = d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); q.onsuccess = () => res(); q.onerror = () => rej(q.error) }) }
 
-const DIMS = 1280
+const DIMS = 1280, ACTS = 400
 let LUT: Float32Array | null = null
 const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
 
 interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Array; excl: Uint8Array; cluster: Int16Array; ac: Float32Array | null; k: number
   pcArtist: Int32Array | null   // מזהה האמן במחשב לכל שיר (אחרי מיזוגי אמנים שנעשו שם), -1 = לא ידוע
-  grp: Int16Array | null; grpNames: string[]  // קבוצת הסגנון שהמחשב חישב לכל שיר, -1 = בלי קבוצה
+  grp: Int16Array | null; grpNames: string[]  // קבוצת הסגנון שהמחשב חישב לכל שיר, -1 = בלי קבוצה (וכל שיר שנותח בטלפון)
+  nPc: number                   // השורות 0..nPc-1 מהמחשב, השאר נותחו בטלפון
+  clusterCos: number[][] | null
 }
+
+/* ----------------------------- ניתוח בטלפון: אחסון ----------------------------- */
+// כל שיר שנותח בטלפון נשמר ב-IndexedDB בגושים של 512 שירים (וקטור f32 + סגנונות גולמיים), לפי מפתח "גודל|נתיב".
+// כך אין צורך לכתוב מחדש את כל הנתונים אחרי כל שיר, ושיר שעבר מספר ב-MediaStore עדיין מזוהה.
+const CHUNK = 512
+interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number }
+let localIdx: Map<string, { c: number; r: number }> | null = null
+let localChunkCount = 0
+let lastChunk: { c: number; data: LocalChunk } | null = null
+const localKey = (r: { size: number; path: string }) => r.size + '|' + np(r.path)
+const emptyChunk = (): LocalChunk => ({ keys: [], fps: [], vec: new ArrayBuffer(CHUNK * DIMS * 4), act: new ArrayBuffer(CHUNK * ACTS * 4), has: new Uint8Array(CHUNK), n: 0 })
+async function ensureLocal() {
+  if (localIdx) return localIdx
+  const m = new Map<string, { c: number; r: number }>()
+  const meta = await idbGet('local-meta').catch(() => null)
+  localChunkCount = meta?.chunks ?? 0
+  for (let c = 0; c < localChunkCount; c++) {
+    const ch: LocalChunk | undefined = await idbGet('local-' + c)
+    if (!ch) continue
+    ch.keys.forEach((k, r) => { if (k) m.set(k, { c, r }) })
+    if (c === localChunkCount - 1) lastChunk = { c, data: ch }
+  }
+  return (localIdx = m)
+}
+const b64ToF32 = (b: string) => { const bin = atob(b), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Float32Array(u.buffer) }
+/** שומר תוצאות ניתוח מהשירות. תוצאות של בדיקת התאמה למחשב ("cmp:") לא נשמרות, רק נמדדות */
+async function storeResults(lines: string[]) {
+  if (!lines.length) return 0
+  const m = await ensureLocal()
+  const dirty = new Map<number, LocalChunk>()
+  let stored = 0
+  st.localSkip ||= {}; st.localErr ||= {}
+  for (const line of lines) {
+    let r: any; try { r = JSON.parse(line) } catch { continue }
+    const key: string = r.key || ''
+    if (key.startsWith('cmp:')) { compareResult(r); continue }
+    if (r.status !== 'done') {
+      st.localSkip[key] = r.status === 'skipped_long' ? 'l' : r.status === 'skipped_short' ? 's' : 'e'
+      if (r.status === 'error') { st.localErr[key] = String(r.error || '').slice(0, 200); const ks = Object.keys(st.localErr); if (ks.length > 200) delete st.localErr[ks[0]] }
+      continue
+    }
+    if (!r.vec) continue
+    delete st.localSkip[key]; delete st.localErr[key]
+    let pos = m.get(key)
+    let ch: LocalChunk
+    if (pos) {
+      ch = dirty.get(pos.c) || (lastChunk?.c === pos.c ? lastChunk.data : await idbGet('local-' + pos.c))
+    } else {
+      if (!lastChunk || lastChunk.data.n >= CHUNK) { lastChunk = { c: localChunkCount++, data: emptyChunk() } }
+      ch = lastChunk.data
+      pos = { c: lastChunk.c, r: ch.n++ }
+      m.set(key, pos)
+    }
+    ch.keys[pos.r] = key; ch.fps[pos.r] = r.fp ?? null
+    new Float32Array(ch.vec, pos.r * DIMS * 4, DIMS).set(b64ToF32(r.vec))
+    const act = r.act ? b64ToF32(r.act) : null
+    if (act && act.length === ACTS) { new Float32Array(ch.act, pos.r * ACTS * 4, ACTS).set(act); ch.has[pos.r] = 1 } else ch.has[pos.r] = 0
+    dirty.set(pos.c, ch)
+    stored++
+  }
+  for (const [c, ch] of dirty) await idbSet('local-' + c, ch)
+  await idbSet('local-meta', { chunks: localChunkCount, version: 1 })
+  save()
+  if (stored) invalidateIndex()
+  return stored
+}
+
+/* ----------------------------- האינדקס: מחשב + טלפון ----------------------------- */
 let index: Index | null = null
 let indexLoading: Promise<Index | null> | null = null
+// בזמן ניתוח לא בונים את האינדקס מחדש אחרי כל קבוצת תוצאות (כמו במחשב): לכל היותר פעם ב-10 דקות, ובסוף הניתוח
+let indexDirty = false, indexBuiltAt = 0
+const RELOAD_EVERY_MS = 10 * 60 * 1000
+function invalidateIndex(force = false) {
+  if (!force && nativeState.running && index) { indexDirty = true; return }
+  index = null; indexLoading = null; indexDirty = false; combined = null; groupCache = null
+}
 async function getIndex(): Promise<Index | null> {
+  if (index && indexDirty && Date.now() - indexBuiltAt > RELOAD_EVERY_MS) invalidateIndex(true)
   if (index) return index
-  if (!st.vec) return null
-  if (!indexLoading) indexLoading = (async () => {
-    const rec = await idbGet('vectors'); if (!rec) return null
-    const half = rec.dtype === 'f16'; const L2 = lut()
-    const src16 = half ? new Uint16Array(rec.buf) : null, src32 = half ? null : new Float32Array(rec.buf)
-    const ids: number[] = [], rows: number[] = []
-    for (const [tid, row] of Object.entries(st.vec!.rowOf)) { if (byId.has(Number(tid))) { ids.push(Number(tid)); rows.push(row) } }
-    const arec = await idbGet('acts'), ahalf = arec?.dtype === 'f16'
-    const a16 = arec && ahalf ? new Uint16Array(arec.buf) : null, a32 = arec && !ahalf ? new Float32Array(arec.buf) : null
-    const ac = arec ? new Float32Array(ids.length * 400) : null
-    const vecs = new Float32Array(ids.length * DIMS), excl = new Uint8Array(ids.length), cluster = new Int16Array(ids.length).fill(-1), L = half ? lut() : null
-    const pcArtist = rec.pcArtist ? new Int32Array(ids.length).fill(-1) : null
-    const grpNames: string[] = rec.grpNames || [], grp = rec.grp ? new Int16Array(ids.length).fill(-1) : null
-    rows.forEach((row, i) => {
-      const o = i * DIMS, s = row * DIMS
-      if (half) for (let d = 0; d < DIMS; d++) vecs[o + d] = L![src16![s + d]]
-      else vecs.set(src32!.subarray(s, s + DIMS), o)
-      excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
-      if (pcArtist) pcArtist[i] = rec.pcArtist[row]
-      if (grp) grp[i] = rec.grp[row]
-      if (ac) { const so = row * 400; if (a16) for (let d = 0; d < 400; d++) ac[i * 400 + d] = L2![a16[so + d]]; else ac.set(a32!.subarray(so, so + 400), i * 400) }
-    })
-    index = { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k: arec?.k ?? 0, pcArtist, grp, grpNames }
-    return index
-  })()
+  if (!indexLoading) indexLoading = buildIndex().then((ix) => { index = ix; indexBuiltAt = Date.now(); indexLoading = null; return ix })
   return indexLoading
+}
+async function buildIndex(): Promise<Index | null> {
+  const lm = await ensureLocal()
+  // שורות מהמחשב (מיובאות)
+  const rec = st.vec ? await idbGet('vectors') : null
+  const pcIds: number[] = [], pcRows: number[] = []
+  if (rec && st.vec) for (const [tid, row] of Object.entries(st.vec.rowOf)) { if (byId.has(Number(tid))) { pcIds.push(Number(tid)); pcRows.push(row) } }
+  // שורות שנותחו בטלפון: רק לשירים שלא הגיעו מהמחשב (המחשב קובע, כדי ששני המכשירים יתנהגו אותו דבר)
+  const pcSet = new Set(pcIds)
+  const loc: { id: number; c: number; r: number }[] = []
+  for (const r of raw) {
+    if (pcSet.has(r.id) || !byId.has(r.id)) continue
+    const p = lm.get(localKey(r)); if (p) loc.push({ id: r.id, c: p.c, r: p.r })
+  }
+  const nPc = pcIds.length, n = nPc + loc.length
+  if (!n) return null
+  const ids = [...pcIds, ...loc.map((x) => x.id)]
+  const vecs = new Float32Array(n * DIMS), excl = new Uint8Array(n), cluster = new Int16Array(n).fill(-1)
+  const half = rec?.dtype === 'f16', L = lut()
+  const src16 = rec && half ? new Uint16Array(rec.buf) : null, src32 = rec && !half ? new Float32Array(rec.buf) : null
+  const arec = rec ? await idbGet('acts') : null, ahalf = arec?.dtype === 'f16'
+  const a16 = arec && ahalf ? new Uint16Array(arec.buf) : null, a32 = arec && !ahalf ? new Float32Array(arec.buf) : null
+  const pcArtist = rec?.pcArtist ? new Int32Array(n).fill(-1) : null
+  const grpNames: string[] = rec?.grpNames || [], grp = rec?.grp ? new Int16Array(n).fill(-1) : null
+  // סגנונות: שורות המחשב כבר מוכנות; שורות הטלפון גולמיות, ומוכנות כאן עם ממוצע המחשב (או של הטלפון, אם אין)
+  const rawLocAct = new Float32Array(loc.length * ACTS), hasLoc = new Uint8Array(loc.length)
+  let anyAct = !!arec
+  pcRows.forEach((row, i) => {
+    const o = i * DIMS, s0 = row * DIMS
+    if (half) for (let d = 0; d < DIMS; d++) vecs[o + d] = L[src16![s0 + d]]
+    else vecs.set(src32!.subarray(s0, s0 + DIMS), o)
+    excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
+    if (pcArtist) pcArtist[i] = rec.pcArtist[row]
+    if (grp) grp[i] = rec.grp[row]
+  })
+  // גושי הטלפון: טוענים אחד אחד ומעתיקים
+  const byChunk = new Map<number, number[]>()
+  loc.forEach((x, j) => { (byChunk.get(x.c) || byChunk.set(x.c, []).get(x.c)!).push(j) })
+  for (const [c, js] of byChunk) {
+    const ch: LocalChunk | undefined = lastChunk?.c === c ? lastChunk.data : await idbGet('local-' + c)
+    if (!ch) continue
+    const cv = new Float32Array(ch.vec), ca = new Float32Array(ch.act)
+    for (const j of js) {
+      const r = loc[j].r, i = nPc + j
+      vecs.set(cv.subarray(r * DIMS, (r + 1) * DIMS), i * DIMS)
+      if (ch.has[r]) { rawLocAct.set(ca.subarray(r * ACTS, (r + 1) * ACTS), j * ACTS); hasLoc[j] = 1; anyAct = true }
+      excl[i] = looksLikeMix(byId.get(loc[j].id)?.title || '') ? 1 : 0
+    }
+  }
+  let ac: Float32Array | null = null, k = arec?.k ?? 0
+  if (anyAct) {
+    ac = new Float32Array(n * ACTS)
+    pcRows.forEach((row, i) => { if (!arec) return; const so = row * ACTS; if (a16) for (let d = 0; d < ACTS; d++) ac![i * ACTS + d] = L[a16[so + d]]; else ac!.set(a32!.subarray(so, so + ACTS), i * ACTS) })
+    const mean = st.pcAnalysis?.actsMean ?? actsMean(rawLocAct, loc.length, hasLoc)
+    ac.set(prepareActsWith(rawLocAct, loc.length, hasLoc, mean), nPc * ACTS)
+    if (!k) { const has = new Uint8Array(n); for (let i = 0; i < n; i++) { if (i >= nPc) has[i] = hasLoc[i - nPc]; else { for (let d = 0; d < ACTS; d++) if (ac[i * ACTS + d] !== 0) { has[i] = 1; break } } } k = calibrate(vecs, DIMS, ac, n, has) }
+  }
+  // אשכולות לשירים שנותחו בטלפון: המרכז הקרוב מבין אשכולות המחשב; בלי ייבוא - האשכולות של הטלפון עצמו
+  let clusterCos: number[][] | null = st.vec?.clusterCos ?? null
+  if (loc.length) {
+    if (clusterCos && nPc) assignToPcClusters(vecs, nPc, n, cluster, clusterCos.length)
+    else {
+      const lc = await idbGet('local-clusters').catch(() => null)
+      if (lc?.assign) { clusterCos = lc.cos; const rawById = new Map(raw.map((x) => [x.id, x])); for (let j = 0; j < loc.length; j++) { const raw0 = rawById.get(loc[j].id); const a = raw0 ? lc.assign[localKey(raw0)] : undefined; if (a !== undefined) cluster[nPc + j] = a } }
+    }
+  }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos }
+}
+/** הקצאה לאשכול: argmax_c (x·c - mean·c) במרחב המרוכז, כמו ב-cluster.ts. המרכזים מחושבים משירי המחשב לפי ההקצאה שלו */
+function assignToPcClusters(vecs: Float32Array, nPc: number, n: number, cluster: Int16Array, K: number) {
+  const mean = new Float64Array(DIMS)
+  for (let i = 0; i < nPc; i++) for (let d = 0; d < DIMS; d++) mean[d] += vecs[i * DIMS + d]
+  for (let d = 0; d < DIMS; d++) mean[d] /= nPc
+  const cent = new Float32Array(K * DIMS), cnt = new Int32Array(K)
+  for (let i = 0; i < nPc; i++) { const c = cluster[i]; if (c < 0 || c >= K) continue; cnt[c]++; for (let d = 0; d < DIMS; d++) cent[c * DIMS + d] += vecs[i * DIMS + d] - mean[d] }
+  const cm = new Float64Array(K)
+  for (let c = 0; c < K; c++) { let s = 0; for (let d = 0; d < DIMS; d++) s += cent[c * DIMS + d] ** 2; s = Math.sqrt(s) || 1; for (let d = 0; d < DIMS; d++) cent[c * DIMS + d] /= s; let m = 0; for (let d = 0; d < DIMS; d++) m += mean[d] * cent[c * DIMS + d]; cm[c] = m }
+  for (let i = nPc; i < n; i++) {
+    let best = -1, bs = -Infinity
+    for (let c = 0; c < K; c++) { if (!cnt[c]) continue; let s = 0; const o = c * DIMS, p = i * DIMS; for (let d = 0; d < DIMS; d++) s += vecs[p + d] * cent[o + d]; s -= cm[c]; if (s > bs) { bs = s; best = c } }
+    cluster[i] = best
+  }
+}
+/** בלי ייבוא מהמחשב: אשכולות סגנון מהשירים שנותחו בטלפון (אותו אלגוריתם כמו במחשב), אחרי ניתוח של 200 שירים ומעלה */
+async function computeLocalClusters() {
+  const ix = await getIndex()
+  if (!ix || ix.nPc > 0 || ix.ids.length < 200) return
+  const r = await kmeansSpherical(ix.vecs, DIMS, ix.ids.length, chooseK(ix.ids.length), {}, () => new Promise((res) => setTimeout(res, 0)))
+  const assign: Record<string, number> = {}, rawById = new Map(raw.map((x) => [x.id, x]))
+  ix.ids.forEach((id, i) => { const x = rawById.get(id); if (x) assign[localKey(x)] = r.assign[i] })
+  await idbSet('local-clusters', { assign, cos: r.cos, at: Date.now(), n: ix.ids.length })
+  invalidateIndex(true)
+}
+
+/* ----------------------------- ניתוח בטלפון: בקרה ----------------------------- */
+let nativeState: NativeAnalysis = { running: false, state: 'idle', done: 0, total: 0, failed: 0, current: '', error: '', model: false, modelSize: 0 }
+let compare: { pending: Set<string>; cos: number[]; errors: number; at: number } | null = null
+function compareResult(r: any) {
+  if (!compare) return
+  const id = Number(String(r.key).slice(4)); compare.pending.delete(r.key)
+  const ix = index; const i = ix?.rowOfId.get(id)
+  if (r.status !== 'done' || !r.vec || !ix || i === undefined || i >= ix.nPc) { compare.errors++; return }
+  const v = b64ToF32(r.vec); let s = 0; for (let d = 0; d < DIMS; d++) s += v[d] * ix.vecs[i * DIMS + d]
+  compare.cos.push(s)
+}
+const emitAnalysis = () => window.dispatchEvent(new CustomEvent('kauto-analysis', { detail: null }))
+let draining = false
+async function drainNow() {
+  if (draining) return
+  draining = true
+  try { const { lines } = await Native.drainAnalysis(); if (lines.length) await storeResults(lines) } catch { /* ננסה שוב בפעם הבאה */ } finally { draining = false }
+}
+let drainT: number | undefined
+async function onNativeAnalysis(e: NativeAnalysis) {
+  const wasRunning = nativeState.running
+  nativeState = e
+  window.clearTimeout(drainT)
+  drainT = window.setTimeout(drainNow, e.running ? 2500 : 0)
+  if (wasRunning && !e.running) {
+    await drainNow()
+    invalidateIndex(true)
+    try { await computeLocalClusters() } catch { /* לא קריטי */ }
+  }
+  emitAnalysis()
+}
+/** השירים שעוד צריך לנתח בטלפון: לא הגיעו מהמחשב, לא נותחו כאן, לא דולגו, ולא ארוכים מהסף */
+function phoneTodo(maxSec: number) {
+  const lm = localIdx!, pc = st.vec?.rowOf || {}, skip = st.localSkip || {}
+  const todo: { id: number; key: string; path: string; title: string }[] = []
+  let long = 0
+  for (const r of raw) {
+    if (!byId.has(r.id) || pc[r.id] !== undefined) continue
+    const key = localKey(r)
+    if (lm.has(key) || skip[key]) continue
+    if (r.durationSec && r.durationSec > maxSec) { long++; continue }
+    todo.push({ id: r.id, key, path: r.path, title: byId.get(r.id)!.title })
+  }
+  return { todo, long }
+}
+async function phoneStatus() {
+  const lm = await ensureLocal()
+  try { nativeState = await Native.analysisStatus() } catch { /* ignore */ }
+  const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
+  const { todo, long } = phoneTodo(maxSec)
+  const skip = Object.values(st.localSkip || {})
+  let phone = 0; for (const r of raw) if (byId.has(r.id) && (st.vec?.rowOf?.[r.id] === undefined) && lm.has(localKey(r))) phone++
+  const pc = st.vec ? Object.keys(st.vec.rowOf).filter((id) => byId.has(Number(id))).length : 0
+  const cmp = compare ? { n: compare.cos.length, pending: compare.pending.size, errors: compare.errors, avg: compare.cos.length ? compare.cos.reduce((a, b) => a + b, 0) / compare.cos.length : null, min: compare.cos.length ? Math.min(...compare.cos) : null } : null
+  // total/done = התקדמות הריצה הנוכחית; library = כל השירים בספרייה
+  return { ...nativeState, phone, pc, todo: todo.length, long: long + skip.filter((x) => x === 'l').length, errors: skip.filter((x) => x === 'e').length, library: tracks.length, compare: cmp, maxSeconds: maxSec }
+}
+async function phoneStart() {
+  await ensureLocal(); await drainNow()
+  const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
+  const { todo } = phoneTodo(maxSec)
+  if (!todo.length) return { ...(await phoneStatus()), message: 'כל השירים כבר נותחו' }
+  // סדר אקראי, כמו במחשב: התור החכם משתפר בכל הספרייה במקביל
+  nativeState = await Native.startAnalysis({ tracks: shuffled(todo), maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
+  emitAnalysis()
+  return phoneStatus()
+}
+/** בדיקת התאמה: מנתח בטלפון עד 12 שירים שכבר יובאו מהמחשב ומשווה את הווקטורים (1.0 = זהה) */
+async function phoneCompare() {
+  const ix = await getIndex()
+  if (!ix || !ix.nPc) return { error: 'צריך קודם לייבא ניתוח מהמחשב' }
+  const pick = shuffled(ix.ids.slice(0, ix.nPc).map((id) => byId.get(id)!).filter((t) => t && t.duration > 30 && t.duration < 480)).slice(0, 12)
+  if (!pick.length) return { error: 'אין שירים מתאימים לבדיקה' }
+  compare = { pending: new Set(pick.map((t) => 'cmp:' + t.id)), cos: [], errors: 0, at: Date.now() }
+  nativeState = await Native.startAnalysis({ tracks: pick.map((t) => ({ id: t.id, key: 'cmp:' + t.id, path: t.file_path, title: t.title })), maxSeconds: 480, patches: DEFAULT_PATCHES, threads: 2 })
+  emitAnalysis()
+  return phoneStatus()
+}
+/** מצב הניתוח של שיר, לתפריט השיר */
+async function analysisOf(trackId: number) {
+  const r = raw.find((x) => x.id === trackId); if (!r) return { status: 'none', mix: false }
+  const t = byId.get(trackId), mix = looksLikeMix(t?.title || '')
+  if (st.vec?.rowOf?.[trackId] !== undefined) return { status: 'done', where: 'pc', mix }
+  const lm = await ensureLocal(), key = localKey(r)
+  if (lm.has(key)) return { status: 'done', where: 'phone', mix }
+  const sk = st.localSkip?.[key]
+  if (sk) return { status: sk === 'l' ? 'long' : sk === 's' ? 'short' : 'error', where: 'phone', mix, error: st.localErr?.[key] }
+  if (r.durationSec && r.durationSec > (st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS)) return { status: 'long', where: 'phone', mix }
+  return { status: 'none', mix }
 }
 
 let lastPickedUri: string | null = null
@@ -270,7 +521,9 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     if (sample.length < 12) sample.push(`${t.title} · ${t.artist}${phoneSizes.has(size) ? ' (יש בטלפון קובץ באותו גודל)' : ''}`)
   })
   st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf, clusterCos: man.clusterCos ?? null }
-  index = null; indexLoading = null
+  // כללי הניתוח של המחשב: הטלפון מנתח בדיוק באותו אופן (סף אורך, מספר קטעים, ממוצע הסגנונות)
+  st.pcAnalysis = { maxSeconds: Number(man.maxSeconds) || DEFAULT_MAX_SECONDS, patches: Number(man.patches) || DEFAULT_PATCHES, actsMean: Array.isArray(man.acts?.mean) && man.acts.mean.length === ACTS ? man.acts.mean : null }
+  invalidateIndex(true)
   save()
   await getIndex()
   return { exported: man.count, byFp, byFile, byName, unmatched, total: tracks.length, notClaimed: man.count - claimed.size, missingOnPhone, sameSizeOnPhone, sample, phoneTotal: raw.length }
@@ -334,8 +587,15 @@ const artistKey = (ix: Index, trackId: number): number | null => {
 /** קבוצת סגנון לכל שיר באינדקס: מסומנים לפי האמן, השאר לפי הקרבה למרכזי הקבוצות */
 let groupCache: { key: string; ix: Index; g: Int16Array } | null = null
 function groupsFor(ix: Index): Int16Array {
-  // כמו במחשב: הקבוצות שהמחשב חישב, אלא אם סומנו קבוצות בטלפון אחרי הייבוא
-  if (ix.grp && !st.stylesLocal) return ix.grp
+  // כמו במחשב: הקבוצות שהמחשב חישב, אלא אם סומנו קבוצות בטלפון אחרי הייבוא.
+  // שירים שנותחו בטלפון משויכים לקבוצה הקרובה (אותו כלל כמו במחשב לשירים שלא סומנו)
+  if (ix.grp && !st.stylesLocal) {
+    if (ix.nPc >= ix.ids.length || !ix.grpNames.length) return ix.grp
+    if (groupCache && groupCache.ix === ix && groupCache.key === 'pc') return groupCache.g
+    const g = assignGroups(ix.vecs, DIMS, ix.ids.length, ix.grp, ix.grpNames.length)
+    groupCache = { key: 'pc', ix, g }
+    return g
+  }
   const names = [...new Set(Object.values(st.styles))]
   const key = JSON.stringify(st.styles) + '|' + ix.ids.length
   if (groupCache && groupCache.ix === ix && groupCache.key === key) return groupCache.g
@@ -367,7 +627,7 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   const disT = new Set(st.disT), disA = new Set(st.disA)
   const seedArtists = new Set(seedIds.map((id) => artistKey(ix, id)))
   // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
-  const cos = st.vec?.clusterCos ?? null
+  const cos = ix.clusterCos
   let seedCl = -1
   { const cnt = new Map<number, number>(); for (const si of seedIdx) { const c = ix.cluster[si]; if (c >= 0) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
   const cands: RadioCandidate[] = sims.slice(0, 600).map(({ i, s }) => {
@@ -514,7 +774,14 @@ const api: Record<string, any> = {
   // הסרת תיקייה (גם תת-תיקייה): תיקייה שנבחרה מהסייר יוצאת מרשימת הנבחרות, כל תיקייה אחרת נוספת לרשימת ההחרגות. הקבצים לא נמחקים
   removeRoot: async (p: string) => { if (st.included?.some((d) => np(d) === np(p))) st.included = st.included.filter((d) => np(d) !== np(p)); else if (!st.excluded.some((d) => np(d) === np(p))) st.excluded.push(p); rebuild(); return true },
 
-  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId) }),
+  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId), analysis: await analysisOf(trackId) }),
+  // ניתוח בטלפון
+  recPhoneStatus: async () => phoneStatus(),
+  recPhoneStart: async () => phoneStart(),
+  recPhoneStop: async () => { nativeState = await Native.stopAnalysis(); emitAnalysis(); return phoneStatus() },
+  recPhoneCompare: async () => phoneCompare(),
+  recPhonePickModel: async () => { const r = await Native.pickModel(); emitAnalysis(); return r },
+  recPhoneRetryErrors: async () => { for (const [k, v] of Object.entries(st.localSkip || {})) if (v === 'e') delete st.localSkip![k]; st.localErr = {}; save(); return phoneStatus() },
   recToggleLike: async (trackId: number) => {
     const a = (st.likes ||= []); const i = a.indexOf(trackId)
     if (i >= 0) { a.splice(i, 1); setFeedback(trackId, null) }
@@ -553,9 +820,14 @@ export async function installAndroidApi() {
     importAnalysis,
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
     setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string) => Native.setPlaying({ on, playing, title, artist }).catch(() => {}),
+    setVolumeSkip: (on: boolean) => Native.setVolumeSkip({ on }).then((r) => r.on).catch(() => false),
+    getVolumeSkip: () => Native.getVolumeSkip().then((r) => r.on).catch(() => false),
     minimize: () => CapApp.minimizeApp(),
   }
   Native.addListener?.('media', (e) => window.dispatchEvent(new CustomEvent('kauto-media', { detail: e.action })))
+  Native.addListener?.('analysis', (e) => { onNativeAnalysis(e) })
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
+  // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)
+  try { nativeState = await Native.analysisStatus(); await drainNow() } catch { /* בלי ניתוח בטלפון */ }
 }

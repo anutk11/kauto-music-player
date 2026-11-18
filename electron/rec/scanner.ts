@@ -8,7 +8,7 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
-import { prepareActs, calibrate, createSimSpace, ACT_DIMS_N, type SimSpace } from './blend'
+import { actsMean, prepareActsWith, calibrate, createSimSpace, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
@@ -59,7 +59,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
   /* ----------------- שכנים (בדיקת איכות במעבדה) ----------------- */
   // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
-  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number } | null = null
+  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null } | null = null
   let labels: string[] | null = null
   let combined: { key: string; ix: any; space: SimSpace } | null = null
   // בזמן סריקה לא טוענים מחדש את כל הווקטורים אחרי כל שיר (זה חוסם את התהליך הראשי בכל מעבר שיר):
@@ -77,8 +77,9 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       vecs.set(bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), i * EMB_DIMS); ids.push(r.track_id); excl[i] = r.exclude_radio ? 1 : 0
       if (r.activations && r.activations.byteLength === ACT_DIMS_N * 4) { rawAct.set(bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength)), i * ACT_DIMS_N); hasAct[i] = 1 }
     })
-    const ac = prepareActs(rawAct, n, hasAct)
-    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct) })
+    const acMean = actsMean(rawAct, n, hasAct)
+    const ac = prepareActsWith(rawAct, n, hasAct, acMean)
+    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean })
   }
   /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
   function simIndex(): SimSpace {
@@ -166,7 +167,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   function maybeAutoScan(added: number) { if (added > 0 && !running && getSetting('auto_scan_new', '0') === '1') start(0).catch(() => {}) }
   const setActAuto = (on: boolean) => { setSetting('act_weight_auto', on ? '1' : '0'); return feedbackSummary() }
   const resetFeedback = () => { db.prepare('DELETE FROM rec_feedback').run(); db.prepare('DELETE FROM rec_picks').run(); return feedbackSummary() }
-  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId), liked: !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId) })
+  /** מצב הניתוח של שיר (לתפריט השיר): done | long | short | error | old (נותח בגרסה קודמת) | none, ו-mix = לא נכנס לתור החכם */
+  const analysisOf = (trackId: number) => {
+    const a = db.prepare('SELECT status, algo_version, exclude_radio FROM track_analysis WHERE track_id = ?').get(trackId) as any
+    if (!a) return { status: 'none', mix: false }
+    const status = a.status === 'done' ? (a.algo_version === ALGO_VERSION ? 'done' : 'old') : a.status === 'skipped_long' ? 'long' : a.status === 'skipped_short' ? 'short' : a.status === 'error' ? 'error' : 'none'
+    return { status, mix: !!a.exclude_radio, where: 'pc' }
+  }
+  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId), liked: !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId), analysis: analysisOf(trackId) })
 
   /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
   // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
@@ -200,7 +208,9 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const hasAct = rows.map((r) => { const i = posA.get(r.track_id); return i !== undefined && ixa.hasAct[i] === 1 })
     rows.forEach((r, ri) => { const i = posA.get(r.track_id); if (i === undefined || !hasAct[ri]) return; const v = ixa.ac.subarray(i * ACT_DIMS_N, (i + 1) * ACT_DIMS_N); abuf.set(half ? f32ToF16Bytes(v) : f32ToBytes(v), ri * ACT_DIMS_N * bpv) })
     const manifest = {
-      format: 'kauto-analysis', version: 1, acts: { file: 'acts.bin', dims: ACT_DIMS_N, k: ixa.k }, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
+      // mean: ממוצע הסגנונות בספרייה (אחרי שורש), כדי שהטלפון יכין שירים שניתחו אצלו בדיוק כמו המחשב
+      format: 'kauto-analysis', version: 1, acts: { file: 'acts.bin', dims: ACT_DIMS_N, k: ixa.k, mean: ixa.acMean ? Array.from(ixa.acMean, (v) => Math.round(v * 1e7) / 1e7) : null },
+      maxSeconds: maxSeconds(), patches: DEFAULT_PATCHES, algo: ALGO_VERSION, dims: EMB_DIMS, dtype: half ? 'f16' : 'f32', byteOrder: 'little', normalized: true, count: rows.length,
       tracks: rows.map((r, ri) => { const i = posA.get(r.track_id), g = i === undefined ? -1 : gr.groupOf[i]; return { hasAct: hasAct[ri], file: String(r.file_path || '').split(/[\\/]/).pop() || null, fp: r.fingerprint || null, title: r.title, artist: r.artist || '', artistId: r.artist_id ?? null, album: r.album || '', durationSec: r.duration_sec ?? null, excludeRadio: !!r.exclude_radio, styleGroup: r.style_group || null, group: g >= 0 ? gr.names[g] : null, cluster: cl?.ofTrack.get(r.track_id) ?? -1 } }),
       clusterCos: cl ? cl.cos : null,
       // ההגדרות שהמחשב משתמש בהן בפועל (כולל משקל הסגנונות שנלמד ממשוב), כדי שהתור בטלפון יתנהג אותו דבר

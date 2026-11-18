@@ -30,7 +30,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: kauto-music-player-apk, path: kauto-music-player.apk }
       - name: Publish release (קישור קבוע להורדה)
+        # רק מ-main: בנייה מענף אחר (בדיקה) לא מחליפה את ה-APK שבקישור הקבוע
+        if: github.ref == 'refs/heads/main'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           gh release delete apk-latest -y --cleanup-tag || true
           gh release create apk-latest kauto-music-player.apk --title "Kauto APK (latest)" --notes "גרסת דיבאג מהקומיט ${GITHUB_SHA::7}. להתקנה: הורד, אשר התקנה ממקור לא ידוע."
+      - name: Draft test release (בנייה מענף בדיקה, טיוטה פרטית)
+        if: github.ref != 'refs/heads/main'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release delete apk-test -y --cleanup-tag || true
+          gh release create apk-test kauto-music-player.apk --draft --target "$GITHUB_SHA" --title "Kauto APK (בדיקה)" --notes "בנייה לבדיקה מהענף ${GITHUB_REF_NAME} (${GITHUB_SHA::7}). לא הקישור הקבוע."
