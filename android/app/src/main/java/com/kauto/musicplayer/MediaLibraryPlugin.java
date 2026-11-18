@@ -25,9 +25,17 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
+
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -57,6 +65,134 @@ public class MediaLibraryPlugin extends Plugin {
         JSObject o = new JSObject();
         o.put("action", action);
         instance.notifyListeners("media", o);
+    }
+
+    /** מצב הניתוח בטלפון -> הממשק (התקדמות, סיום, שגיאה) */
+    static void emitAnalysis() {
+        if (instance == null) return;
+        instance.notifyListeners("analysis", analysisState(instance.getContext()));
+    }
+
+    static JSObject analysisState(android.content.Context c) {
+        JSObject o = new JSObject();
+        o.put("running", AnalysisService.running);
+        o.put("state", AnalysisService.state);
+        o.put("done", AnalysisService.done);
+        o.put("total", AnalysisService.total);
+        o.put("failed", AnalysisService.failed);
+        o.put("current", AnalysisService.current);
+        o.put("error", AnalysisService.lastError);
+        File m = AnalysisService.modelFile(c);
+        o.put("model", m.exists());
+        o.put("modelSize", m.exists() ? m.length() : 0);
+        return o;
+    }
+
+    /* ------------------------------ ניתוח בטלפון ------------------------------ */
+    @PluginMethod
+    public void analysisStatus(PluginCall call) { call.resolve(analysisState(getContext())); }
+
+    /** מתחיל ניתוח של רשימת שירים ([{id, key, path, title}]) בשירות רקע */
+    @PluginMethod
+    public void startAnalysis(PluginCall call) {
+        try {
+            if (!AnalysisService.modelFile(getContext()).exists()) { call.reject("קודם צריך לבחור את קובץ המודל effnet.onnx"); return; }
+            if (AnalysisService.running) { call.resolve(analysisState(getContext())); return; }
+            JSONObject job = new JSONObject();
+            job.put("tracks", call.getData().getJSONArray("tracks"));
+            job.put("maxSeconds", call.getInt("maxSeconds", 480));
+            job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
+            job.put("threads", call.getInt("threads", 2));
+            try (OutputStream o = new FileOutputStream(AnalysisService.jobFile(getContext()))) { o.write(job.toString().getBytes(StandardCharsets.UTF_8)); }
+            AnalysisService.state = "starting";
+            Intent i = new Intent(getContext(), AnalysisService.class);
+            if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i); else getContext().startService(i);
+            call.resolve(analysisState(getContext()));
+        } catch (Exception e) {
+            call.reject("startAnalysis failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopAnalysis(PluginCall call) {
+        AnalysisService.stopRequested = true;
+        call.resolve(analysisState(getContext()));
+    }
+
+    /** כל התוצאות שהצטברו מאז הפעם הקודמת (שורות JSON) */
+    @PluginMethod
+    public void drainAnalysis(PluginCall call) {
+        new Thread(() -> {
+            JSArray arr = new JSArray();
+            for (String line : AnalysisService.drain(getContext())) arr.put(line);
+            JSObject r = new JSObject();
+            r.put("lines", arr);
+            call.resolve(r);
+        }).start();
+    }
+
+    /** בחירת קובץ המודל (effnet.onnx) מהטלפון: מעתיקים לאחסון של האפליקציה ובודקים שהוא נטען ומחזיר את הפלטים הנכונים */
+    @PluginMethod
+    public void pickModel(PluginCall call) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(call, i, "pickModelResult");
+    }
+
+    @ActivityCallback
+    private void pickModelResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+            JSObject r = new JSObject(); r.put("cancelled", true); call.resolve(r); return;
+        }
+        final Uri uri = result.getData().getData();
+        new Thread(() -> {
+            File dst = AnalysisService.modelFile(getContext()), tmp = new File(dst.getPath() + ".tmp");
+            JSObject r = new JSObject();
+            try {
+                try (InputStream in = getContext().getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[1 << 16]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                // בדיקה: נטען, ומחזיר embeddings באורך 1280 לקטע ריק
+                OrtEnvironment env = OrtEnvironment.getEnvironment();
+                try (OrtSession s = AnalysisService.openSession(env, tmp, 1)) {
+                    float[][] out = AnalysisService.embed(env, s, new float[AudioCore.PATCH * AudioCore.BANDS], 1);
+                    if (out[0].length != AudioCore.EMB_DIMS) throw new IllegalStateException("המודל מחזיר " + out[0].length + " ממדים, צריך " + AudioCore.EMB_DIMS);
+                    r.put("activations", out[1] != null);
+                }
+                if (dst.exists()) //noinspection ResultOfMethodCallIgnored
+                    dst.delete();
+                if (!tmp.renameTo(dst)) throw new IllegalStateException("לא הצלחתי לשמור את המודל");
+                r.put("ok", true);
+                r.put("size", dst.length());
+                call.resolve(r);
+            } catch (Throwable e) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                r.put("ok", false);
+                r.put("error", String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString()));
+                call.resolve(r);
+            }
+        }).start();
+    }
+
+    /* ------------------- כפתורי עוצמה: לחיצה ארוכה מעבירה שיר ------------------- */
+    static boolean volumeSkip(android.content.Context c) {
+        return c.getSharedPreferences("kauto", android.content.Context.MODE_PRIVATE).getBoolean("volumeSkip", false);
+    }
+
+    @PluginMethod
+    public void setVolumeSkip(PluginCall call) {
+        boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+        getContext().getSharedPreferences("kauto", android.content.Context.MODE_PRIVATE).edit().putBoolean("volumeSkip", on).apply();
+        JSObject r = new JSObject(); r.put("on", on); call.resolve(r);
+    }
+
+    @PluginMethod
+    public void getVolumeSkip(PluginCall call) {
+        JSObject r = new JSObject(); r.put("on", volumeSkip(getContext())); call.resolve(r);
     }
 
     private String alias() {

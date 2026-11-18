@@ -1,0 +1,275 @@
+package com.kauto.musicplayer;
+
+/**
+ * ליבת הניתוח בטלפון: תרגום שורה-שורה של electron/rec/core.ts (mel, פריימים, קטעים, ממוצע ווקטורים),
+ * ובנוסף ממיר קצב דגימה (המחשב משתמש ב-ffmpeg -ar 16000; כאן עושים את אותו דבר בעצמנו).
+ * אין כאן שום תלות באנדרואיד, כדי שאפשר יהיה לבדוק את הקובץ מול המחשב עם javac רגיל.
+ * חובה: כל שינוי כאן חייב להישאר זהה ל-core.ts, אחרת הווקטורים מהטלפון לא יתאימו לווקטורים מהמחשב.
+ */
+public final class AudioCore {
+    private AudioCore() { }
+
+    public static final int SAMPLE_RATE = 16000;
+    public static final int FRAME = 512;
+    public static final int HOP = 256;
+    public static final int BANDS = 96;
+    public static final int PATCH = 128;
+    public static final int PATCH_HOP = 62;
+    public static final int EMB_DIMS = 1280;
+    public static final int ACT_DIMS = 400;
+    public static final int DEFAULT_PATCHES = 40;
+    private static final double FMAX = 8000;
+
+    /* ------------------------------- mel ------------------------------- */
+    private static double slaneyMel(double f) {
+        double fsp = 200.0 / 3, minLogHz = 1000, minLogMel = minLogHz / fsp, logstep = Math.log(6.4) / 27;
+        return f >= minLogHz ? minLogMel + Math.log(f / minLogHz) / logstep : f / fsp;
+    }
+
+    private static double slaneyInv(double m) {
+        double fsp = 200.0 / 3, minLogHz = 1000, minLogMel = minLogHz / fsp, logstep = Math.log(6.4) / 27;
+        return m >= minLogMel ? minLogHz * Math.exp(logstep * (m - minLogMel)) : m * fsp;
+    }
+
+    /** כמו createMel ב-core.ts: פריים של 512 דגימות -> 96 ערכים. לא בטוח לשימוש מכמה תהליכונים במקביל. */
+    public static final class Mel {
+        private final double[] win = new double[FRAME], cosT = new double[FRAME / 2], sinT = new double[FRAME / 2];
+        private final int[] rev = new int[FRAME];
+        private final double[] re = new double[FRAME], im = new double[FRAME];
+        private final int[] first = new int[BANDS];
+        private final double[][] w = new double[BANDS][];
+        private final float[] out = new float[BANDS];
+
+        public Mel() {
+            int N = FRAME;
+            for (int i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1)); // מכנה 511, לא 512
+            for (int i = 0; i < N / 2; i++) { cosT[i] = Math.cos((2 * Math.PI * i) / N); sinT[i] = -Math.sin((2 * Math.PI * i) / N); }
+            int bits = Integer.numberOfTrailingZeros(N);
+            for (int i = 0; i < N; i++) {
+                int r = 0;
+                for (int b = 0; b < bits; b++) if ((i & (1 << b)) != 0) r |= 1 << (bits - 1 - b);
+                rev[i] = r;
+            }
+            int nBins = N / 2 + 1;
+            double binHz = (double) SAMPLE_RATE / N;
+            double lo = slaneyMel(0), hi = slaneyMel(FMAX), step = (hi - lo) / (BANDS + 1);
+            double[] edges = new double[BANDS + 2];
+            for (int i = 0; i < BANDS + 2; i++) edges[i] = slaneyInv(lo + i * step);
+            for (int b = 0; b < BANDS; b++) {
+                double f0 = edges[b], f1 = edges[b + 1], f2 = edges[b + 2];
+                int fst = -1;
+                double[] tmp = new double[nBins];
+                int cnt = 0;
+                double area = 2 / (f2 - f0); // שטח 1 לכל משולש
+                for (int j = 0; j < nBins; j++) {
+                    double f = j * binHz, v = 0;
+                    if (f > f0 && f <= f1) v = (f - f0) / (f1 - f0);
+                    else if (f > f1 && f < f2) v = (f2 - f) / (f2 - f1);
+                    if (v > 0) { if (fst < 0) fst = j; tmp[cnt++] = v * area; }
+                }
+                first[b] = Math.max(fst, 0);
+                w[b] = java.util.Arrays.copyOf(tmp, cnt);
+            }
+        }
+
+        /** המערך המוחזר משותף: להעתיק לפני הקריאה הבאה */
+        public float[] apply(float[] frame) {
+            int N = FRAME;
+            for (int i = 0; i < N; i++) { int r = rev[i]; re[r] = frame[i] * win[i]; im[r] = 0; }
+            for (int size = 2; size <= N; size <<= 1) {
+                int half = size >> 1, stride = N / size;
+                for (int s = 0; s < N; s += size) for (int k = 0; k < half; k++) {
+                    double c = cosT[k * stride], sn = sinT[k * stride];
+                    int a = s + k, bb = a + half;
+                    double tr = re[bb] * c - im[bb] * sn, ti = re[bb] * sn + im[bb] * c;
+                    re[bb] = re[a] - tr; im[bb] = im[a] - ti; re[a] += tr; im[a] += ti;
+                }
+            }
+            for (int b = 0; b < BANDS; b++) {
+                double[] wb = w[b];
+                int f0 = first[b];
+                double acc = 0;
+                for (int k = 0; k < wb.length; k++) { int j = f0 + k; acc += wb[k] * (re[j] * re[j] + im[j] * im[j]); }
+                out[b] = (float) Math.log10(10000 * acc + 1);
+            }
+            return out;
+        }
+    }
+
+    /* --------------------------- פריימים וקטעים --------------------------- */
+    public static int frameCount(int nSamples) {
+        return nSamples < HOP ? 0 : (nSamples - HOP) / HOP + 1;
+    }
+
+    /** פריים i ממורכז: מתחיל בדגימה i*256-256, מחוץ לטווח = 0 */
+    public static float[] frameAt(float[] samples, int n, int i, float[] buf) {
+        int start = i * HOP - FRAME / 2;
+        for (int j = 0; j < FRAME; j++) { int k = start + j; buf[j] = k >= 0 && k < n ? samples[k] : 0f; }
+        return buf;
+    }
+
+    /** כמו patchStarts ב-core.ts (Math.round של JS = floor(x + 0.5)) */
+    public static int[] patchStarts(int nFrames, int count) {
+        int last = nFrames - PATCH;
+        if (last < 0) return new int[0];
+        if (count == 0) {
+            int m = last / PATCH_HOP + 1;
+            int[] s = new int[m];
+            for (int k = 0; k < m; k++) s[k] = k * PATCH_HOP;
+            return s;
+        }
+        if (count == 1) return new int[] { (int) Math.floor(last / 2.0 + 0.5) };
+        int[] raw = new int[count];
+        for (int i = 0; i < count; i++) raw[i] = (int) Math.floor(((double) i * last) / (count - 1) + 0.5);
+        int[] tmp = new int[count];
+        int m = 0;
+        for (int i = 0; i < count; i++) if (i == 0 || raw[i] != raw[i - 1]) tmp[m++] = raw[i]; // שיר קצר: בלי קטעים כפולים
+        return java.util.Arrays.copyOf(tmp, m);
+    }
+
+    /** קטע mel בודד [128*96] לתוך out, מהמיקום outOffset */
+    public static void buildPatch(float[] samples, int n, int startFrame, Mel mel, float[] out, int outOffset) {
+        float[] fbuf = new float[FRAME];
+        for (int f = 0; f < PATCH; f++) {
+            float[] m = mel.apply(frameAt(samples, n, startFrame + f, fbuf));
+            System.arraycopy(m, 0, out, outOffset + f * BANDS, BANDS);
+        }
+    }
+
+    /** ממוצע embeddings של קטעים ונרמול L2 */
+    public static float[] finalizeEmbedding(double[] sum, int nPatches) {
+        float[] out = new float[sum.length];
+        double norm = 0;
+        for (int d = 0; d < sum.length; d++) { out[d] = (float) (sum[d] / nPatches); norm += (double) out[d] * out[d]; }
+        norm = Math.sqrt(norm);
+        if (norm == 0) norm = 1;
+        for (int d = 0; d < out.length; d++) out[d] = (float) (out[d] / norm);
+        return out;
+    }
+
+    /* ------------------------- מונו והמרת קצב דגימה ------------------------- */
+    /**
+     * מונו כמו ffmpeg -ac 1: בסטריאו (L+R)/√2 (נמדד: 0.707107 לכל ערוץ, לא ממוצע).
+     * יותר משני ערוצים (נדיר במוזיקה): ממוצע כפול √2, כדי שהעוצמה תהיה באותו סדר גודל.
+     */
+    public static float downmix(float[] frame, int ch) {
+        if (ch == 1) return frame[0];
+        if (ch == 2) return (frame[0] + frame[1]) * 0.70710678f;
+        float s = 0;
+        for (int k = 0; k < ch; k++) s += frame[k];
+        return s / ch * 1.41421356f;
+    }
+
+    /**
+     * ממיר קצב דגימה בזרימה, בהגדרות ברירת המחדל של ffmpeg (libswresample): sinc עם חלון Kaiser (beta=9),
+     * filter_size=32, cutoff=0.97. מסנן פוליפאזי מדויק לפי היחס הרציונלי בין הקצבים (למשל 44100:16000 = 441:160).
+     * מקבל דגימות מונו בקצב המקור ומוסיף לפלט דגימות ב-16kHz, כך שאין צורך להחזיק את כל השיר בקצב המקור בזיכרון.
+     */
+    public static final class Resampler {
+        private final int L, M;          // יחס הקצבים המצומצם: L דגימות קלט לכל M דגימות פלט
+        private final float[][] coef;    // לכל פאזה: מקדמי המסנן
+        private final int[] jmin;        // לכל פאזה: היסט הדגימה הראשונה ביחס ל-floor(מרכז)
+        private final int reach;         // כמה דגימות קלט מימין למרכז צריך
+        private final boolean passthrough;
+        private float[] hist = new float[0]; // דגימות קלט שעדיין נחוצות
+        private long histStart = 0;          // אינדקס (בקלט) של hist[0]
+        private long nextOut = 0, inTotal = 0;
+        private float[] out;
+        private int outN = 0;
+        private final int maxOut;
+
+        public Resampler(int inRate, int maxOutSamples) {
+            maxOut = maxOutSamples;
+            out = new float[Math.max(16, Math.min(maxOutSamples, SAMPLE_RATE * 60))];
+            passthrough = inRate == SAMPLE_RATE;
+            int g = gcd(inRate, SAMPLE_RATE);
+            L = inRate / g; M = SAMPLE_RATE / g;
+            double factor = Math.min(1.0, (double) SAMPLE_RATE / inRate) * 0.97; // חיתוך ביחס לנייקוויסט של הקלט
+            double half = Math.ceil(32 / factor) / 2;                          // חצי אורך המסנן, בדגימות קלט
+            double i0b = besselI0(9);
+            coef = new float[M][];
+            jmin = new int[M];
+            int r = 0;
+            for (int p = 0; p < M; p++) {
+                double frac = (double) p / M;                 // מיקום המרכז בתוך דגימת הקלט
+                int j0 = (int) Math.ceil(frac - half), j1 = (int) Math.floor(frac + half);
+                jmin[p] = j0;
+                float[] c = new float[j1 - j0 + 1];
+                for (int j = j0; j <= j1; j++) {
+                    double x = j - frac, ax = Math.abs(x);
+                    double sinc = ax < 1e-12 ? 1 : Math.sin(Math.PI * factor * x) / (Math.PI * factor * x);
+                    double q = ax / half;
+                    double win = q >= 1 ? 0 : besselI0(9 * Math.sqrt(1 - q * q)) / i0b;
+                    c[j - j0] = (float) (factor * sinc * win);
+                }
+                coef[p] = c;
+                r = Math.max(r, j1);
+            }
+            reach = r;
+        }
+
+        private static int gcd(int a, int b) { while (b != 0) { int t = a % b; a = b; b = t; } return a; }
+
+        private static double besselI0(double x) {
+            double sum = 1, term = 1, q = x * x / 4;
+            for (int k = 1; k < 80; k++) { term *= q / ((double) k * k); sum += term; if (term < 1e-14 * sum) break; }
+            return sum;
+        }
+
+        private void push(float v) {
+            if (outN >= maxOut) return;
+            if (outN == out.length) out = java.util.Arrays.copyOf(out, (int) Math.min(maxOut, (long) out.length * 2));
+            out[outN++] = v;
+        }
+
+        /** מוסיף n דגימות מונו בקצב המקור */
+        public void feed(float[] x, int n) {
+            inTotal += n;
+            if (passthrough) { for (int i = 0; i < n; i++) push(x[i]); return; }
+            float[] h = new float[hist.length + n];
+            System.arraycopy(hist, 0, h, 0, hist.length);
+            System.arraycopy(x, 0, h, hist.length, n);
+            hist = h;
+            produce(false);
+        }
+
+        /** סוף הקלט: משלים את הפלט (אפסים אחרי הסוף), באורך ceil(קלט/יחס) כמו ffmpeg */
+        public void finish() { if (!passthrough) produce(true); }
+
+        public boolean full() { return outN >= maxOut; }
+
+        private void produce(boolean flush) {
+            long totalOut = (inTotal * M + L - 1) / L;
+            while (outN < maxOut) {
+                long num = nextOut * L;
+                long ci = num / M;                  // floor(מרכז)
+                int p = (int) (num % M);
+                if (!flush && ci + reach >= inTotal) break; // חסרות עוד דגימות מימין
+                if (flush && nextOut >= totalOut) break;
+                float[] c = coef[p];
+                long k0 = ci + jmin[p];
+                int a = (int) (k0 - histStart);
+                double acc = 0;
+                int jStart = 0, jEnd = c.length;
+                if (k0 < 0) jStart = (int) -k0;                                   // לפני תחילת השיר: אפסים
+                if (k0 + jEnd > inTotal) jEnd = (int) Math.max(jStart, inTotal - k0); // אחרי הסוף: אפסים
+                for (int j = jStart; j < jEnd; j++) acc += hist[a + j] * c[j];
+                push((float) acc);
+                nextOut++;
+            }
+            // משחררים דגימות קלט שכבר לא נחוצות
+            long need = (nextOut * L) / M + jminMin() - 1;
+            int drop = (int) Math.max(0, Math.min(hist.length, need - histStart));
+            if (drop > 8192) {
+                hist = java.util.Arrays.copyOfRange(hist, drop, hist.length);
+                histStart += drop;
+            }
+        }
+
+        private int jminMin() { int m = 0; for (int v : jmin) m = Math.min(m, v); return m; }
+
+        public float[] samples() { return out; }
+        public int count() { return outN; }
+        public long inputSamples() { return inTotal; }
+    }
+}

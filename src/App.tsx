@@ -90,6 +90,18 @@ const greeting = () => {
   return 'לילה טוב';
 };
 
+/** מצב הניתוח של שיר, במילים (לתפריט השיר) */
+function analysisLabel(a?: { status: string; where?: string; mix?: boolean } | null) {
+  if (!a) return <span className="text-[#7f7f7f]">בודק ניתוח…</span>;
+  const where = a.where === 'phone' ? 'בטלפון' : a.where === 'pc' && isAndroid ? 'במחשב' : '';
+  const base: Record<string, [string, string]> = {
+    done: [`✓ נותח${where ? ' ' + where : ''}`, 'text-[#1ed760]'], long: ['לא נותח: ארוך מהסף (סט או מיקס)', 'text-[#b3b3b3]'], short: ['לא נותח: קצר מדי', 'text-[#b3b3b3]'],
+    error: ['לא נותח: שגיאה בקריאת הקובץ', 'text-[#f3727f]'], old: ['נותח בגרסה קודמת, צריך ניתוח מחדש', 'text-[#ffa42b]'], none: ['עוד לא נותח', 'text-[#b3b3b3]'],
+  };
+  const [txt, cls] = base[a.status] ?? base.none;
+  return <span className={cls}>{txt}{a.mix ? <span className="text-[#b3b3b3]"> · לא נכנס לתור החכם (מחרוזת/מיקס)</span> : null}</span>;
+}
+
 const loadSetting = <T,>(key: string, def: T): T => {
   try { const v = localStorage.getItem(key); return v === null ? def : (JSON.parse(v) as T); } catch { return def; }
 };
@@ -265,9 +277,10 @@ function TrackRow({ index, track, artist, isCurrent, isPlaying, onPlay, onMenu, 
   return (
     <div
       onDoubleClick={onPlay} onClick={onPlay} onContextMenu={onMenu}
-      className={`group grid ${showAlbum ? 'grid-cols-[40px_minmax(0,4fr)_minmax(0,3fr)_64px]' : 'grid-cols-[40px_minmax(0,1fr)_64px]'} gap-4 px-4 h-14 items-center rounded-md cursor-pointer hover:bg-white/10`}
+      className={`group grid grid-cols-[minmax(0,1fr)_44px] ${showAlbum ? 'sm:grid-cols-[40px_minmax(0,4fr)_minmax(0,3fr)_64px]' : 'sm:grid-cols-[40px_minmax(0,1fr)_64px]'} gap-2 sm:gap-4 px-2 sm:px-4 h-14 items-center rounded-md cursor-pointer hover:bg-white/10`}
     >
-      <div className="flex justify-center items-center text-[#b3b3b3] text-sm">
+      {/* מסך קטן: בלי עמודת המספר והאלבום, כדי שלשם השיר יישאר מקום */}
+      <div className="hidden sm:flex justify-center items-center text-[#b3b3b3] text-sm">
         {isCurrent && isPlaying ? <Equalizer /> : (
           <>
             <span className={`group-hover:hidden ${isCurrent ? 'text-[#1ed760]' : ''}`}>{index + 1}</span>
@@ -276,14 +289,14 @@ function TrackRow({ index, track, artist, isCurrent, isPlaying, onPlay, onMenu, 
         )}
       </div>
       <div className="flex items-center gap-3 min-w-0">
-        {artist !== undefined && <ArtistImg artist={artist} className="w-10 h-10 rounded shrink-0" />}
+        {artist !== undefined && <ArtistImg artist={artist} className="w-9 h-9 sm:w-10 sm:h-10 rounded shrink-0" />}
         <div className="min-w-0">
-          <div className={`truncate text-base ${isCurrent ? 'text-[#1ed760]' : 'text-white'}`}>{track.title}</div>
-          {artist !== undefined && <div className="truncate text-sm text-[#b3b3b3]">{track.artist_name}</div>}
+          <div className={`truncate text-sm sm:text-base ${isCurrent ? 'text-[#1ed760]' : 'text-white'}`}>{track.title}</div>
+          {artist !== undefined && <div className="truncate text-xs sm:text-sm text-[#b3b3b3]">{track.artist_name}</div>}
         </div>
       </div>
-      {showAlbum && <div className="truncate text-sm text-[#b3b3b3]">{track.album}</div>}
-      <div className="text-sm text-[#b3b3b3] text-left" dir="ltr">{formatTime(track.duration)}</div>
+      {showAlbum && <div className="hidden sm:block truncate text-sm text-[#b3b3b3]">{track.album}</div>}
+      <div className="text-xs sm:text-sm text-[#b3b3b3] text-left" dir="ltr">{formatTime(track.duration)}</div>
     </div>
   );
 }
@@ -389,6 +402,29 @@ export default function App() {
   const [importInfo, setImportInfo] = useState<any>(null);
   useEffect(() => { if (importOpen) setImportInfo(K?.importInfo?.() ?? null); }, [importOpen, importBusy]);
   const [learnInfo, setLearnInfo] = useState<any>(null); // בטלפון: מצב הלמידה ממשוב (במחשב זה במעבדה)
+  // בטלפון: ניתוח שירים במכשיר עצמו (מצב, התקדמות, בדיקת התאמה למחשב)
+  const [phoneInfo, setPhoneInfo] = useState<any>(null);
+  const [phoneBusy, setPhoneBusy] = useState('');
+  useEffect(() => {
+    if (!isAndroid || !importOpen) return;
+    const load = () => (window as any).electronAPI.recPhoneStatus?.().then(setPhoneInfo).catch(() => {});
+    load();
+    window.addEventListener('kauto-analysis', load);
+    const t = window.setInterval(load, 4000);
+    return () => { window.removeEventListener('kauto-analysis', load); window.clearInterval(t); };
+  }, [importOpen, importBusy]);
+  const phoneAct = async (what: 'start' | 'stop' | 'model' | 'compare' | 'retry') => {
+    const a = (window as any).electronAPI;
+    setPhoneBusy(what);
+    try {
+      if (what === 'model') { const r = await a.recPhonePickModel(); if (r?.cancelled) return; showToast(r?.ok ? 'המודל נטען ונבדק בהצלחה' : `המודל לא נטען: ${r?.error || 'שגיאה'}`); }
+      else if (what === 'start') { const r = await a.recPhoneStart(); if (r?.message) showToast(r.message); }
+      else if (what === 'stop') await a.recPhoneStop();
+      else if (what === 'compare') { const r = await a.recPhoneCompare(); if (r?.error) showToast(r.error); }
+      else await a.recPhoneRetryErrors();
+    } catch (e: any) { showToast(String(e?.message || e)); }
+    finally { setPhoneBusy(''); a.recPhoneStatus?.().then(setPhoneInfo).catch(() => {}); }
+  };
   useEffect(() => { if (importOpen) (window as any).electronAPI.recFeedbackSummary?.().then(setLearnInfo).catch(() => {}); }, [importOpen, importBusy]);
   const doImport = async (files: FileList | null) => {
     if (!files || !files.length) return;
@@ -450,6 +486,12 @@ export default function App() {
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('off');
   const [normalize, setNormalize] = useState<boolean>(() => loadSetting('normalize', true));
+  // גודל כרטיסי האמנים: רגיל / קטן / קטן מאוד (למסכים של 3-4 אינץ')
+  const [artistSize, setArtistSize] = useState<'normal' | 'small' | 'tiny'>(() => loadSetting<'normal' | 'small' | 'tiny'>('artistSize', 'normal'));
+  const AS = { normal: { min: 170, extra: 64, gap: 16 }, small: { min: 118, extra: 52, gap: 10 }, tiny: { min: 84, extra: 40, gap: 6 } }[artistSize] ?? { min: 170, extra: 64, gap: 16 };
+  // לחיצה ארוכה על כפתורי העוצמה מעבירה שיר (אנדרואיד). נשמר גם בצד המכשיר, כי שם הכפתורים נקלטים
+  const [volumeSkip, setVolumeSkip] = useState(false);
+  useEffect(() => { if (isAndroid) K?.getVolumeSkip?.().then((v: boolean) => setVolumeSkip(!!v)); }, []);
   const [autoplay, setAutoplay] = useState<boolean>(() => loadSetting('autoplay', true));
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
@@ -463,7 +505,7 @@ export default function App() {
 
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; track: Track; uid?: number } | null>(null);
   const [curLiked, setCurLiked] = useState(false); // לב בנגן: האם השיר המתנגן סומן "אהבתי"
-  const [ctxPrefs, setCtxPrefs] = useState<{ track: boolean; artist: boolean; liked?: boolean }>({ track: false, artist: false }); // 'פחות אהוב' - למנוע ההמלצות
+  const [ctxPrefs, setCtxPrefs] = useState<{ track: boolean; artist: boolean; liked?: boolean; analysis?: { status: string; where?: string; mix?: boolean; error?: string } }>({ track: false, artist: false }); // 'פחות אהוב' - למנוע ההמלצות
   useEffect(() => {
     if (!contextMenu) return;
     (window as any).electronAPI.recGetPrefs(contextMenu.track.id, contextMenu.track.artist_id ?? null).then(setCtxPrefs).catch(() => {});
@@ -529,6 +571,7 @@ export default function App() {
 
   useEffect(() => saveSetting('volume', volume), [volume]);
   useEffect(() => saveSetting('normalize', normalize), [normalize]);
+  useEffect(() => saveSetting('artistSize', artistSize), [artistSize]);
   useEffect(() => saveSetting('autoplay', autoplay), [autoplay]);
 
   // חיפוש (עם השהיה קצרה)
@@ -1186,28 +1229,29 @@ export default function App() {
         key={artist.id}
         onContextMenu={(e) => { e.preventDefault(); setArtistMenu({ x: e.clientX, y: e.clientY, artist }); }}
         onClick={() => (selectable ? setMixSelected((p) => (p.includes(artist.id) ? p.filter((x) => x !== artist.id) : [...p, artist.id])) : openArtist(artist))}
-        className={`group relative p-4 rounded-lg cursor-pointer transition bg-[#181818] hover:bg-[#282828] ${sel ? 'ring-2 ring-[#1ed760]' : ''}`}
+        className={`group relative ${artistSize === 'normal' ? 'p-4' : artistSize === 'small' ? 'p-2.5' : 'p-1.5'} rounded-lg cursor-pointer transition bg-[#181818] hover:bg-[#282828] ${sel ? 'ring-2 ring-[#1ed760]' : ''}`}
       >
-        <div className="relative mb-4">
+        <div className={`relative ${artistSize === 'normal' ? 'mb-4' : 'mb-1.5'}`}>
           <ArtistImg artist={artist} className="w-full aspect-square rounded-full shadow-[0_8px_24px_rgba(0,0,0,0.5)]" />
           {selectable ? (
             sel && <div className="absolute top-1 right-1 bg-[#1ed760] text-black rounded-full p-1"><Check size={16} strokeWidth={3} /></div>
           ) : (
             <button
               onClick={(e) => { e.stopPropagation(); playArtist(artist); }}
-              className="absolute bottom-1 left-1 w-12 h-12 rounded-full bg-[#1ed760] text-black flex items-center justify-center shadow-xl opacity-0 translate-y-2 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 transition-all"
+              className={`absolute bottom-1 left-1 ${artistSize === 'normal' ? 'w-12 h-12' : 'w-8 h-8'} rounded-full bg-[#1ed760] text-black flex items-center justify-center shadow-xl opacity-0 translate-y-2 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 transition-all`}
             >
-              <Play size={22} fill="currentColor" />
+              <Play size={artistSize === 'normal' ? 22 : 14} fill="currentColor" />
             </button>
           )}
         </div>
-        <div className="font-bold text-white truncate">{artist.name}</div>
-        <div className="text-sm text-[#b3b3b3] mt-1 truncate">אמן{artist.track_count ? ` • ${artist.track_count} שירים` : ''}</div>
+        <div className={`font-bold text-white truncate ${artistSize === 'normal' ? '' : artistSize === 'small' ? 'text-sm' : 'text-xs'}`}>{artist.name}</div>
+        {artistSize !== 'tiny' && <div className={`${artistSize === 'normal' ? 'text-sm mt-1' : 'text-xs'} text-[#b3b3b3] truncate`}>{artistSize === 'normal' ? 'אמן' : ''}{artist.track_count ? `${artistSize === 'normal' ? ' • ' : ''}${artist.track_count} שירים` : ''}</div>}
       </div>
     );
   };
 
-  const gridCls = 'grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(170px,1fr))]';
+  const gridCls = 'grid';
+  const gridStyle = { gap: AS.gap, gridTemplateColumns: `repeat(auto-fill,minmax(${AS.min}px,1fr))` };
 
   /* --------------------------------- תצוגה --------------------------------- */
   return (
@@ -1219,24 +1263,31 @@ export default function App() {
       />
 
       {/* ---------- שורת עליונה ---------- */}
-      <header className="h-16 flex items-center px-2 md:px-4 gap-2 md:gap-4 shrink-0">
-        <button onClick={() => setLibOpen(true)} title="הספרייה" className="md:hidden w-12 h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><Library size={22} /></button>
+      <header className="h-14 sm:h-16 flex items-center px-2 md:px-4 gap-1.5 sm:gap-2 md:gap-4 shrink-0">
+        <button onClick={() => setLibOpen(true)} title="הספרייה" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><Library size={20} /></button>
+        {/* בטלפון: חזרה ובית מופיעים בכל מסך שאינו הבית */}
+        {(view !== 'home' || showNow) && (
+          <button onClick={() => (showNow ? setShowNow(false) : returnTo.current ? goBack() : goTo('home'))} title="חזרה" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><ArrowRight size={20} /></button>
+        )}
+        {view !== 'home' && (
+          <button onClick={() => goTo('home')} title="בית" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><Home size={20} /></button>
+        )}
         <div className="hidden md:flex w-[300px] items-center gap-2 text-white font-black text-lg">
           <div className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center"><Music size={18} /></div>
           נגן מוזיקה
         </div>
-        <div className="flex-1 flex items-center justify-center gap-2">
+        <div className="flex-1 min-w-0 flex items-center justify-center gap-2">
           <button onClick={() => goTo('home')} title="בית" className={`hidden md:flex w-12 h-12 rounded-full bg-[#1f1f1f] hover:bg-[#2a2a2a] hover:scale-105 flex items-center justify-center transition ${view === 'home' ? 'text-white' : 'text-[#b3b3b3]'}`}>
             <Home size={24} />
           </button>
-          <div className="relative w-full max-w-[480px]">
-            <Search size={22} className="absolute right-4 top-1/2 -translate-y-1/2 text-[#b3b3b3] pointer-events-none" />
+          <div className="relative w-full max-w-[480px] min-w-0">
+            <Search size={20} className="absolute right-3 sm:right-4 top-1/2 -translate-y-1/2 text-[#b3b3b3] pointer-events-none" />
             <input
               value={view === 'mix' ? mixQuery : searchQuery}
               onChange={(e) => { if (view === 'mix') { setMixQuery(e.target.value); mainRef.current?.scrollTo(0, 0); return; } setSearchQuery(e.target.value); if (view !== 'search') goTo('search'); }}
               onFocus={() => view !== 'search' && view !== 'mix' && goTo('search')}
               placeholder={view === 'mix' ? 'חפש אמן לפלייליסט' : 'מה תרצה לשמוע?'}
-              className="w-full h-12 bg-[#1f1f1f] hover:bg-[#2a2a2a] focus:bg-[#2a2a2a] rounded-full pr-12 pl-10 text-sm outline-none focus:ring-2 focus:ring-white select-text"
+              className="w-full h-10 sm:h-12 bg-[#1f1f1f] hover:bg-[#2a2a2a] focus:bg-[#2a2a2a] rounded-full pr-10 sm:pr-12 pl-9 sm:pl-10 text-sm outline-none focus:ring-2 focus:ring-white select-text min-w-0"
             />
             {(view === 'mix' ? mixQuery : searchQuery) && (
               <button onClick={() => (view === 'mix' ? setMixQuery('') : setSearchQuery(''))} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#b3b3b3] hover:text-white"><X size={18} /></button>
@@ -1385,7 +1436,7 @@ export default function App() {
                 {isAndroid ? (
                   <>
                   <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setImportOpen(true); }}>
-                    <ImageDown size={16} className="text-[#b3b3b3]" /> ייבוא ניתוח מהמחשב
+                    <Sparkles size={16} className="text-[#b3b3b3]" /> ניתוח שירים לתור החכם
                   </button>
                   <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); showAllDeviceMusic(); }}>
                     <Library size={16} className="text-[#b3b3b3]" /> הצג את כל המוזיקה במכשיר
@@ -1397,6 +1448,20 @@ export default function App() {
                   </button>
                 )}
                 <div className="border-t border-white/10 my-1" />
+                <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                  <span>גודל אמנים</span>
+                  <div className="flex gap-1">
+                    {(['normal', 'small', 'tiny'] as const).map((v) => (
+                      <button key={v} onClick={() => setArtistSize(v)} className={`px-2 py-0.5 rounded-full text-xs transition ${artistSize === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 'normal' ? 'רגיל' : v === 'small' ? 'קטן' : 'זעיר'}</button>
+                    ))}
+                  </div>
+                </div>
+                {isAndroid && (
+                  <label className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-white/10 cursor-pointer" title="לחיצה ארוכה: עוצמה למעלה = השיר הבא, למטה = הקודם. כשהאפליקציה פתוחה על המסך">
+                    <span>לחיצה ארוכה על עוצמה מעבירה שיר</span>
+                    <input type="checkbox" checked={volumeSkip} onChange={async (e) => setVolumeSkip(!!(await K?.setVolumeSkip?.(e.target.checked)))} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                  </label>
+                )}
                 <label className="flex items-center justify-between px-3 py-2.5 hover:bg-white/10 cursor-pointer" title="מיישר עוצמה בין שירים לפי תגיות ReplayGain">
                   <span>נרמול עוצמת שמע</span>
                   <input type="checkbox" checked={normalize} onChange={(e) => setNormalize(e.target.checked)} className="accent-[#1ed760] w-4 h-4" />
@@ -1424,8 +1489,8 @@ export default function App() {
           {view === 'home' && (
             <div className="relative">
               <div className="absolute inset-x-0 top-0 h-[300px] bg-gradient-to-b from-[#2d4a3a] to-[#121212] pointer-events-none" />
-              <div className="relative p-6">
-                <h1 className="text-3xl font-black mb-6">{greeting()}</h1>
+              <div className="relative p-3 sm:p-6">
+                <h1 className="text-2xl sm:text-3xl font-black mb-4 sm:mb-6">{greeting()}</h1>
                 {artists.length > 0 && (
                   <>
                     <div className="grid gap-3 mb-8 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
@@ -1454,7 +1519,7 @@ export default function App() {
                         <Shuffle size={16} /> מיקס אקראי מכל הספרייה
                       </button>
                     </div>
-                    <VirtualGrid items={artists} scrollRef={mainRef} keyOf={(a) => a.id} render={(a) => renderArtistCard(a)} />
+                    <VirtualGrid items={artists} scrollRef={mainRef} keyOf={(a) => a.id} render={(a) => renderArtistCard(a)} minCol={AS.min} extra={AS.extra} gap={AS.gap} />
                   </>
                 )}
               </div>
@@ -1463,7 +1528,7 @@ export default function App() {
 
           {/* ----- חיפוש ----- */}
           {view === 'search' && (
-            <div className="p-6">
+            <div className="p-3 sm:p-6">
               {!searchQuery.trim() ? (
                 <div className="text-center text-[#b3b3b3] mt-24">
                   <Search size={48} className="mx-auto mb-4" />
@@ -1476,13 +1541,13 @@ export default function App() {
                 <>
                   {searchRes.artists.length > 0 && (
                     <section className="mb-8">
-                      <h2 className="text-2xl font-bold mb-4">אמנים <span className="text-base font-normal text-[#b3b3b3]">({searchRes.artists.length})</span></h2>
-                      <div className={gridCls}>{searchRes.artists.map((a) => renderArtistCard(artistsById.get(a.id) || a))}</div>
+                      <h2 className="text-xl sm:text-2xl font-bold mb-3 sm:mb-4">אמנים <span className="text-base font-normal text-[#b3b3b3]">({searchRes.artists.length})</span></h2>
+                      <div className={gridCls} style={gridStyle}>{searchRes.artists.map((a) => renderArtistCard(artistsById.get(a.id) || a))}</div>
                     </section>
                   )}
                   {searchRes.tracks.length > 0 && (
                     <section>
-                      <h2 className="text-2xl font-bold mb-2">שירים <span className="text-base font-normal text-[#b3b3b3]">({searchRes.tracks.length})</span></h2>
+                      <h2 className="text-xl sm:text-2xl font-bold mb-2">שירים <span className="text-base font-normal text-[#b3b3b3]">({searchRes.tracks.length})</span></h2>
                       <VirtualRows items={searchRes.tracks} rowH={56} scrollRef={mainRef} keyOf={(t) => t.id} render={(t, i) => (
                         <TrackRow
                           index={i} track={t} artist={artistsById.get(t.artist_id) ?? null} showAlbum
@@ -1602,7 +1667,7 @@ export default function App() {
                 )}
                 </>)}
               </div>
-              <div className="p-6"><VirtualGrid items={mixQuery.trim() ? artists.filter((a) => a.name.toLowerCase().includes(mixQuery.trim().toLowerCase())) : artists} scrollRef={mainRef} keyOf={(a) => a.id} render={(a) => renderArtistCard(a, true)} /></div>
+              <div className="p-6"><VirtualGrid items={mixQuery.trim() ? artists.filter((a) => a.name.toLowerCase().includes(mixQuery.trim().toLowerCase())) : artists} scrollRef={mainRef} keyOf={(a) => a.id} render={(a) => renderArtistCard(a, true)} minCol={AS.min} extra={AS.extra} gap={AS.gap} /></div>
             </div>
           )}
 
@@ -1647,7 +1712,7 @@ export default function App() {
 
                 <div className="px-6 pb-6">
                   <h2 className="text-xl font-bold mb-3">אמנים בפלייליסט</h2>
-                  <div className={gridCls}>{plArtists.map((a) => renderArtistCard(a))}</div>
+                  <div className={gridCls} style={gridStyle}>{plArtists.map((a) => renderArtistCard(a))}</div>
                 </div>
 
                 <div className="px-6 pb-8">
@@ -1842,7 +1907,8 @@ export default function App() {
       {/* ---------- תפריט לחיצה ימנית ---------- */}
       {contextMenu && (
         <FloatingMenu x={contextMenu.x} y={contextMenu.y}>
-          <div className="px-3 py-2 text-[#b3b3b3] truncate border-b border-white/10 mb-1">{contextMenu.track.title}</div>
+          <div className="px-3 pt-2 text-[#b3b3b3] truncate">{contextMenu.track.title}</div>
+          <div className="px-3 pb-2 text-xs border-b border-white/10 mb-1" title={ctxPrefs.analysis?.error || ''}>{analysisLabel(ctxPrefs.analysis)}</div>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playFrom(contextMenu.track, [contextMenu.track]); setContextMenu(null); }}><Play size={14} /> נגן עכשיו</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { startRadio(contextMenu.track); setContextMenu(null); }}><Shuffle size={14} /> רדיו מהשיר</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playNext(contextMenu.track); setContextMenu(null); }}><SkipForward size={14} /> נגן אחרי השיר הנוכחי</button>
@@ -1955,8 +2021,50 @@ export default function App() {
 
       {importOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => !importBusy && setImportOpen(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[420px] p-6 shadow-2xl">
-            <div className="font-black text-xl mb-1">ייבוא ניתוח מהמחשב</div>
+          <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[420px] max-h-[90vh] overflow-y-auto p-4 sm:p-6 shadow-2xl">
+            <div className="font-black text-xl mb-1">ניתוח שירים לתור החכם</div>
+            <div className="text-sm text-[#b3b3b3] mb-4">התור החכם בוחר שירים לפי הצליל. כל שיר צריך ניתוח פעם אחת: בטלפון עצמו, או בייבוא מהמחשב (מהיר יותר). אפשר לשלב: מה שיובא מהמחשב לא מנותח שוב</div>
+            {phoneInfo && (
+              <div className="bg-[#1f1f1f] rounded-lg p-3 mb-5 text-sm">
+                <div className="font-bold mb-1">ניתוח בטלפון</div>
+                <div className="text-xs text-[#b3b3b3] mb-2">
+                  נותחו: {phoneInfo.phone} בטלפון{phoneInfo.pc ? ` · ${phoneInfo.pc} מהמחשב` : ''} · נשארו {phoneInfo.todo}
+                  {phoneInfo.long ? ` · ${phoneInfo.long} ארוכים מ-${Math.round(phoneInfo.maxSeconds / 60)} דקות (לא מנותחים)` : ''}
+                  {phoneInfo.errors ? <> · {phoneInfo.errors} שגיאות <button onClick={() => phoneAct('retry')} className="underline hover:text-white">נסה שוב</button></> : null}
+                </div>
+                {phoneInfo.running && (
+                  <div className="mb-2">
+                    <div className="h-1.5 bg-white/10 rounded-full overflow-hidden"><div className="h-full bg-[#1ed760] transition-all" style={{ width: `${phoneInfo.total ? (100 * phoneInfo.done) / phoneInfo.total : 0}%` }} /></div>
+                    <div className="text-xs text-[#b3b3b3] mt-1 truncate">{phoneInfo.done}/{phoneInfo.total}{phoneInfo.current ? ` · ${phoneInfo.current}` : ''} · ממשיך גם כשהמסך כבוי</div>
+                  </div>
+                )}
+                {phoneInfo.state === 'error' && phoneInfo.error && <div className="text-xs text-[#f3727f] mb-2">{phoneInfo.error}</div>}
+                {!phoneInfo.model ? (
+                  <>
+                    <div className="text-xs text-[#b3b3b3] mb-2">צריך פעם אחת את קובץ המודל effnet.onnx, אותו קובץ שבמחשב (בתיקיית models של התוכנה). העתק אותו לטלפון ובחר אותו כאן</div>
+                    <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="bg-white text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-50">{phoneBusy === 'model' ? 'בודק את המודל…' : 'בחר קובץ מודל'}</button>
+                  </>
+                ) : (
+                  <div className="flex flex-wrap gap-2 items-center">
+                    {phoneInfo.running
+                      ? <button disabled={!!phoneBusy} onClick={() => phoneAct('stop')} className="bg-white/10 hover:bg-white/20 font-bold px-4 py-1.5 rounded-full text-sm">עצור</button>
+                      : <button disabled={!!phoneBusy || !phoneInfo.todo} onClick={() => phoneAct('start')} className="bg-[#1ed760] text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-40">{phoneInfo.todo ? `נתח ${phoneInfo.todo} שירים` : 'הכול נותח'}</button>}
+                    {!phoneInfo.running && phoneInfo.pc > 0 && <button disabled={!!phoneBusy} onClick={() => phoneAct('compare')} className="text-xs underline text-[#b3b3b3] hover:text-white" title="מנתח בטלפון 12 שירים שיובאו מהמחשב ובודק שיוצאת אותה תוצאה">בדיקת התאמה למחשב</button>}
+                    <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="text-xs underline text-[#7f7f7f] hover:text-white">החלף מודל</button>
+                  </div>
+                )}
+                {phoneInfo.compare && (
+                  <div className="text-xs mt-2 text-[#b3b3b3]">
+                    בדיקת התאמה: {phoneInfo.compare.pending ? `מנתח ${phoneInfo.compare.n + phoneInfo.compare.errors}/${phoneInfo.compare.n + phoneInfo.compare.errors + phoneInfo.compare.pending}…` : phoneInfo.compare.avg == null ? 'לא הצליחה' : (
+                      <span className={phoneInfo.compare.min >= 0.98 ? 'text-[#1ed760]' : phoneInfo.compare.min >= 0.95 ? 'text-[#ffa42b]' : 'text-[#f3727f]'}>
+                        דמיון ממוצע {phoneInfo.compare.avg.toFixed(4)}, הנמוך {phoneInfo.compare.min.toFixed(4)} ({phoneInfo.compare.n} שירים){phoneInfo.compare.min >= 0.98 ? ' · כמו במחשב' : phoneInfo.compare.min >= 0.95 ? ' · קרוב, הבדל קטן' : ' · שונה מהמחשב'}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="font-bold text-sm mb-1">ייבוא מהמחשב</div>
             <div className="text-sm text-[#b3b3b3] mb-4">העתק לטלפון את תיקיית kauto-analysis (מהמעבדה במחשב, "ייצוא לאפליקציית האנדרואיד") ובחר ממנה את הקבצים יחד: manifest.json, vectors.bin ו-acts.bin</div>
             {importInfo && <div className="text-xs text-[#b3b3b3] mb-4 bg-[#1f1f1f] rounded-lg p-3">מיובא כעת: {importInfo.matched} שירים מותאמים מתוך {importInfo.count} בייצוא</div>}
             <label className={`inline-block bg-white text-black font-bold px-6 py-2 rounded-full ${importBusy ? 'opacity-50' : 'cursor-pointer hover:scale-105'} transition`}>

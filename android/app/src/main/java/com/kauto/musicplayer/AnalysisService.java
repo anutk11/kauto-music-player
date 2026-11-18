@@ -1,0 +1,351 @@
+package com.kauto.musicplayer;
+
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OnnxValue;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.media.AudioFormat;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.Process;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * ניתוח שירים בטלפון, ברקע: אותו מסלול כמו במחשב (scan-worker.ts) - פענוח ל-16kHz מונו, 40 קטעי mel, EffNet, ממוצע ונרמול.
+ * רץ כשירות קדמי (התראה עם התקדמות) כדי שאנדרואיד לא יעצור אותו כשהמסך כבוי או כשהאפליקציה ברקע.
+ * התוצאות נכתבות לקובץ (שורת JSON לשיר), והממשק אוסף אותן (drain) ושומר אותן אצלו. כך שום תוצאה לא הולכת לאיבוד
+ * גם אם הממשק לא היה פעיל באותו רגע.
+ */
+public class AnalysisService extends Service {
+    static final String CHANNEL = "kauto_analysis";
+    static final Object LOCK = new Object();
+    static volatile boolean running = false;
+    static volatile boolean stopRequested = false;
+    static volatile int done = 0, total = 0, failed = 0;
+    static volatile String current = "", state = "idle", lastError = "";
+
+    static File modelFile(Context c) { return new File(c.getFilesDir(), "effnet.onnx"); }
+    static File jobFile(Context c) { return new File(c.getFilesDir(), "analysis-job.json"); }
+    static File resultsFile(Context c) { return new File(c.getFilesDir(), "analysis-results.jsonl"); }
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && "stop".equals(intent.getAction())) { stopRequested = true; return START_NOT_STICKY; }
+        startInForeground("מתחיל ניתוח שירים…");
+        if (!running) {
+            running = true;
+            stopRequested = false;
+            new Thread(this::work, "kauto-analysis").start();
+        }
+        return START_NOT_STICKY;
+    }
+
+    private Notification notif(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(new NotificationChannel(CHANNEL, "ניתוח שירים", NotificationManager.IMPORTANCE_LOW));
+        Intent open = new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 1, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Intent stop = new Intent(this, AnalysisService.class).setAction("stop");
+        PendingIntent ps = PendingIntent.getService(this, 2, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+        b.setSmallIcon(android.R.drawable.stat_notify_sync).setContentTitle("ניתוח שירים לתור החכם").setContentText(text)
+            .setContentIntent(pi).setOngoing(true).setOnlyAlertOnce(true)
+            .addAction(new Notification.Action.Builder(null, "עצור", ps).build());
+        if (total > 0) b.setProgress(total, done, false);
+        return b.build();
+    }
+
+    private void startInForeground(String text) {
+        Notification n = notif(text);
+        if (Build.VERSION.SDK_INT >= 29) startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC); else startForeground(2, n);
+    }
+
+    private void updateNotif(String text) {
+        try { ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(2, notif(text)); } catch (Exception ignored) { }
+    }
+
+    private void work() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+        PowerManager.WakeLock wl = null;
+        OrtSession session = null;
+        state = "running"; lastError = ""; done = 0; failed = 0; total = 0; current = "";
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kauto:analysis");
+            wl.acquire(12 * 60 * 60 * 1000L);
+
+            JSONObject job = new JSONObject(new String(readAll(jobFile(this)), StandardCharsets.UTF_8));
+            JSONArray list = job.getJSONArray("tracks");
+            int maxSeconds = job.optInt("maxSeconds", 480), patches = job.optInt("patches", AudioCore.DEFAULT_PATCHES);
+            total = list.length();
+            MediaLibraryPlugin.emitAnalysis();
+
+            OrtEnvironment env = OrtEnvironment.getEnvironment();
+            session = openSession(env, modelFile(this), job.optInt("threads", 2));
+            AudioCore.Mel mel = new AudioCore.Mel();
+            long lastUi = 0;
+            for (int i = 0; i < list.length() && !stopRequested; i++) {
+                JSONObject t = list.getJSONObject(i);
+                current = t.optString("title", "");
+                JSONObject r = analyzeOne(env, session, mel, t, maxSeconds, patches);
+                appendResult(r);
+                if (!"done".equals(r.optString("status"))) failed++;
+                done = i + 1;
+                long now = System.currentTimeMillis();
+                if (now - lastUi > 1500 || done == total) {
+                    lastUi = now;
+                    updateNotif(done + " מתוך " + total + (current.isEmpty() ? "" : " · " + current));
+                    MediaLibraryPlugin.emitAnalysis();
+                }
+            }
+            state = stopRequested ? "stopped" : "done";
+        } catch (Throwable e) {
+            state = "error";
+            lastError = String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString());
+        } finally {
+            try { if (session != null) session.close(); } catch (Exception ignored) { }
+            try { if (wl != null && wl.isHeld()) wl.release(); } catch (Exception ignored) { }
+            running = false;
+            current = "";
+            MediaLibraryPlugin.emitAnalysis();
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE); else stopForeground(true);
+            stopSelf();
+        }
+    }
+
+    static OrtSession openSession(OrtEnvironment env, File model, int threads) throws Exception {
+        if (!model.exists()) throw new IllegalStateException("קובץ המודל לא נמצא. בחר את effnet.onnx בהגדרות הניתוח");
+        OrtSession.SessionOptions so = new OrtSession.SessionOptions();
+        so.setIntraOpNumThreads(Math.max(1, Math.min(4, threads)));
+        so.setInterOpNumThreads(1);
+        return env.createSession(model.getAbsolutePath(), so);
+    }
+
+    /** הרצת המודל על קטעים, ממוצע ונרמול: כמו embed() ב-scan-worker.ts (8 קטעים בכל הרצה) */
+    static float[][] embed(OrtEnvironment env, OrtSession session, float[] patchesMel, int count) throws Exception {
+        final int BATCH = 8, P = AudioCore.PATCH * AudioCore.BANDS;
+        double[] embSum = new double[AudioCore.EMB_DIMS], actSum = new double[AudioCore.ACT_DIMS];
+        List<String> names = new ArrayList<>(session.getOutputNames());
+        int ie = names.indexOf("embeddings"), ia = names.indexOf("activations");
+        if (ie < 0) throw new IllegalStateException("למודל אין פלט embeddings: זה לא המודל של המחשב (effnet.onnx)");
+        for (int o = 0; o < count; o += BATCH) {
+            int n = Math.min(BATCH, count - o);
+            FloatBuffer fb = FloatBuffer.wrap(patchesMel, o * P, n * P).slice();
+            try (OnnxTensor in = OnnxTensor.createTensor(env, fb, new long[] { n, AudioCore.PATCH, AudioCore.BANDS });
+                 OrtSession.Result res = session.run(Collections.singletonMap("melspectrogram", in))) {
+                float[][] e = (float[][]) res.get(ie).getValue();
+                for (int i = 0; i < n; i++) for (int d = 0; d < AudioCore.EMB_DIMS; d++) embSum[d] += e[i][d];
+                if (ia >= 0) {
+                    float[][] a = (float[][]) res.get(ia).getValue();
+                    for (int i = 0; i < n; i++) for (int d = 0; d < AudioCore.ACT_DIMS; d++) actSum[d] += a[i][d];
+                }
+            }
+        }
+        float[] vec = AudioCore.finalizeEmbedding(embSum, count);
+        float[] act = null;
+        if (ia >= 0) { act = new float[AudioCore.ACT_DIMS]; for (int d = 0; d < act.length; d++) act[d] = (float) (actSum[d] / count); }
+        return new float[][] { vec, act };
+    }
+
+    private JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+        JSONObject r = new JSONObject();
+        long t0 = System.currentTimeMillis();
+        try {
+            r.put("id", t.optLong("id"));
+            r.put("key", t.optString("key"));
+            String path = t.getString("path");
+            r.put("fp", fingerprint(path));
+            // כמו במחשב: פענוח עד הסף + שנייה. אם יצא ארוך מהסף, השיר ארוך מדי (גם כשהמשך בתגית שגוי)
+            Decoded d = decode(path, maxSeconds + 1);
+            float seconds = d.n / (float) AudioCore.SAMPLE_RATE;
+            r.put("dur", seconds);
+            r.put("decodeMs", System.currentTimeMillis() - t0);
+            if (seconds > maxSeconds) { r.put("status", "skipped_long"); return r; }
+            int[] starts = AudioCore.patchStarts(AudioCore.frameCount(d.n), patches);
+            if (starts.length == 0) { r.put("status", "skipped_short"); return r; }
+            float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
+            for (int i = 0; i < starts.length; i++) AudioCore.buildPatch(d.samples, d.n, starts[i], mel, melBuf, i * AudioCore.PATCH * AudioCore.BANDS);
+            d = null; // משחררים את השמע לפני הרצת המודל
+            float[][] out = embed(env, session, melBuf, starts.length);
+            r.put("status", "done");
+            r.put("patches", starts.length);
+            r.put("vec", b64(out[0]));
+            if (out[1] != null) r.put("act", b64(out[1]));
+            r.put("ms", System.currentTimeMillis() - t0);
+        } catch (Throwable e) {
+            try { r.put("status", "error"); r.put("error", String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString())); } catch (Exception ignored) { }
+        }
+        return r;
+    }
+
+    static final class Decoded { float[] samples; int n; }
+
+    /**
+     * פענוח לקובץ PCM מונו 16kHz בזרימה: MediaExtractor + MediaCodec, מונו כמו ffmpeg -ac 1, והמרת קצב כמו ffmpeg -ar 16000.
+     * עוצר אחרי limitSec שניות (כמו -t במחשב), כך שקובץ ענק לא ממלא את הזיכרון.
+     */
+    static Decoded decode(String path, int limitSec) throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        MediaCodec codec = null;
+        try {
+            ex.setDataSource(path);
+            int track = -1;
+            MediaFormat fmt = null;
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) { track = i; fmt = f; break; }
+            }
+            if (track < 0) throw new IllegalStateException("אין ערוץ שמע בקובץ");
+            ex.selectTrack(track);
+            codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
+            codec.configure(fmt, null, null, 0);
+            codec.start();
+            int rate = fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
+            int ch = fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+            int enc = AudioFormat.ENCODING_PCM_16BIT;
+            int maxOut = limitSec * AudioCore.SAMPLE_RATE;
+            AudioCore.Resampler rs = null;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean inEos = false, outEos = false;
+            float[] mono = new float[0];
+            float[] frame = new float[8];
+            long started = System.currentTimeMillis();
+            while (!outEos) {
+                if (System.currentTimeMillis() - started > 120_000) throw new IllegalStateException("הפענוח לקח יותר מדי זמן");
+                if (!inEos) {
+                    int ii = codec.dequeueInputBuffer(10_000);
+                    if (ii >= 0) {
+                        ByteBuffer ib = codec.getInputBuffer(ii);
+                        int sz = ex.readSampleData(ib, 0);
+                        if (sz < 0) { codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inEos = true; }
+                        else { codec.queueInputBuffer(ii, 0, sz, ex.getSampleTime(), 0); ex.advance(); }
+                    }
+                }
+                int oi = codec.dequeueOutputBuffer(info, 10_000);
+                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat of = codec.getOutputFormat();
+                    if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    if (Build.VERSION.SDK_INT >= 24 && of.containsKey(MediaFormat.KEY_PCM_ENCODING)) enc = of.getInteger(MediaFormat.KEY_PCM_ENCODING);
+                } else if (oi >= 0) {
+                    if (rs == null) rs = new AudioCore.Resampler(rate, maxOut);
+                    ByteBuffer ob = codec.getOutputBuffer(oi);
+                    if (ob != null && info.size > 0) {
+                        ob.position(info.offset); ob.limit(info.offset + info.size);
+                        ByteBuffer le = ob.slice().order(ByteOrder.nativeOrder());
+                        boolean isFloat = enc == AudioFormat.ENCODING_PCM_FLOAT;
+                        int bytesPer = isFloat ? 4 : 2;
+                        int frames = info.size / (bytesPer * ch);
+                        if (mono.length < frames) mono = new float[frames];
+                        if (frame.length < ch) frame = new float[ch];
+                        for (int f = 0; f < frames; f++) {
+                            for (int k = 0; k < ch; k++) frame[k] = isFloat ? le.getFloat() : le.getShort() / 32768f;
+                            mono[f] = AudioCore.downmix(frame, ch);
+                        }
+                        rs.feed(mono, frames);
+                    }
+                    codec.releaseOutputBuffer(oi, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outEos = true;
+                    if (rs.full()) break; // הגענו לסף: לא צריך לפענח יותר
+                }
+            }
+            Decoded d = new Decoded();
+            if (rs == null) { d.samples = new float[0]; d.n = 0; return d; }
+            rs.finish();
+            d.samples = rs.samples(); d.n = rs.count();
+            return d;
+        } finally {
+            try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) { }
+            try { ex.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** אותה טביעת אצבע כמו במחשב ובייבוא: "<גודל>-<20 תווי hex של SHA-1>" על 64KB מהאמצע ו-64KB מהסוף */
+    static String fingerprint(String path) {
+        final int CHUNK = 65536;
+        try (RandomAccessFile f = new RandomAccessFile(new File(path), "r")) {
+            long size = f.length();
+            MessageDigest sha = MessageDigest.getInstance("SHA-1");
+            byte[] buf = new byte[CHUNK];
+            for (long pos : new long[] { Math.max(0L, size / 2 - CHUNK / 2), Math.max(0L, size - CHUNK) }) {
+                f.seek(pos);
+                int n = f.read(buf, 0, CHUNK);
+                if (n > 0) sha.update(buf, 0, n);
+            }
+            StringBuilder hex = new StringBuilder();
+            for (byte b : sha.digest()) hex.append(String.format("%02x", b));
+            return size + "-" + hex.substring(0, 20);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String b64(float[] v) {
+        ByteBuffer b = ByteBuffer.allocate(v.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (float x : v) b.putFloat(x);
+        return Base64.encodeToString(b.array(), Base64.NO_WRAP);
+    }
+
+    private void appendResult(JSONObject r) {
+        synchronized (LOCK) {
+            try (FileOutputStream o = new FileOutputStream(resultsFile(this), true)) {
+                o.write((r.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ignored) { }
+        }
+    }
+
+    static byte[] readAll(File f) throws Exception {
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            byte[] b = new byte[(int) r.length()];
+            r.readFully(b);
+            return b;
+        }
+    }
+
+    /** מחזיר את כל התוצאות שנאספו ומרוקן את הקובץ */
+    static List<String> drain(Context c) {
+        List<String> out = new ArrayList<>();
+        synchronized (LOCK) {
+            File f = resultsFile(c);
+            if (!f.exists()) return out;
+            try {
+                String s = new String(readAll(f), StandardCharsets.UTF_8);
+                for (String line : s.split("\n")) if (!line.trim().isEmpty()) out.add(line);
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            } catch (Exception ignored) { }
+        }
+        return out;
+    }
+}

@@ -16,13 +16,20 @@ export const ACT_DIMS_N = 400
  * הכנת הפעילויות: שורש (מרסן תוויות דומיננטיות), חיסור ממוצע הספרייה (כדי שהדמיון ימדוד הבדל ולא "כולם קצת דומים"), נרמול.
  * @param raw  n*400 פעילויות גולמיות (0..1); שורה שאין לה פעילויות כלל (has[i]=0) נשארת אפס
  */
-export function prepareActs(raw: Float32Array, n: number, has: Uint8Array): Float32Array {
+/** ממוצע הסגנונות (אחרי שורש) על השירים שיש להם סגנונות. null אם אין אף אחד */
+export function actsMean(raw: Float32Array, n: number, has: Uint8Array): Float64Array | null {
+  const D = ACT_DIMS_N, mean = new Float64Array(D); let m = 0
+  for (let i = 0; i < n; i++) if (has[i]) { for (let d = 0; d < D; d++) mean[d] += Math.sqrt(Math.max(0, raw[i * D + d])); m++ }
+  if (!m) return null
+  for (let d = 0; d < D; d++) mean[d] /= m
+  return mean
+}
+/** הכנת הסגנונות עם ממוצע נתון: שורש, הפחתת הממוצע, נרמול. כך הטלפון מכין שירים שניתחו אצלו בדיוק כמו המחשב (עם הממוצע שלו) */
+export function prepareActsWith(raw: Float32Array, n: number, has: Uint8Array, mean: ArrayLike<number> | null): Float32Array {
   const D = ACT_DIMS_N
   const out = new Float32Array(n * D)
-  const mean = new Float64Array(D); let m = 0
-  for (let i = 0; i < n; i++) if (has[i]) { for (let d = 0; d < D; d++) { const v = Math.sqrt(Math.max(0, raw[i * D + d])); out[i * D + d] = v; mean[d] += v } m++ }
-  if (!m) return out
-  for (let d = 0; d < D; d++) mean[d] /= m
+  for (let i = 0; i < n; i++) if (has[i]) for (let d = 0; d < D; d++) out[i * D + d] = Math.sqrt(Math.max(0, raw[i * D + d]))
+  if (!mean) return out
   for (let i = 0; i < n; i++) {
     if (!has[i]) continue
     let s = 0
@@ -31,6 +38,9 @@ export function prepareActs(raw: Float32Array, n: number, has: Uint8Array): Floa
     for (let d = 0; d < D; d++) out[i * D + d] /= s
   }
   return out
+}
+export function prepareActs(raw: Float32Array, n: number, has: Uint8Array): Float32Array {
+  return prepareActsWith(raw, n, has, actsMean(raw, n, has))
 }
 
 /** שונות (סטיית תקן) של הדמיון בין זוגות אקראיים (דטרמיניסטי), לכיול */
