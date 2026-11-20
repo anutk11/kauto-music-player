@@ -115,6 +115,13 @@ export function setupDB() {
       ts INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_rec_skips_track ON rec_skips(track_id);
+    CREATE TABLE IF NOT EXISTS rec_mark_state (  -- זמן השינוי האחרון של כל סימון (גם ביטול), לסנכרון עם הטלפון: השינוי המאוחר מנצח
+      kind TEXT NOT NULL,              -- like | dt (פחות אהוב לשיר) | da (פחות אהוב לאמן)
+      id INTEGER NOT NULL,
+      on_ INTEGER NOT NULL,
+      ts INTEGER NOT NULL,
+      PRIMARY KEY (kind, id)
+    );
     CREATE TABLE IF NOT EXISTS rec_likes (  -- לייק על שיר
       track_id INTEGER PRIMARY KEY
     );

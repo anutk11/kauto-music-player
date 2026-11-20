@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
 import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
@@ -144,18 +145,110 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     db.prepare('INSERT INTO rec_feedback (track_id, positive, vec_dev, act_dev, ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET positive = excluded.positive, ts = excluded.ts')
       .run(trackId, positive ? 1 : 0, p.vec_dev, p.act_dev, Date.now())
   }
-  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
-    if (isDisliked(kind, id)) { db.prepare('DELETE FROM rec_dislikes WHERE kind = ? AND id = ?').run(kind, id); if (kind === 'track') setFeedback(id, null); return false }
-    db.prepare('INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES (?, ?)').run(kind, id)
-    if (kind === 'track') { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); setFeedback(id, false) }
+  // תיעוד זמן השינוי של כל סימון (לסנכרון). נרשם רק כשהמצב באמת משתנה
+  const isLiked = (id: number) => !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(id)
+  const markOn = (k: MarkKind, id: number) => (k === 'like' ? isLiked(id) : isDisliked(k === 'dt' ? 'track' : 'artist', id))
+  const noteMark = (k: MarkKind, id: number, on: boolean, ts = Date.now()) =>
+    db.prepare('INSERT INTO rec_mark_state (kind, id, on_, ts) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET on_ = excluded.on_, ts = excluded.ts').run(k, id, on ? 1 : 0, ts)
+  /** קובע מצב סימון (כולל הכללים: לייק מבטל פחות אהוב לאותו שיר ולהפך). מחזיר האם השתנה */
+  function setMark(k: MarkKind, id: number, on: boolean, ts = Date.now()): boolean {
+    if (markOn(k, id) === on) return false
+    if (k === 'da') { if (on) db.prepare("INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES ('artist', ?)").run(id); else db.prepare("DELETE FROM rec_dislikes WHERE kind = 'artist' AND id = ?").run(id); noteMark(k, id, on, ts); return true }
+    if (k === 'like') {
+      if (!on) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); setFeedback(id, null) }
+      else { db.prepare('INSERT OR IGNORE INTO rec_likes (track_id) VALUES (?)').run(id); if (isDisliked('track', id)) { db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(id); noteMark('dt', id, false, ts) } setFeedback(id, true) }
+    } else {
+      if (!on) { db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(id); setFeedback(id, null) }
+      else { db.prepare("INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES ('track', ?)").run(id); if (isLiked(id)) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); noteMark('like', id, false, ts) } setFeedback(id, false) }
+    }
+    noteMark(k, id, on, ts)
     return true
   }
+  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
+    const k: MarkKind = kind === 'track' ? 'dt' : 'da', on = !markOn(k, id)
+    setMark(k, id, on)
+    return on
+  }
   function toggleLike(trackId: number): boolean {
-    if (db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId)) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(trackId); setFeedback(trackId, null); return false }
-    db.prepare('INSERT OR IGNORE INTO rec_likes (track_id) VALUES (?)').run(trackId)
-    db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(trackId) // לייק מבטל "פחות אהוב" על אותו שיר
-    setFeedback(trackId, true)
-    return true
+    const on = !isLiked(trackId)
+    setMark('like', trackId, on)
+    return on
+  }
+
+  /* ----------------- סנכרון סימונים עם הטלפון ----------------- */
+  async function trackRefs(ids: number[]): Promise<Map<number, TrackRef>> {
+    const out = new Map<number, TrackRef>()
+    const setFp = db.prepare('UPDATE track_analysis SET fingerprint = ? WHERE track_id = ?')
+    for (const id of ids) {
+      const r = db.prepare('SELECT t.title, t.file_path, t.duration, ar.name AS artist, a.fingerprint FROM tracks t LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN track_analysis a ON a.track_id = t.id WHERE t.id = ?').get(id) as any
+      if (!r) continue
+      let fp: string | null = r.fingerprint || null
+      if (!fp) { try { fp = await fingerprintFile(r.file_path); setFp.run(fp, id) } catch { fp = null } }
+      out.set(id, { fp, file: String(r.file_path || '').split(/[\\/]/).pop() || null, title: r.title, artist: r.artist || '', dur: r.duration ?? null })
+    }
+    return out
+  }
+  /** כל הסימונים (פעילים, וביטולים מהשנה האחרונה) עם זיהוי השיר/האמן, לטלפון */
+  async function marksPayload(): Promise<MarksPayload> {
+    const state = new Map<string, { on: boolean; ts: number }>()
+    for (const r of db.prepare('SELECT kind, id, on_, ts FROM rec_mark_state').all() as any[]) state.set(r.kind + ':' + r.id, { on: !!r.on_, ts: r.ts })
+    const raw: { k: MarkKind; id: number; on: boolean }[] = []
+    for (const r of db.prepare('SELECT track_id FROM rec_likes').all() as any[]) raw.push({ k: 'like', id: r.track_id, on: true })
+    for (const r of db.prepare('SELECT kind, id FROM rec_dislikes').all() as any[]) raw.push({ k: r.kind === 'track' ? 'dt' : 'da', id: r.id, on: true })
+    const yearAgo = Date.now() - 365 * 86400e3
+    for (const [key, v] of state) if (!v.on && v.ts > yearAgo) { const [k, id] = key.split(':'); raw.push({ k: k as MarkKind, id: Number(id), on: false }) }
+    const refs = await trackRefs([...new Set(raw.filter((m) => m.k !== 'da').map((m) => m.id))])
+    const artistName = (id: number) => (db.prepare('SELECT name FROM artists WHERE id = ?').get(id) as any)?.name as string | undefined
+    const items: MarkItem[] = []
+    for (const m of raw) {
+      const ts = state.get(m.k + ':' + m.id)?.ts ?? 0
+      if (m.k === 'da') { const a = artistName(m.id); if (a) items.push({ k: m.k, on: m.on, ts, a }) }
+      else { const t = refs.get(m.id); if (t) items.push({ k: m.k, on: m.on, ts, t }) }
+    }
+    const styles = (db.prepare('SELECT a.name, s.grp FROM artist_style s JOIN artists a ON a.id = s.artist_id').all() as any[]).map((r) => ({ a: r.name, g: r.grp }))
+    return { format: 'kauto-marks', version: 1, from: 'pc', createdAt: Date.now(), items, styles }
+  }
+  /** קליטת סימונים מהטלפון: השינוי המאוחר מנצח; קבוצת סגנון רק לאמן שאין לו קבוצה כאן */
+  async function importMarks(p: MarksPayload) {
+    if (!p || p.format !== 'kauto-marks' || !Array.isArray(p.items)) throw new Error('קובץ סימונים לא תקין')
+    const all = db.prepare('SELECT t.id, t.title, t.file_path, t.duration, ar.name AS artist, a.fingerprint FROM tracks t LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN track_analysis a ON a.track_id = t.id').all() as any[]
+    const byFp = new Map<string, number>()
+    for (const r of all) if (r.fingerprint) byFp.set(r.fingerprint, r.id)
+    const ix = refIndex(all.map((r) => ({ id: r.id, title: r.title, artist: r.artist || '', dur: r.duration ?? null, file: String(r.file_path || '').split(/[\\/]/).pop() || null, path: r.file_path as string })))
+    // שירים בלי טביעה שמורה: גדלי הקבצים נקראים פעם אחת (רק אם צריך), ואז טביעה לקבצים באותו גודל בלבד
+    let bySize: Map<number, any[]> | null = null
+    const sizeMap = async () => {
+      if (bySize) return bySize
+      bySize = new Map()
+      for (const r of all) { if (r.fingerprint) continue; try { const sz = (await fs.promises.stat(r.file_path)).size; const a = bySize.get(sz); if (a) a.push(r); else bySize.set(sz, [r]) } catch { /* חסר */ } }
+      return bySize
+    }
+    const resolveTrack = async (t: TrackRef): Promise<number | null> => {
+      if (t.fp && byFp.has(t.fp)) return byFp.get(t.fp)!
+      for (const c of ix.fileCands(t)) {
+        try { const st = await fs.promises.stat((c as any).path); if (!t.fp || st.size === fpSize(t.fp)) return c.id } catch { /* חסר */ }
+      }
+      if (t.fp) for (const r of (await sizeMap()).get(fpSize(t.fp)) || []) { if (r.fingerprint) { if (r.fingerprint === t.fp) return r.id; continue } try { const f = await fingerprintFile(r.file_path); r.fingerprint = f; byFp.set(f, r.id); if (f === t.fp) return r.id } catch { /* חסר */ } }
+      return ix.byName(t)?.id ?? null
+    }
+    const artistByName = new Map<string, number>()
+    for (const r of db.prepare('SELECT id, name FROM artists').all() as any[]) artistByName.set(String(r.name).trim().toLowerCase(), r.id)
+    // לייק ו"פחות אהוב" לשיר סותרים זה את זה: שינוי מקומי באחד מהם נחשב שינוי של השיר
+    const tsOf = (k: MarkKind, id: number) => ((db.prepare('SELECT ts FROM rec_mark_state WHERE kind = ? AND id = ?').get(k, id) as any)?.ts ?? 0) as number
+    const local = (k: MarkKind, id: number) => ({ on: markOn(k, id), ts: k === 'da' ? tsOf(k, id) : Math.max(tsOf('like', id), tsOf('dt', id)) })
+    let applied = 0, unmatched = 0, styles = 0
+    // לפי סדר זמנים, כדי שכללי "לייק מבטל פחות אהוב" יתנהגו כמו במכשיר שבו נעשו
+    for (const it of [...p.items].sort((x, y) => x.ts - y.ts)) {
+      const id = it.k === 'da' ? artistByName.get(String(it.a || '').trim().toLowerCase()) ?? null : it.t ? await resolveTrack(it.t) : null
+      if (id == null) { unmatched++; continue }
+      if (shouldApply(it, local(it.k, id)) && setMark(it.k, id, it.on, it.ts || Date.now())) applied++
+    }
+    for (const s of p.styles || []) {
+      const id = artistByName.get(String(s.a || '').trim().toLowerCase())
+      if (id != null && s.g && !styleOfArtist(id)) { setArtistStyle(id, s.g); styles++ }
+    }
+    if (applied || styles) invalidateIndex()
+    return { applied, unmatched, styles, total: p.items.length }
   }
   /** מצב הלמידה: כמה משוב, המשקל הידני, הנלמד, והאפקטיבי בשימוש */
   function feedbackSummary() {
@@ -238,6 +331,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         rows.forEach((r, ri) => { const i = posA.get(r.track_id); const ok = i !== undefined && ixa.hasHarm[i] === 1; has.push(ok ? 1 : 0); if (ok) hb.set(f32ToF16Bytes(ixa.harm.subarray(i! * HARM_DIMS, (i! + 1) * HARM_DIMS)), ri * HARM_DIMS * 2) })
         return { dims: HARM_DIMS, version: HARMONY_VERSION, dtype: 'f16', b64: hb.toString('base64'), has: Buffer.from(Uint8Array.from(has)).toString('base64') }
       })(),
+      marks: await marksPayload(),
       space: (() => { const c = simCtx(); return c.center ? { center: Array.from(c.center, (v) => Math.round(v * 1e7) / 1e7), kc: c.kc, mean: c.stats.mean, std: c.stats.std, legacyStd: c.legacyStd } : null })(),
     }
     await fs.promises.mkdir(dir, { recursive: true })
@@ -706,7 +800,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, importMarks, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

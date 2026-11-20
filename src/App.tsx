@@ -430,6 +430,13 @@ export default function App() {
     if (!files || !files.length) return;
     const list = Array.from(files);
     const man = list.find((f) => /manifest\.json$/i.test(f.name)), vec = list.find((f) => /vectors\.bin$/i.test(f.name));
+    const marksFile = list.find((f) => /marks.*\.json$/i.test(f.name));
+    if (!man && marksFile) {
+      setImportBusy(true);
+      try { const m = await (window as any).electronAPI.recImportMarksFile(marksFile); setImportMsg(`סימונים מהמחשב: עודכנו ${m.applied}${m.styles ? `, ${m.styles} קבוצות סגנון` : ''}${m.unmatched ? ` (${m.unmatched} שירים שלא נמצאו בטלפון)` : ''}`); }
+      catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); }
+      setImportBusy(false); return;
+    }
     if (!man || !vec) { setImportMsg('צריך לבחור את שני הקבצים יחד: manifest.json ו-vectors.bin'); return; }
     setImportBusy(true); setImportMsg('מתחיל...');
     try {
@@ -442,6 +449,7 @@ export default function App() {
         r.notClaimed > 0 ? `${r.notClaimed} שירים מהייצוא לא הותאמו: ${r.missingOnPhone} אין בטלפון (בספרייה שלו) קובץ באותו גודל, ${r.sameSizeOnPhone} יש קובץ באותו גודל אבל התוכן שונה.` : '',
         r.notClaimed > 0 ? `דוגמאות:\n${(r.sample as string[]).join('\n')}` : '',
         matched < r.total ? `${r.total - matched} שירים בטלפון בלי ניתוח (הם לא יופיעו בהמלצות).` : '',
+        r.marks ? `סימונים מהמחשב (אהבתי / פחות אהוב): עודכנו ${r.marks.applied}${r.marks.styles ? `, ${r.marks.styles} קבוצות סגנון` : ''}.` : '',
       ].filter(Boolean).join('\n'));
     } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); }
     setImportBusy(false);
@@ -2089,7 +2097,7 @@ export default function App() {
                 {phoneInfo.running && (
                   <div className="mb-2">
                     <div className="h-1.5 bg-white/10 rounded-full overflow-hidden"><div className="h-full bg-[#1ed760] transition-all" style={{ width: `${phoneInfo.total ? (100 * phoneInfo.done) / phoneInfo.total : 0}%` }} /></div>
-                    <div className="text-xs text-[#b3b3b3] mt-1 truncate">{phoneInfo.done}/{phoneInfo.total}{phoneInfo.current ? ` · ${phoneInfo.current}` : ''} · ממשיך גם כשהמסך כבוי</div>
+                    <div className="text-xs text-[#b3b3b3] mt-1 truncate">{phoneInfo.done}/{phoneInfo.total}{phoneInfo.current ? ` · ${phoneInfo.current}` : ''} · {phoneInfo.state === 'auto' ? 'ניתוח אוטומטי בזמן טעינה' : 'ממשיך גם כשהמסך כבוי'}</div>
                   </div>
                 )}
                 {phoneInfo.state === 'error' && phoneInfo.error && <div className="text-xs text-[#f3727f] mb-2">{phoneInfo.error}</div>}
@@ -2106,6 +2114,12 @@ export default function App() {
                     {!phoneInfo.running && phoneInfo.pc > 0 && <button disabled={!!phoneBusy} onClick={() => phoneAct('compare')} className="text-xs underline text-[#b3b3b3] hover:text-white" title="מנתח בטלפון 12 שירים שיובאו מהמחשב ובודק שיוצאת אותה תוצאה">בדיקת התאמה למחשב</button>}
                     <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="text-xs underline text-[#7f7f7f] hover:text-white">החלף מודל</button>
                   </div>
+                )}
+                {phoneInfo.model && (
+                  <label className="flex items-start gap-2 mt-3 text-xs text-[#b3b3b3] cursor-pointer">
+                    <input type="checkbox" checked={!!phoneInfo.auto} onChange={async (e) => { const on = e.target.checked; try { setPhoneInfo(await (window as any).electronAPI.recPhoneSetAuto(on)); } catch (err: any) { showToast(String(err?.message || err)); } }} className="accent-[#1ed760] w-4 h-4 mt-0.5 shrink-0" />
+                    <span>לנתח אוטומטית כשהטלפון בטעינה (בשקט, בלי התראה; מתאים ללילה)</span>
+                  </label>
                 )}
                 {phoneInfo.compare && (
                   <div className="text-xs mt-2 text-[#b3b3b3]">
@@ -2126,6 +2140,9 @@ export default function App() {
               <input type="file" multiple disabled={importBusy} onChange={(e) => doImport(e.target.files)} className="hidden" />
             </label>
             {importMsg && <div className="mt-4 text-sm whitespace-pre-line max-h-64 overflow-y-auto select-text">{importMsg}</div>}
+            <div className="font-bold text-sm mt-5 mb-1">סנכרון סימונים</div>
+            <div className="text-sm text-[#b3b3b3] mb-3">"אהבתי", "פחות אהוב" וקבוצות סגנון. מהמחשב לטלפון הם מגיעים עם הייבוא (או קובץ kauto-marks.json לבד). לכיוון המחשב: שמור כאן, העבר את הקובץ מתיקיית ההורדות וקלוט אותו במעבדה</div>
+            <button disabled={importBusy} onClick={async () => { setImportBusy(true); try { const r = await (window as any).electronAPI.recExportMarks(); setImportMsg(`נשמר: ${r.path} (${r.count} סימונים${r.styles ? `, ${r.styles} אמנים עם קבוצה` : ''})`); } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); } setImportBusy(false); }} className="bg-[#3a3a3a] hover:bg-[#444] rounded-full px-5 py-1.5 text-sm disabled:opacity-40">שמור סימונים למחשב</button>
             {learnInfo && (
               <div className="mt-4 text-xs text-[#b3b3b3] bg-[#1f1f1f] rounded-lg p-3">
                 למידה מ"אהבתי" / "פחות אהוב" על שירים שהתור הציע: {learnInfo.attributed}/{learnInfo.needed} סימונים{learnInfo.learned != null ? ` · משקל סגנונות נלמד: ${learnInfo.learned.toFixed(2)}` : ''}

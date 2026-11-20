@@ -20,6 +20,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
   const [found, setFound] = useState<any[]>([]);
   const [nb, setNb] = useState<any>(null);
   const [exp, setExp] = useState<any>(null);
+  const [marksMsg, setMarksMsg] = useState('');
   const [clu, setClu] = useState<any>(null);
   const [cluBusy, setCluBusy] = useState(false);
   useEffect(() => { api().recClusterSummary().then(setClu).catch(() => {}); }, []);
@@ -236,6 +237,16 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             {exp.withoutFingerprint > 0 && <span className="text-[#ffb35c]"> {exp.withoutFingerprint} שירים בלי טביעה (קובץ חסר).</span>}
           </div>
         )}
+      </div>
+
+      <h2 className="font-bold mb-2">סנכרון סימונים עם הטלפון</h2>
+      <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">
+        <p className="text-[#b3b3b3] mb-3">"אהבתי", "פחות אהוב" וקבוצות סגנון. השינוי האחרון בכל שיר קובע, כך שאפשר לסמן בשני המכשירים. הייצוא שלמעלה כבר כולל אותם; כאן אפשר להעביר רק אותם (קובץ קטן).</p>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={async () => { const r = await api().recImportMarks(); if (r) setMarksMsg(`נקלטו מהטלפון: עודכנו ${r.applied} סימונים${r.styles ? `, ${r.styles} קבוצות סגנון` : ''}${r.unmatched ? ` · ${r.unmatched} שירים שלא נמצאו במחשב` : ''}`); }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5">קלוט מהטלפון (kauto-marks.json)</button>
+          <button onClick={async () => { const r = await api().recExportMarks(); if (r) setMarksMsg(`נשמר: ${r.file} (${r.count} סימונים). בטלפון: ייבוא מהמחשב ← בחר קבצים ← הקובץ הזה`); }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5">ייצא סימונים בלבד</button>
+        </div>
+        {marksMsg && <div className="mt-3 text-xs text-[#b3b3b3] select-text">{marksMsg}</div>}
       </div>
 
       <h2 className="font-bold mb-2">בדיקת עשן (אריזה)</h2>

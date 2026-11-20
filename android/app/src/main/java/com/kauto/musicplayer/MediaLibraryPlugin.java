@@ -82,6 +82,7 @@ public class MediaLibraryPlugin extends Plugin {
         o.put("failed", AnalysisService.failed);
         o.put("current", AnalysisService.current);
         o.put("error", AnalysisService.lastError);
+        o.put("auto", AutoAnalyzeWorker.enabled(c));
         File m = AnalysisService.modelFile(c);
         o.put("model", m.exists());
         o.put("modelSize", m.exists() ? m.length() : 0);
@@ -97,20 +98,55 @@ public class MediaLibraryPlugin extends Plugin {
     public void startAnalysis(PluginCall call) {
         try {
             if (!AnalysisService.modelFile(getContext()).exists()) { call.reject("קודם צריך לבחור את קובץ המודל effnet.onnx"); return; }
-            if (AnalysisService.running) { call.resolve(analysisState(getContext())); return; }
+            if (AnalysisService.running && !AutoAnalyzeWorker.active) { call.resolve(analysisState(getContext())); return; }
             JSONObject job = new JSONObject();
             job.put("tracks", call.getData().getJSONArray("tracks"));
             job.put("maxSeconds", call.getInt("maxSeconds", 480));
             job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
             job.put("threads", call.getInt("threads", 2));
             try (OutputStream o = new FileOutputStream(AnalysisService.jobFile(getContext()))) { o.write(job.toString().getBytes(StandardCharsets.UTF_8)); }
-            AnalysisService.state = "starting";
-            Intent i = new Intent(getContext(), AnalysisService.class);
-            if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i); else getContext().startService(i);
-            call.resolve(analysisState(getContext()));
+            final android.content.Context ctx = getContext();
+            Runnable go = () -> {
+                AnalysisService.state = "starting";
+                Intent i = new Intent(ctx, AnalysisService.class);
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+                call.resolve(analysisState(ctx));
+            };
+            if (!AutoAnalyzeWorker.active) { go.run(); return; }
+            // הניתוח האוטומטי (בטעינה) רץ: עוצרים אותו אחרי השיר הנוכחי ואז מתחילים את הניתוח הרגיל
+            AnalysisService.stopRequested = true;
+            new Thread(() -> {
+                for (int k = 0; k < 600 && AnalysisService.running; k++) { try { Thread.sleep(100); } catch (InterruptedException ignored) { } }
+                if (getActivity() != null) getActivity().runOnUiThread(go); else go.run();
+            }).start();
         } catch (Exception e) {
             call.reject("startAnalysis failed: " + e.getMessage());
         }
+    }
+
+    /** ניתוח אוטומטי בזמן טעינה: on, ורשימת השירים שעוד לא נותחו (מתעדכנת מהממשק) */
+    @PluginMethod
+    public void setAutoAnalyze(PluginCall call) {
+        try {
+            boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+            if (call.getData().has("tracks")) {
+                JSONObject job = new JSONObject();
+                job.put("tracks", call.getData().getJSONArray("tracks"));
+                job.put("maxSeconds", call.getInt("maxSeconds", 480));
+                job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
+                AutoAnalyzeWorker.writeTodo(getContext(), job);
+            }
+            if (on != AutoAnalyzeWorker.enabled(getContext()) || on) AutoAnalyzeWorker.schedule(getContext(), on);
+            if (!on && AutoAnalyzeWorker.active) AnalysisService.stopRequested = true;
+            JSObject r = new JSObject(); r.put("on", on); call.resolve(r);
+        } catch (Exception e) {
+            call.reject("setAutoAnalyze failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void getAutoAnalyze(PluginCall call) {
+        JSObject r = new JSObject(); r.put("on", AutoAnalyzeWorker.enabled(getContext())); call.resolve(r);
     }
 
     @PluginMethod
@@ -193,6 +229,39 @@ public class MediaLibraryPlugin extends Plugin {
     @PluginMethod
     public void getVolumeSkip(PluginCall call) {
         JSObject r = new JSObject(); r.put("on", volumeSkip(getContext())); call.resolve(r);
+    }
+
+    /* ------------------- שמירת קובץ טקסט בתיקיית ההורדות (סנכרון סימונים למחשב) ------------------- */
+    @PluginMethod
+    public void saveDownload(PluginCall call) {
+        String name = call.getString("name", "kauto.json");
+        String text = call.getString("text", "");
+        try {
+            byte[] data = text.getBytes(StandardCharsets.UTF_8);
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentResolver cr = getContext().getContentResolver();
+                Uri coll = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                // קובץ קודם שלנו באותו שם נמחק, כדי שלא ייווצר "kauto-marks (1).json"
+                try (Cursor c = cr.query(coll, new String[]{MediaStore.MediaColumns._ID}, MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[]{name}, null)) {
+                    if (c != null) while (c.moveToNext()) cr.delete(android.content.ContentUris.withAppendedId(coll, c.getLong(0)), null, null);
+                } catch (Exception ignore) { }
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = cr.insert(coll, v);
+                if (uri == null) throw new Exception("לא ניתן ליצור קובץ בהורדות");
+                try (OutputStream os = cr.openOutputStream(uri)) { if (os == null) throw new Exception("לא ניתן לכתוב"); os.write(data); }
+            } else {
+                File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                try (FileOutputStream os = new FileOutputStream(new File(dir, name))) { os.write(data); }
+            }
+            JSObject r = new JSObject(); r.put("path", "Download/" + name); call.resolve(r);
+        } catch (Exception e) {
+            call.reject(String.valueOf(e.getMessage()));
+        }
     }
 
     private String alias() {

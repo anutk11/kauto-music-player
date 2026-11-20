@@ -177,7 +177,7 @@ public class AnalysisService extends Service {
         return new float[][] { vec, act };
     }
 
-    private JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+    static JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
         JSONObject r = new JSONObject();
         long t0 = System.currentTimeMillis();
         try {
@@ -319,9 +319,11 @@ public class AnalysisService extends Service {
         return Base64.encodeToString(b.array(), Base64.NO_WRAP);
     }
 
-    private void appendResult(JSONObject r) {
+    private void appendResult(JSONObject r) { appendResult(this, r); }
+
+    static void appendResult(Context c, JSONObject r) {
         synchronized (LOCK) {
-            try (FileOutputStream o = new FileOutputStream(resultsFile(this), true)) {
+            try (FileOutputStream o = new FileOutputStream(resultsFile(c), true)) {
                 o.write((r.toString() + "\n").getBytes(StandardCharsets.UTF_8));
             } catch (Exception ignored) { }
         }

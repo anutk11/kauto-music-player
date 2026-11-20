@@ -358,6 +358,21 @@ app.whenReady().then(() => {
     const res = await scanner.exportAnalysis(dir, !!half)
     return { ...res, dir }
   })
+  // סנכרון סימונים עם הטלפון: קליטת kauto-marks.json שנשמר בטלפון, או ייצוא שלהם לבד (בלי כל הניתוח)
+  ipcMain.handle('rec-import-marks', async () => {
+    if (!win) return null
+    const pick = await dialog.showOpenDialog(win, { title: 'בחר את kauto-marks.json מהטלפון', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
+    if (pick.canceled || !pick.filePaths[0]) return null
+    return scanner.importMarks(JSON.parse(await fs.readFile(pick.filePaths[0], 'utf8')))
+  })
+  ipcMain.handle('rec-export-marks', async () => {
+    if (!win) return null
+    const pick = await dialog.showOpenDialog(win, { title: 'בחר תיקייה לשמירת הסימונים', properties: ['openDirectory', 'createDirectory'] })
+    if (pick.canceled) return null
+    const p = await scanner.marksPayload(), file = path.join(pick.filePaths[0], 'kauto-marks.json')
+    await fs.writeFile(file, JSON.stringify(p))
+    return { file, count: p.items.filter((i) => i.on).length, styles: p.styles.length }
+  })
   ipcMain.handle('rec-open-path', async (_e, p: string) => { try { return (await shell.openPath(p)) === '' } catch { return false } })
   app.on('before-quit', () => scanner.shutdown())
 
