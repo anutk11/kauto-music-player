@@ -1218,7 +1218,7 @@ export default function App() {
   }, [curItem?.uid]);
 
   // עוצמה + נרמול (ReplayGain). fadeMul = מכפיל זמני בזמן מעבר רך
-  const targetVolRef = useRef(() => 1);
+  const targetVolRef = useRef<() => number>(() => 1);
   targetVolRef.current = () => {
     const gain = normalize && curTrack?.replay_gain != null ? Math.min(1, Math.pow(10, curTrack.replay_gain / 20)) : 1;
     return muted ? 0 : Math.max(0, Math.min(1, volume * gain));
@@ -1660,11 +1660,11 @@ export default function App() {
                   <span>המשך אוטומטי כשהתור נגמר</span>
                   <input type="checkbox" checked={autoplay} onChange={(e) => setAutoplay(e.target.checked)} className="accent-[#1ed760] w-4 h-4" />
                 </label>
-                <div className="flex items-center justify-between gap-2 px-3 py-2.5" title="סוף השיר נחלש בזמן שהשיר הבא מתחזק">
-                  <span>מעבר רך בין שירים</span>
+                <div className="flex items-center justify-between gap-2 px-3 py-2.5" title="סוף השיר נחלש בזמן שהשיר הבא מתחזק (בשניות)">
+                  <span>מעבר רך (שניות)</span>
                   <div className="flex gap-1">
                     {[0, 3, 6, 10].map((v) => (
-                      <button key={v} onClick={() => setCrossfade(v)} className={`px-2 py-0.5 rounded-full text-xs transition ${crossfade === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 0 ? 'כבוי' : `${v} ש׳`}</button>
+                      <button key={v} onClick={() => setCrossfade(v)} className={`px-2 py-0.5 rounded-full text-xs transition ${crossfade === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 0 ? 'כבוי' : v}</button>
                     ))}
                   </div>
                 </div>
@@ -2085,21 +2085,22 @@ export default function App() {
               <div className="md:hidden w-10 h-1 rounded-full bg-white/30" />
             </div>
             <button onClick={() => setShowNow(false)} title="סגור" className="absolute top-[max(0.75rem,env(safe-area-inset-top))] md:top-4 right-3 md:right-4 w-10 h-10 rounded-full bg-black/40 hover:bg-black/60 flex items-center justify-center transition"><ChevronDown size={22} /></button>
-            <div className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center gap-4 md:gap-8 px-4 pb-2 md:p-8">
-              <div {...artSwipe.handlers} className="w-[min(40vh,80vw,440px)] h-[min(40vh,80vw,440px)] md:w-[min(46vh,80vw,440px)] md:h-[min(46vh,80vw,440px)] shrink-0" style={{ ...artSwipe.style, opacity: 1 - Math.min(0.5, Math.abs(artSwipe.off.x) / 400) }}>
+ <div className="flex-1 min-h-0 overflow-y-auto flex flex-col px-4 pb-2 md:p-8">
+             <div className="m-auto w-full flex flex-col items-center gap-3 sm:gap-4 md:gap-8">
+              <div {...artSwipe.handlers} className="w-[min(40vh,80vw,440px)] h-[min(40vh,80vw,440px)] [@media(max-height:560px)]:w-[min(30vh,70vw)] [@media(max-height:560px)]:h-[min(30vh,70vw)] md:w-[min(46vh,80vw,440px)] md:h-[min(46vh,80vw,440px)] shrink-0" style={{ ...artSwipe.style, opacity: 1 - Math.min(0.5, Math.abs(artSwipe.off.x) / 400) }}>
                 <ArtistImg artist={curArtist} className="w-full h-full rounded-xl shadow-[0_16px_64px_rgba(0,0,0,0.6)] pointer-events-none" />
               </div>
               <div className="text-center max-w-[680px] w-full">
                 <h2 className="text-xl sm:text-2xl md:text-4xl font-black leading-tight break-words">{curTrack.title}</h2>
                 <button onClick={() => curArtist && openArtist(curArtist)} className="mt-2 text-lg text-white/80 hover:text-white hover:underline">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</button>
-                {curTrack.album && <div className="mt-1 text-sm text-white/50">{curTrack.album}</div>}
-                <div className="mt-4 flex items-center justify-center gap-3">
+                {curTrack.album && <div className="mt-1 text-sm text-white/50 [@media(max-height:560px)]:hidden">{curTrack.album}</div>}
+                <div className="mt-3 sm:mt-4 flex items-center justify-center gap-3">
                   <button onClick={() => toggleLike(curTrack)} title="אהבתי" className={`w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center transition ${curLiked ? 'text-[#1ed760]' : 'text-white/80'}`}><Heart size={20} fill={curLiked ? 'currentColor' : 'none'} /></button>
                   <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center text-white/80 transition"><MoreVertical size={20} /></button>
                   <button onClick={() => setShowQueue(true)} title="תור" className="md:hidden w-10 h-10 rounded-full bg-black/30 flex items-center justify-center text-white/80"><ListMusic size={20} /></button>
                 </div>
                 {/* בטלפון: כל הבקרות כאן (בנגן המוקטן יש רק נגן/השהה) */}
-                <div className="md:hidden mt-5 w-full max-w-[440px] mx-auto">
+                <div className="md:hidden mt-4 [@media(max-height:560px)]:mt-2 w-full max-w-[440px] mx-auto">
                   <div className="w-full flex items-center gap-2 text-xs text-white/70" dir="ltr">
                     <PlayerProgress audioRef={audioRef} duration={duration} onSeek={seek} />
                     <span className="w-10">{formatTime(duration)}</span>
@@ -2118,9 +2119,10 @@ export default function App() {
                   </div>
                 </div>
               </div>
+             </div>
             </div>
             {upcoming[0] && (
-              <div className="px-6 pb-5 text-sm text-white/60 truncate text-center">הבא בתור: <span className="text-white/90">{upcoming[0].track.title}</span> • {artistsById.get(upcoming[0].track.artist_id)?.name || upcoming[0].track.artist_name}</div>
+              <div className="shrink-0 px-6 pb-3 md:pb-5 text-xs md:text-sm [@media(max-height:560px)]:hidden text-white/60 truncate text-center">הבא בתור: <span className="text-white/90">{upcoming[0].track.title}</span> • {artistsById.get(upcoming[0].track.artist_id)?.name || upcoming[0].track.artist_name}</div>
             )}
           </div>
         )}
