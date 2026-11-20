@@ -6,7 +6,7 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
@@ -48,7 +48,7 @@ interface State {
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]; likes?: number[]   // "פחות אהוב" ולייק
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
-  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight" | "simMode" | "minZ" | "tasteWeight" | "skipPenalty">
+  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight" | "simMode" | "minZ" | "tasteWeight" | "skipPenalty" | "harmonyWeight">
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
   weights?: { sameArtist: number; dislikeTrack: number; dislikeArtist: number }  // קנסות הניקוד, מיובאים מהמחשב
   stylesLocal?: boolean                      // סומנה קבוצת סגנון בטלפון אחרי הייבוא: מחשבים קבוצות כאן במקום להשתמש בקבוצות של המחשב
@@ -67,7 +67,7 @@ const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
   nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
-  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight, simMode: RADIO_DEFAULTS.simMode, minZ: RADIO_DEFAULTS.minZ, tasteWeight: RADIO_DEFAULTS.tasteWeight, skipPenalty: RADIO_DEFAULTS.skipPenalty }, vec: null,
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight, simMode: RADIO_DEFAULTS.simMode, minZ: RADIO_DEFAULTS.minZ, tasteWeight: RADIO_DEFAULTS.tasteWeight, skipPenalty: RADIO_DEFAULTS.skipPenalty, harmonyWeight: RADIO_DEFAULTS.harmonyWeight }, vec: null,
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
@@ -158,7 +158,7 @@ const idb = (): Promise<IDBDatabase> => new Promise((res, rej) => { const r = in
 const idbGet = async (k: string) => { const d = await idb(); return new Promise<any>((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error) }) }
 const idbSet = async (k: string, v: any) => { const d = await idb(); return new Promise<void>((res, rej) => { const q = d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); q.onsuccess = () => res(); q.onerror = () => rej(q.error) }) }
 
-const DIMS = 1280, ACTS = 400
+const DIMS = 1280, ACTS = 400, HARM = 24
 let LUT: Float32Array | null = null
 const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
 
@@ -166,6 +166,7 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
   pcArtist: Int32Array | null   // מזהה האמן במחשב לכל שיר (אחרי מיזוגי אמנים שנעשו שם), -1 = לא ידוע
   grp: Int16Array | null; grpNames: string[]  // קבוצת הסגנון שהמחשב חישב לכל שיר, -1 = בלי קבוצה (וכל שיר שנותח בטלפון)
   nPc: number                   // השורות 0..nPc-1 מהמחשב, השאר נותחו בטלפון
+  harm: Float32Array | null; hasHarm: Uint8Array | null  // פרופיל הרמוני (24 רבעי טון) לכל שיר
   clusterCos: number[][] | null
 }
 
@@ -173,12 +174,12 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
 // כל שיר שנותח בטלפון נשמר ב-IndexedDB בגושים של 512 שירים (וקטור f32 + סגנונות גולמיים), לפי מפתח "גודל|נתיב".
 // כך אין צורך לכתוב מחדש את כל הנתונים אחרי כל שיר, ושיר שעבר מספר ב-MediaStore עדיין מזוהה.
 const CHUNK = 512
-interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number }
+interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array }
 let localIdx: Map<string, { c: number; r: number }> | null = null
 let localChunkCount = 0
 let lastChunk: { c: number; data: LocalChunk } | null = null
 const localKey = (r: { size: number; path: string }) => r.size + '|' + np(r.path)
-const emptyChunk = (): LocalChunk => ({ keys: [], fps: [], vec: new ArrayBuffer(CHUNK * DIMS * 4), act: new ArrayBuffer(CHUNK * ACTS * 4), has: new Uint8Array(CHUNK), n: 0 })
+const emptyChunk = (): LocalChunk => ({ keys: [], fps: [], vec: new ArrayBuffer(CHUNK * DIMS * 4), act: new ArrayBuffer(CHUNK * ACTS * 4), has: new Uint8Array(CHUNK), n: 0, harm: new ArrayBuffer(CHUNK * HARM * 4), hh: new Uint8Array(CHUNK) })
 async function ensureLocal() {
   if (localIdx) return localIdx
   const m = new Map<string, { c: number; r: number }>()
@@ -225,6 +226,9 @@ async function storeResults(lines: string[]) {
     new Float32Array(ch.vec, pos.r * DIMS * 4, DIMS).set(b64ToF32(r.vec))
     const act = r.act ? b64ToF32(r.act) : null
     if (act && act.length === ACTS) { new Float32Array(ch.act, pos.r * ACTS * 4, ACTS).set(act); ch.has[pos.r] = 1 } else ch.has[pos.r] = 0
+    if (!ch.harm || !ch.hh) { ch.harm = new ArrayBuffer(CHUNK * HARM * 4); ch.hh = new Uint8Array(CHUNK) } // גוש ישן, מלפני ההרמוניה
+    const hv = r.harm ? b64ToF32(r.harm) : null
+    if (hv && hv.length === HARM) { new Float32Array(ch.harm, pos.r * HARM * 4, HARM).set(hv); ch.hh[pos.r] = 1 } else ch.hh[pos.r] = 0
     dirty.set(pos.c, ch)
     stored++
   }
@@ -276,6 +280,10 @@ async function buildIndex(): Promise<Index | null> {
   const grpNames: string[] = rec?.grpNames || [], grp = rec?.grp ? new Int16Array(n).fill(-1) : null
   // סגנונות: שורות המחשב כבר מוכנות; שורות הטלפון גולמיות, ומוכנות כאן עם ממוצע המחשב (או של הטלפון, אם אין)
   const rawLocAct = new Float32Array(loc.length * ACTS), hasLoc = new Uint8Array(loc.length)
+  // פרופילים הרמוניים: מהמחשב (בייבוא) ומהטלפון (בניתוח)
+  const hrec = rec ? await idbGet('harmony').catch(() => null) : null
+  const harm = new Float32Array(n * HARM), hasHarm = new Uint8Array(n)
+  const hsrc = hrec ? new Float32Array(hrec.buf) : null
   let anyAct = !!arec
   pcRows.forEach((row, i) => {
     const o = i * DIMS, s0 = row * DIMS
@@ -284,6 +292,7 @@ async function buildIndex(): Promise<Index | null> {
     excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
     if (pcArtist) pcArtist[i] = rec.pcArtist[row]
     if (grp) grp[i] = rec.grp[row]
+    if (hsrc && hrec.has[row]) { harm.set(hsrc.subarray(row * HARM, (row + 1) * HARM), i * HARM); hasHarm[i] = 1 }
   })
   // גושי הטלפון: טוענים אחד אחד ומעתיקים
   const byChunk = new Map<number, number[]>()
@@ -296,6 +305,7 @@ async function buildIndex(): Promise<Index | null> {
       const r = loc[j].r, i = nPc + j
       vecs.set(cv.subarray(r * DIMS, (r + 1) * DIMS), i * DIMS)
       if (ch.has[r]) { rawLocAct.set(ca.subarray(r * ACTS, (r + 1) * ACTS), j * ACTS); hasLoc[j] = 1; anyAct = true }
+      if (ch.harm && ch.hh?.[r]) { harm.set(new Float32Array(ch.harm, r * HARM * 4, HARM), i * HARM); hasHarm[i] = 1 }
       excl[i] = looksLikeMix(byId.get(loc[j].id)?.title || '') ? 1 : 0
     }
   }
@@ -316,7 +326,7 @@ async function buildIndex(): Promise<Index | null> {
       if (lc?.assign) { clusterCos = lc.cos; const rawById = new Map(raw.map((x) => [x.id, x])); for (let j = 0; j < loc.length; j++) { const raw0 = rawById.get(loc[j].id); const a = raw0 ? lc.assign[localKey(raw0)] : undefined; if (a !== undefined) cluster[nPc + j] = a } }
     }
   }
-  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm }
 }
 /** הקצאה לאשכול: argmax_c (x·c - mean·c) במרחב המרוכז, כמו ב-cluster.ts. המרכזים מחושבים משירי המחשב לפי ההקצאה שלו */
 function assignToPcClusters(vecs: Float32Array, nPc: number, n: number, cluster: Int16Array, K: number) {
@@ -533,10 +543,17 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   // הגדרות התור של המחשב (כולל משקל הסגנונות שנלמד שם): הטלפון מתנהג אותו דבר. ייבוא חוזר מעדכן אותן
   if (man.radio) {
     st.radio = { ...defaults().radio, ...st.radio }
-    for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) (st.radio as any)[k] = v }
+    for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) (st.radio as any)[k] = v }
     if (man.radio.simMode === 'legacy' || man.radio.simMode === 'relative') st.radio.simMode = man.radio.simMode
   }
   st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
+  // פרופילים הרמוניים של המחשב (בתוך manifest, חצי דיוק): נשמרים כ-f32 לפי סדר השורות
+  if (man.harmony?.b64 && man.harmony.dims === HARM) {
+    const hb = Uint8Array.from(atob(man.harmony.b64), (c) => c.charCodeAt(0)), h16 = new Uint16Array(hb.buffer), L2 = lut()
+    const hf = new Float32Array(man.count * HARM); for (let i = 0; i < hf.length && i < h16.length; i++) hf[i] = L2[h16[i]]
+    const has = Uint8Array.from(atob(man.harmony.has || ''), (c) => c.charCodeAt(0))
+    await idbSet('harmony', { buf: hf.buffer, has })
+  } else await idbSet('harmony', null)
   if (man.weights) st.weights = { ...W, ...man.weights }
   st.stylesLocal = false
   // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
@@ -673,6 +690,7 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
     const likeIdx = (st.likes || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
     const disIdx = st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
     taste = personalize(cands, space, likeIdx, disIdx, (i) => st.skips?.[ix.ids[i]]?.length || 0, opts, th.unit).taste
+    harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
   }
   const hist = historyIds.map((id) => artistKey(ix, id))
   const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax)
@@ -842,7 +860,7 @@ const api: Record<string, any> = {
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
   recGetRadioOpts: async () => normalizeRadioOpts(st.radio),
   recSetRadioOpts: async (o: any) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5] }
     st.radio = normalizeRadioOpts(st.radio)
     for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
     if (o?.simMode === 'legacy' || o?.simMode === 'relative') st.radio.simMode = o.simMode

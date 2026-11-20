@@ -272,4 +272,74 @@ public final class AudioCore {
         public int count() { return outN; }
         public long inputSamples() { return inTotal; }
     }
+
+    /* ------------------------ פרופיל הרמוני (רבעי טונים) ------------------------
+     * תרגום מדויק של harmonyProfile ב-core.ts: 24 תאים לאוקטבה, חלונות 4096 בתוך אותם קטעים, נרמול לכל חלון,
+     * ממוצע, הפחתת ממוצע ונרמול. חובה לשמור זהה ל-core.ts.
+     */
+    public static final int HARM_DIMS = 24;
+    private static final int HN = 4096, HHOP = 2048;
+    private static double[] hWin, hCos, hSin, hFr;
+    private static int[] hRev, hB0, hB1;
+    private static int hK0, hK1;
+
+    private static synchronized void harmonyTables() {
+        if (hWin != null) return;
+        double[] win = new double[HN], cos = new double[HN / 2], sin = new double[HN / 2];
+        int[] rev = new int[HN];
+        for (int i = 0; i < HN; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (HN - 1));
+        for (int i = 0; i < HN / 2; i++) { cos[i] = Math.cos((2 * Math.PI * i) / HN); sin[i] = -Math.sin((2 * Math.PI * i) / HN); }
+        int bits = Integer.numberOfTrailingZeros(HN);
+        for (int i = 0; i < HN; i++) { int r = 0; for (int b = 0; b < bits; b++) if ((i & (1 << b)) != 0) r |= 1 << (bits - 1 - b); rev[i] = r; }
+        int k0 = (int) Math.ceil((200.0 * HN) / SAMPLE_RATE), k1 = (int) Math.floor((4000.0 * HN) / SAMPLE_RATE);
+        int[] b0 = new int[k1 + 1], b1 = new int[k1 + 1];
+        double[] fr = new double[k1 + 1];
+        for (int k = k0; k <= k1; k++) {
+            double f = ((double) k * SAMPLE_RATE) / HN;
+            double p = (24 * (Math.log(f / 440) / Math.log(2))) % 24;
+            if (p < 0) p += 24;
+            int lo = (int) Math.floor(p);
+            b0[k] = lo % 24; b1[k] = (lo + 1) % 24; fr[k] = p - lo;
+        }
+        hCos = cos; hSin = sin; hRev = rev; hB0 = b0; hB1 = b1; hFr = fr; hK0 = k0; hK1 = k1;
+        hWin = win;
+    }
+
+    /** null אם אין מספיק צליל */
+    public static float[] harmonyProfile(float[] samples, int n, int[] starts) {
+        harmonyTables();
+        double[] re = new double[HN], im = new double[HN], acc = new double[24], v = new double[24];
+        int frames = 0;
+        for (int s : starts) {
+            int a = Math.max(0, s * HOP - FRAME / 2), b = Math.min(n, (s + PATCH) * HOP);
+            for (int t = a; t + HN <= b; t += HHOP) {
+                for (int i = 0; i < HN; i++) { int r = hRev[i]; re[r] = samples[t + i] * hWin[i]; im[r] = 0; }
+                for (int size = 2; size <= HN; size <<= 1) {
+                    int half = size >> 1, stride = HN / size;
+                    for (int st = 0; st < HN; st += size) for (int k = 0; k < half; k++) {
+                        double c = hCos[k * stride], sn = hSin[k * stride];
+                        int x = st + k, y = x + half;
+                        double tr = re[y] * c - im[y] * sn, ti = re[y] * sn + im[y] * c;
+                        re[y] = re[x] - tr; im[y] = im[x] - ti; re[x] += tr; im[x] += ti;
+                    }
+                }
+                java.util.Arrays.fill(v, 0);
+                for (int k = hK0; k <= hK1; k++) { double m = Math.sqrt(re[k] * re[k] + im[k] * im[k]); v[hB0[k]] += m * (1 - hFr[k]); v[hB1[k]] += m * hFr[k]; }
+                double sum = 0;
+                for (int i = 0; i < 24; i++) sum += v[i];
+                if (sum > 1e-6) { for (int i = 0; i < 24; i++) acc[i] += v[i] / sum; frames++; }
+            }
+        }
+        if (frames == 0) return null;
+        float[] out = new float[24];
+        double mean = 0;
+        for (int i = 0; i < 24; i++) mean += acc[i] / frames;
+        mean /= 24;
+        double nrm = 0;
+        for (int i = 0; i < 24; i++) { double x = acc[i] / frames - mean; out[i] = (float) x; nrm += x * x; }
+        nrm = Math.sqrt(nrm);
+        if (nrm < 1e-9) return null;
+        for (int i = 0; i < 24; i++) out[i] = (float) (out[i] / nrm);
+        return out;
+    }
 }

@@ -180,3 +180,68 @@ export function f16ToF32(h: number): number {
   if (e === 31) return m ? NaN : s * Infinity
   return s * (1 + m / 1024) * 2 ** (e - 15)
 }
+
+/* ------------------------ פרופיל הרמוני (רבעי טונים) ------------------------
+ * 24 תאים לאוקטבה (כל תא = רבע טון), מחושב מאותם 40 קטעים של הניתוח, בחלונות של 4096 דגימות (256ms, הפרדה של ~4Hz).
+ * כל חלון מנורמל לסכום 1 (כך ששירים חזקים לא שולטים), ממוצע על כל החלונות, ואז הפחתת הממוצע ונרמול.
+ * הדמיון בין שני שירים: ההתאמה הטובה ביותר מבין 24 ההזזות, כלומר לא תלוי בסולם (טוניקה) אלא בסוג הסולם/המקאם,
+ * כולל רבעי הטונים של המוזיקה המזרחית. מימוש זהה בטלפון: AudioCore.harmonyProfile (חובה לשמור על זהות).
+ */
+export const HARM_DIMS = 24
+export const HARMONY_VERSION = 1
+const HN = 4096, HHOP = 2048, HFMIN = 200, HFMAX = 4000
+let harmTables: { win: Float64Array; cos: Float64Array; sin: Float64Array; rev: Uint32Array; k0: number; k1: number; b0: Int32Array; b1: Int32Array; fr: Float64Array } | null = null
+function harmonyTables() {
+  if (harmTables) return harmTables
+  const win = new Float64Array(HN), cos = new Float64Array(HN / 2), sin = new Float64Array(HN / 2), rev = new Uint32Array(HN)
+  for (let i = 0; i < HN; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (HN - 1))
+  for (let i = 0; i < HN / 2; i++) { cos[i] = Math.cos((2 * Math.PI * i) / HN); sin[i] = -Math.sin((2 * Math.PI * i) / HN) }
+  const bits = Math.log2(HN)
+  for (let i = 0; i < HN; i++) { let r = 0; for (let b = 0; b < bits; b++) if (i & (1 << b)) r |= 1 << (bits - 1 - b); rev[i] = r }
+  const k0 = Math.ceil((HFMIN * HN) / SAMPLE_RATE), k1 = Math.floor((HFMAX * HN) / SAMPLE_RATE)
+  const b0 = new Int32Array(k1 + 1), b1 = new Int32Array(k1 + 1), fr = new Float64Array(k1 + 1)
+  for (let k = k0; k <= k1; k++) {
+    const f = (k * SAMPLE_RATE) / HN
+    let p = (24 * Math.log2(f / 440)) % 24; if (p < 0) p += 24
+    const lo = Math.floor(p)
+    b0[k] = lo % 24; b1[k] = (lo + 1) % 24; fr[k] = p - lo
+  }
+  return (harmTables = { win, cos, sin, rev, k0, k1, b0, b1, fr })
+}
+/** פרופיל הרמוני מהקטעים של הניתוח (starts = מיקומי הקטעים בפריימים). null אם אין מספיק צליל */
+export function harmonyProfile(samples: Float32Array, starts: number[]): Float32Array | null {
+  const T = harmonyTables(), n = samples.length
+  const re = new Float64Array(HN), im = new Float64Array(HN), acc = new Float64Array(24), v = new Float64Array(24)
+  let frames = 0
+  for (const s of starts) {
+    const a = Math.max(0, s * HOP - FRAME / 2), b = Math.min(n, (s + PATCH) * HOP)
+    for (let t = a; t + HN <= b; t += HHOP) {
+      for (let i = 0; i < HN; i++) { const r = T.rev[i]; re[r] = samples[t + i] * T.win[i]; im[r] = 0 }
+      for (let size = 2; size <= HN; size <<= 1) {
+        const half = size >> 1, stride = HN / size
+        for (let st = 0; st < HN; st += size) for (let k = 0; k < half; k++) {
+          const c = T.cos[k * stride], sn = T.sin[k * stride], x = st + k, y = x + half
+          const tr = re[y] * c - im[y] * sn, ti = re[y] * sn + im[y] * c
+          re[y] = re[x] - tr; im[y] = im[x] - ti; re[x] += tr; im[x] += ti
+        }
+      }
+      v.fill(0)
+      for (let k = T.k0; k <= T.k1; k++) { const m = Math.sqrt(re[k] * re[k] + im[k] * im[k]); v[T.b0[k]] += m * (1 - T.fr[k]); v[T.b1[k]] += m * T.fr[k] }
+      let sum = 0; for (let i = 0; i < 24; i++) sum += v[i]
+      if (sum > 1e-6) { for (let i = 0; i < 24; i++) acc[i] += v[i] / sum; frames++ }
+    }
+  }
+  if (!frames) return null
+  const out = new Float32Array(24)
+  let mean = 0; for (let i = 0; i < 24; i++) mean += acc[i] / frames; mean /= 24
+  let nrm = 0; for (let i = 0; i < 24; i++) { const x = acc[i] / frames - mean; out[i] = x; nrm += x * x }
+  nrm = Math.sqrt(nrm); if (nrm < 1e-9) return null
+  for (let i = 0; i < 24; i++) out[i] /= nrm
+  return out
+}
+/** דמיון הרמוני: ההתאמה הטובה ביותר מבין 24 ההזזות (בין -1 ל-1) */
+export function harmonySim(a: Float32Array, ao: number, b: Float32Array, bo: number): number {
+  let best = -Infinity
+  for (let r = 0; r < 24; r++) { let s = 0; for (let i = 0; i < 24; i++) s += a[ao + i] * b[bo + ((i + r) % 24)]; if (s > best) best = s }
+  return best
+}

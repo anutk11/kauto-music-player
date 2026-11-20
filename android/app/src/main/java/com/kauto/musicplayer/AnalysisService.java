@@ -195,6 +195,8 @@ public class AnalysisService extends Service {
             if (starts.length == 0) { r.put("status", "skipped_short"); return r; }
             float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
             for (int i = 0; i < starts.length; i++) AudioCore.buildPatch(d.samples, d.n, starts[i], mel, melBuf, i * AudioCore.PATCH * AudioCore.BANDS);
+            // פרופיל הרמוני (רבעי טונים) מאותם קטעים, זהה ל-core.ts
+            try { float[] h = AudioCore.harmonyProfile(d.samples, d.n, starts); if (h != null) r.put("harm", b64(h)); } catch (Throwable ignored) { }
             d = null; // משחררים את השמע לפני הרצת המודל
             float[][] out = embed(env, session, melBuf, starts.length);
             r.put("status", "done");

@@ -467,6 +467,13 @@ export default function App() {
   const refreshStyles = async () => setStyleGroups(await (window as any).electronAPI.recGetStyles());
   useEffect(() => { if (styleFor) { setStyleInput(''); refreshStyles(); } }, [styleFor]);
   const setStyle = async (name: string | null) => { if (!styleFor) return; setStyleGroups(await (window as any).electronAPI.recSetArtistStyle(styleFor.id, name)); setStyleInput(''); };
+  // סימון סגנונות מהיר: כל האמנים ברשימה אחת, הלא מסומנים קודם (לפי מספר שירים), לחיצה על קבוצה משייכת
+  const [quickTag, setQuickTag] = useState(false);
+  const [qtQuery, setQtQuery] = useState('');
+  const [qtNew, setQtNew] = useState('');
+  const [qtExtra, setQtExtra] = useState<string[]>([]);
+  useEffect(() => { if (quickTag) { refreshStyles(); setQtQuery(''); } }, [quickTag]);
+  const tagArtist = async (artistId: number, name: string | null) => setStyleGroups(await (window as any).electronAPI.recSetArtistStyle(artistId, name));
   const [mergeQuery, setMergeQuery] = useState('');
   const [artistDis, setArtistDis] = useState(false);
   useEffect(() => {
@@ -496,7 +503,7 @@ export default function App() {
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
   const [smartOpen, setSmartOpen] = useState(false);
-  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number; simMode?: "relative" | "legacy"; minZ?: number; tasteWeight?: number; skipPenalty?: number } | null>(null);
+  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number; simMode?: "relative" | "legacy"; minZ?: number; tasteWeight?: number; skipPenalty?: number; harmonyWeight?: number } | null>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recGetRadioOpts().then(setSmartOpts).catch(() => {}); }, [smartOpen]);
   const [smartStats, setSmartStats] = useState<any>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recRadioStats?.().then(setSmartStats).catch(() => {}); }, [smartOpen, smartOpts?.simMode, smartOpts?.minZ, smartOpts?.actWeight]);
@@ -1454,6 +1461,9 @@ export default function App() {
                   </button>
                 )}
                 <div className="border-t border-white/10 my-1" />
+                <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setQuickTag(true); }}>
+                  <Sparkles size={16} className="text-[#b3b3b3]" /> סימון סגנונות לאמנים
+                </button>
                 <div className="flex items-center justify-between gap-2 px-3 py-2.5">
                   <span>גודל אמנים</span>
                   <div className="flex gap-1">
@@ -2000,6 +2010,44 @@ export default function App() {
         </FloatingMenu>
       )}
 
+      {quickTag && (() => {
+        const groupOf = new Map<number, string>(); for (const g of styleGroups) for (const a of g.artists) groupOf.set(a.id, g.name);
+        const names = [...new Set([...styleGroups.map((g) => g.name), ...qtExtra])];
+        const ql = qtQuery.trim().toLowerCase();
+        const list = artists.filter((a) => !ql || a.name.toLowerCase().includes(ql)).slice().sort((x, y) => (groupOf.has(x.id) ? 1 : 0) - (groupOf.has(y.id) ? 1 : 0) || (y.track_count || 0) - (x.track_count || 0)).slice(0, 300);
+        const tagged = groupOf.size;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" onClick={() => setQuickTag(false)}>
+            <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[520px] max-h-[90vh] flex flex-col p-4 sm:p-6 shadow-2xl">
+              <div className="font-black text-xl mb-1">סימון סגנונות לאמנים</div>
+              <div className="text-sm text-[#b3b3b3] mb-3">התור החכם לא עובר בין קבוצות. מספיקים 10-15 אמנים לקבוצה (למשל "מזרחי", "שקט"), והשאר משויכים לבד לפי הצליל. מסומנים: {tagged}</div>
+              <div className="flex gap-2 mb-3">
+                <input value={qtNew} onChange={(e) => setQtNew(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && qtNew.trim()) { setQtExtra((x) => [...x, qtNew.trim()]); setQtNew(''); } }} placeholder="קבוצה חדשה…" className="flex-1 min-w-0 bg-[#3a3a3a] rounded-full px-4 py-1.5 text-sm outline-none select-text" />
+                <button disabled={!qtNew.trim()} onClick={() => { setQtExtra((x) => [...x, qtNew.trim()]); setQtNew(''); }} className="bg-white text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-40">הוסף</button>
+              </div>
+              <input value={qtQuery} onChange={(e) => setQtQuery(e.target.value)} placeholder="חיפוש אמן…" className="bg-[#3a3a3a] rounded-full px-4 py-1.5 text-sm outline-none mb-3 select-text" />
+              {!names.length && <div className="text-sm text-[#b3b3b3] mb-2">הוסף קבוצה ראשונה כדי להתחיל</div>}
+              <div className="overflow-y-auto -mx-2 px-2 flex-1">
+                {list.map((a) => {
+                  const cur = groupOf.get(a.id);
+                  return (
+                    <div key={a.id} className="py-2 border-b border-white/5">
+                      <div className="text-sm truncate">{a.name} <span className="text-xs text-[#7f7f7f]">{a.track_count} שירים</span></div>
+                      <div className="flex flex-wrap gap-1 mt-1">
+                        {names.map((g) => (
+                          <button key={g} onClick={() => tagArtist(a.id, cur === g ? null : g)} className={`px-2.5 py-0.5 rounded-full text-xs transition ${cur === g ? 'bg-[#1ed760] text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{g}</button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <button onClick={() => setQuickTag(false)} className="mt-4 self-start bg-white text-black font-bold px-6 py-2 rounded-full">סגור</button>
+            </div>
+          </div>
+        );
+      })()}
+
       {styleFor && (() => {
         const mine = styleGroups.find((g) => g.artists.some((a) => a.id === styleFor.id))?.name ?? null;
         return (
@@ -2124,6 +2172,13 @@ export default function App() {
                     <div className="flex justify-between mb-1"><span>טעם אישי</span><b dir="ltr">{(smartOpts.tasteWeight ?? 0.6).toFixed(1)}</b></div>
                     <input type="range" min={0} max={1.5} step={0.1} value={smartOpts.tasteWeight ?? 0.6} onChange={(e) => saveSmart({ tasteWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
                     <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים שקרובים למה שאהבת ורחוקים ממה שסימנת "פחות אהוב" (מ-5 סימונים). דילוג מהיר על שיר שהוצע מוריד אותו קצת. 0 = כבוי</div>
+                  </label>
+                )}
+                {(smartOpts.simMode ?? 'relative') === 'relative' && (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>התאמה הרמונית</span><b dir="ltr">{(smartOpts.harmonyWeight ?? 0.35).toFixed(2)}</b></div>
+                    <input type="range" min={0} max={1.2} step={0.05} value={smartOpts.harmonyWeight ?? 0.35} onChange={(e) => saveSmart({ harmonyWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים עם סוג סולם/מקאם דומה (כולל רבעי טונים של מוזיקה מזרחית), בלי קשר לטוניקה. 0 = כבוי</div>
                   </label>
                 )}
                 <label className="block">

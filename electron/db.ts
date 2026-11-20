@@ -103,6 +103,13 @@ export function setupDB() {
       id INTEGER NOT NULL,
       PRIMARY KEY (kind, id)
     );
+    CREATE TABLE IF NOT EXISTS track_harmony (  -- פרופיל הרמוני (24 רבעי טון) לכל שיר, בנפרד מהווקטור כדי שהוספתו לא תפסול ניתוחים קיימים
+      track_id INTEGER PRIMARY KEY,
+      version INTEGER NOT NULL,
+      profile BLOB
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_harmony AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_harmony WHERE track_id = OLD.id; END;
     CREATE TABLE IF NOT EXISTS rec_skips (  -- דילוג מהיר על שיר שהתור החכם הציע (אות שלילי חלש)
       track_id INTEGER NOT NULL,
       ts INTEGER NOT NULL

@@ -10,10 +10,10 @@ import { fingerprintFile } from './fingerprint'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
 import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
-import { buildRadioAdaptive, assignGroups, normalizeRadioOpts, thresholdsFor, personalize, DUP, type RadioOpts } from './radio'
+import { buildRadioAdaptive, assignGroups, normalizeRadioOpts, thresholdsFor, personalize, harmonize, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
 import { kmeansSpherical, chooseK, clusterPenalty } from './cluster'
-import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS } from './core'
+import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS, HARM_DIMS, HARMONY_VERSION } from './core'
 
 type Progress = {
   running: boolean; done: number; skipped: number; errors: number; total: number
@@ -59,7 +59,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
   /* ----------------- שכנים (בדיקת איכות במעבדה) ----------------- */
   // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
-  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null } | null = null
+  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null; harm: Float32Array; hasHarm: Uint8Array } | null = null
   let labels: string[] | null = null
   let combined: { key: string; ix: any; space: SimSpace; stats: { mean: number; std: number }; legacyStd: number; center: Float32Array | null; kc: number } | null = null
   // בזמן סריקה לא טוענים מחדש את כל הווקטורים אחרי כל שיר (זה חוסם את התהליך הראשי בכל מעבר שיר):
@@ -79,7 +79,13 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     })
     const acMean = actsMean(rawAct, n, hasAct)
     const ac = prepareActsWith(rawAct, n, hasAct, acMean)
-    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean })
+    // פרופילים הרמוניים (טבלה נפרדת; שירים שעוד לא הושלמו - בלי)
+    const harm = new Float32Array(n * HARM_DIMS), hasHarm = new Uint8Array(n), pos = new Map<number, number>(ids.map((id, i) => [id, i]))
+    for (const h of db.prepare('SELECT track_id, profile FROM track_harmony WHERE version = ? AND profile IS NOT NULL').all(HARMONY_VERSION) as any[]) {
+      const i = pos.get(h.track_id); if (i === undefined || h.profile.byteLength !== HARM_DIMS * 4) continue
+      harm.set(bytesToF32(new Uint8Array(h.profile.buffer, h.profile.byteOffset, h.profile.byteLength)), i * HARM_DIMS); hasHarm[i] = 1
+    }
+    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean, harm, hasHarm })
   }
   /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
   /** מרחב הדמיון: במצב יחסי הווקטור ממורכז (ממוצע הספרייה מופחת) והכיול מחושב מחדש. stats = דמיון של זוג אקראי, לספים יחסיים */
@@ -226,6 +232,12 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       // ההגדרות שהמחשב משתמש בהן בפועל (כולל משקל הסגנונות שנלמד ממשוב), כדי שהתור בטלפון יתנהג אותו דבר
       radio: { ...getRadioOpts(), actWeight: getActWeight() }, weights: getWeights(),
       // מרחב הדמיון של המחשב (מרכז, כיול, פיזור), כדי שהטלפון ישתמש בדיוק באותם ערכים
+      harmony: (() => {
+        if (!ixa.hasHarm.some((x) => x)) return null
+        const hb = Buffer.alloc(rows.length * HARM_DIMS * 2), has: number[] = []
+        rows.forEach((r, ri) => { const i = posA.get(r.track_id); const ok = i !== undefined && ixa.hasHarm[i] === 1; has.push(ok ? 1 : 0); if (ok) hb.set(f32ToF16Bytes(ixa.harm.subarray(i! * HARM_DIMS, (i! + 1) * HARM_DIMS)), ri * HARM_DIMS * 2) })
+        return { dims: HARM_DIMS, version: HARMONY_VERSION, dtype: 'f16', b64: hb.toString('base64'), has: Buffer.from(Uint8Array.from(has)).toString('base64') }
+      })(),
       space: (() => { const c = simCtx(); return c.center ? { center: Array.from(c.center, (v) => Math.round(v * 1e7) / 1e7), kc: c.kc, mean: c.stats.mean, std: c.stats.std, legacyStd: c.legacyStd } : null })(),
     }
     await fs.promises.mkdir(dir, { recursive: true })
@@ -237,7 +249,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   /* ----------------- תור חכם ----------------- */
-  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty']
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight']
   const getRadioOpts = (): RadioOpts => {
     const o: any = {}
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
@@ -245,7 +257,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     return normalizeRadioOpts(o)
   }
   const setRadioOpts = (p: Partial<RadioOpts>) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5] }
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
     if (p.simMode === 'legacy' || p.simMode === 'relative') setSetting('radio_simMode', p.simMode)
     return getRadioOpts()
@@ -431,6 +443,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       const skipCnt = new Map<number, number>()
       for (const r of db.prepare('SELECT track_id, COUNT(*) n FROM rec_skips GROUP BY track_id').all() as any[]) skipCnt.set(r.track_id, r.n)
       taste = personalize(cands, space, likeIdx, disIdx, (i) => skipCnt.get(ix.ids[i]) || 0, opts, th.unit).taste
+      harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
     }
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
     const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax)
@@ -555,7 +568,13 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       patches=excluded.patches, duration_sec=excluded.duration_sec, decode_ms=excluded.decode_ms, infer_ms=excluded.infer_ms, fingerprint=excluded.fingerprint,
       exclude_radio=excluded.exclude_radio, error=excluded.error, analyzed_at=excluded.analyzed_at`)
 
+  const upsertHarm = db.prepare('INSERT INTO track_harmony (track_id, version, profile) VALUES (?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET version = excluded.version, profile = excluded.profile')
+  function saveHarmony(trackId: number, h: Float32Array | null | undefined) {
+    upsertHarm.run(trackId, HARMONY_VERSION, h && h.length === HARM_DIMS ? Buffer.from(f32ToBytes(h)) : null)
+  }
   function save(t: any, r: any) {
+    if (r.status === 'harmony') { saveHarmony(t.id, r.harmony); return } // השלמה הרמונית לשיר שכבר נותח
+    if (r.harmony !== undefined) saveHarmony(t.id, r.harmony)
     const done = r.status === 'done'
     upsert.run({
       track_id: t.id, status: r.status, algo_version: ALGO_VERSION,
@@ -578,6 +597,15 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       LEFT JOIN track_analysis a ON a.track_id = t.id
       WHERE a.track_id IS NULL OR a.status = 'error' OR (a.status = 'done' AND a.algo_version != ?)
       ORDER BY RANDOM() ${limit > 0 ? 'LIMIT ' + Math.floor(limit) : ''}`).all(ALGO_VERSION)
+    // השלמה הרמונית: שירים שכבר נותחו (באותה גרסה) אבל בלי פרופיל הרמוני. רק פענוח, בלי המודל, ובסוף התור
+    const harmRows: any[] = limit > 0 ? [] : db.prepare(`
+      SELECT t.id, t.title, t.file_path, t.duration FROM tracks t
+      JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' AND a.algo_version = ?
+      LEFT JOIN track_harmony h ON h.track_id = t.id
+      WHERE h.track_id IS NULL OR h.version != ?
+      ORDER BY RANDOM()`).all(ALGO_VERSION, HARMONY_VERSION)
+    for (const r of harmRows) r.harmonyOnly = true
+    rows.push(...harmRows)
     if (!fs.existsSync(ffmpegBin())) {
       stats.message = 'ffmpeg.exe לא נמצא. הרץ בתיקיית הפרויקט: node node_modules\\ffmpeg-static\\install.js'
       emit(); return progress()
@@ -591,8 +619,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         const limitSec = maxSeconds()
         for (const t of rows) {
           if (stopRequested) break
-          stats.current = t.title; 
+          stats.current = (t.harmonyOnly ? 'השלמת הרמוניה: ' : '') + t.title
           let r: any
+          if (t.harmonyOnly) {
+            r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES, harmonyOnly: true })
+            if (r.status === 'error' && /ENOENT|EACCES|נעצר באמצע/.test(r.error || '')) { stats.message = 'הסריקה נעצרה: ' + r.error; break }
+            if (r.status === 'harmony') { save(t, r); stats.done++; invalidateIndex() } else { saveHarmony(t.id, null); stats.skipped++ } // שגיאה/ארוך: מסמנים כדי לא לנסות שוב בכל סריקה
+            emit(); continue
+          }
           if (isTooLong(t.duration, limitSec)) r = { status: 'skipped_long', durationSec: t.duration } // תגית אומרת שארוך: לא מפענחים בכלל
           else {
             // קובץ זהה (אותה טביעת אצבע) שכבר נותח, למשל עותק בתיקייה אחרת: מעתיקים את הניתוח במקום לפענח שוב
@@ -601,6 +635,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
             const same = fp && db.prepare("SELECT * FROM track_analysis WHERE fingerprint = ? AND status = 'done' AND algo_version = ? AND track_id != ? LIMIT 1").get(fp, ALGO_VERSION, t.id)
             if (same) {
               r = { status: 'done', vector: bytesToF32(new Uint8Array(same.vector.buffer, same.vector.byteOffset, same.vector.byteLength)), activations: bytesToF32(new Uint8Array(same.activations.buffer, same.activations.byteOffset, same.activations.byteLength)), patches: same.patches, durationSec: same.duration_sec, decodeMs: 0, inferMs: 0 }
+              const sh = db.prepare('SELECT profile FROM track_harmony WHERE track_id = ? AND version = ?').get(same.track_id, HARMONY_VERSION) as any
+              if (sh?.profile) r.harmony = bytesToF32(new Uint8Array(sh.profile.buffer, sh.profile.byteOffset, sh.profile.byteLength))
             } else {
               r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES })
             }
@@ -646,6 +682,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         fresh: db.prepare('SELECT COUNT(*) n FROM tracks t LEFT JOIN track_analysis a ON a.track_id = t.id WHERE a.track_id IS NULL').get().n,
         errors: c('error'),
         outdated: db.prepare("SELECT COUNT(*) n FROM track_analysis WHERE status = 'done' AND algo_version != ?").get(ALGO_VERSION).n,
+        // שירים שנותחו אבל עוד בלי פרופיל הרמוני: הסריקה הבאה משלימה אותם (רק פענוח, בלי המודל)
+        harmony: db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_harmony h ON h.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (h.track_id IS NULL OR h.version != ?)").get(ALGO_VERSION, HARMONY_VERSION).n,
       },
       autoScan: getSetting('auto_scan_new', '0') === '1',
       excludedFromRadio: db.prepare('SELECT COUNT(*) n FROM track_analysis WHERE exclude_radio = 1').get().n,

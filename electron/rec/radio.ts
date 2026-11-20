@@ -12,6 +12,7 @@
  */
 import { dot } from './core'
 import type { SimSpace } from './blend'
+import { harmonySim, HARM_DIMS } from './core'
 
 export const DUP = 0.995
 
@@ -29,13 +30,14 @@ export interface RadioOpts {
   minZ: number            // הסף במצב יחסי: כמה סטיות תקן מעל זוג אקראי (2 ≈ 2.3% הקרובים ביותר בספרייה)
   tasteWeight: number     // משקל הטעם האישי (קרוב למה שאהבת, רחוק ממה שלא), בסטיות תקן. 0 = כבוי
   skipPenalty: number     // קנס על שיר שדילגת עליו מהר כשהתור הציע אותו (לכל דילוג, עד 2), בסטיות תקן. 0 = כבוי
+  harmonyWeight: number   // משקל ההתאמה ההרמונית (סוג סולם/מקאם, כולל רבעי טונים), בסטיות תקן. 0 = כבוי
 }
-export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06, actWeight: 0.2, simMode: 'relative', minZ: 2, tasteWeight: 0.6, skipPenalty: 0.5 }
+export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06, actWeight: 0.2, simMode: 'relative', minZ: 2, tasteWeight: 0.6, skipPenalty: 0.5, harmonyWeight: 0.35 }
 /** הגדרות שמורות ישנות (בלי השדות החדשים) מקבלות את ברירות המחדל */
 export function normalizeRadioOpts(o: Partial<RadioOpts> | null | undefined): RadioOpts {
   const r = { ...RADIO_DEFAULTS, ...(o || {}) } as RadioOpts
   if (r.simMode !== 'legacy' && r.simMode !== 'relative') r.simMode = 'relative'
-  for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'recentWeight', 'topN', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty'] as const) if (!Number.isFinite(Number(r[k]))) (r as any)[k] = RADIO_DEFAULTS[k]
+  for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'recentWeight', 'topN', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight'] as const) if (!Number.isFinite(Number(r[k]))) (r as any)[k] = RADIO_DEFAULTS[k]
   return r
 }
 
@@ -55,6 +57,28 @@ export function thresholdsFor(opts: RadioOpts, stats: { mean: number; std: numbe
     unit: std,
     relative: true,
   }
+}
+
+/**
+ * התאמה הרמונית: דמיון סוג הסולם/המקאם (לא תלוי בטוניקה) בין שירי המקור לכל מועמד, מנורמל בין המועמדים,
+ * כפול harmonyWeight סטיות תקן (עד ±2). רק לשירים שיש להם פרופיל; אחרים לא מושפעים
+ */
+export function harmonize(cands: RadioCandidate[], seedIdx: number[], harm: Float32Array | null, hasHarm: Uint8Array | null, opts: RadioOpts, unit: number): boolean {
+  if (!harm || !hasHarm || opts.harmonyWeight <= 0) return false
+  const seeds = seedIdx.filter((i) => hasHarm[i])
+  if (!seeds.length) return false
+  const H = HARM_DIMS, vals: number[] = [], ks: number[] = []
+  cands.forEach((c, k) => {
+    if (!hasHarm[c.idx]) return
+    let s = 0; for (const si of seeds) s += harmonySim(harm, si * H, harm, c.idx * H)
+    vals.push(s / seeds.length); ks.push(k)
+  })
+  if (vals.length < 6) return false
+  let m = 0; for (const v of vals) m += v; m /= vals.length
+  let sd = 0; for (const v of vals) sd += (v - m) ** 2; sd = Math.sqrt(sd / vals.length)
+  if (sd < 1e-9) return false
+  ks.forEach((k, j) => { cands[k].score += Math.max(-2, Math.min(2, (vals[j] - m) / sd)) * opts.harmonyWeight * unit })
+  return true
 }
 
 /**
