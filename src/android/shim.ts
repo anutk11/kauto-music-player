@@ -20,7 +20,7 @@ interface MediaLibraryPlugin {
   pickFolder(): Promise<{ path?: string; uri?: string; cancelled?: boolean }>
   indexFolder(o: { uri: string; deleteNomedia?: boolean }): Promise<{ found: number; alreadyIndexed: number; requested: number; indexedNow: number; dirs: number; nomedia: number; nomediaDeleted: number; sampleMissing?: string }>
   fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
-  setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string }): Promise<void>
+  setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string; art?: string | null; duration?: number; position?: number }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
   addListener(name: 'analysis', cb: (e: NativeAnalysis) => void): Promise<unknown>
   // ניתוח בטלפון (AnalysisService)
@@ -32,6 +32,8 @@ interface MediaLibraryPlugin {
   setVolumeSkip(o: { on: boolean }): Promise<{ on: boolean }>
   getVolumeSkip(): Promise<{ on: boolean }>
   saveDownload(o: { name: string; text: string }): Promise<{ path: string }>
+  artistImages(o: { items: { key: string; name: string; paths: string[] }[] }): Promise<{ img: Record<string, string> }>
+  ensureImagePermission(): Promise<{ granted: boolean }>
   setAutoAnalyze(o: { on: boolean; tracks?: { id: number; key: string; path: string; title: string }[]; maxSeconds?: number; patches?: number }): Promise<{ on: boolean }>
 }
 interface NativeAnalysis { auto?: boolean; running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
@@ -40,7 +42,7 @@ const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || register
 
 /* --------------------------------- טיפוסים -------------------------------- */
 interface Track { id: number; title: string; artist_id: number; artist_name: string; album: string; file_path: string; duration: number; replay_gain: number | null; track_no: number | null; added_at: number }
-interface ArtistRow { id: number; name: string; image_path: null; image_source: null; track_count: number }
+interface ArtistRow { id: number; name: string; image_path: string | null; image_source: null; track_count: number }
 interface State {
   nextArtistId: number; artistIds: Record<string, number>
   names: Record<string, string>              // שם תצוגה שנקבע ידנית (שינוי שם/מיזוג), לפי מפתח אמן
@@ -65,6 +67,9 @@ interface State {
   pcAnalysis?: { maxSeconds: number; patches: number; actsMean: number[] | null } // מהייצוא של המחשב: אותם כללים בדיוק
   pcSpace?: { center: number[]; kc: number; mean: number; std: number; legacyStd: number } | null // מרחב הדמיון של המחשב (מרכז, כיול, פיזור)
   skips?: Record<number, number[]>          // דילוגים מהירים על שירים שהתור הציע (זמנים), 60 יום
+  artImg?: Record<string, string>           // תמונת אמן שנמצאה (לפי מפתח אמן): נתיב באחסון האפליקציה, "" = חיפשנו ואין
+  artImgPerm?: boolean                       // האם החיפוש נעשה עם הרשאה לתמונות (folder.jpg וכו'); undefined = עוד לא ביקשנו
+  showImg?: boolean                          // הצגת תמונות אמנים (ברירת מחדל: כן)
   markTs?: Record<string, number>           // זמן השינוי האחרון של כל סימון ("like:12", "dt:12", "da:3"), לסנכרון עם המחשב
 }
 const UNKNOWN = 'אמן לא ידוע'
@@ -123,7 +128,7 @@ function rebuild() {
   const counts = new Map<number, number>()
   for (const t of list) { t.artist_name = nameOf(t.artist_id); counts.set(t.artist_id, (counts.get(t.artist_id) || 0) + 1) }
   tracks = list; byId = new Map(list.map((t) => [t.id, t]))
-  artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: null, image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
+  artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: imgPathOf(id), image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
   dirIdx = null
   // פלייליסטים שהצביעו על אמן שמוזג: מעבירים ליעד
   const live = new Set(counts.keys())
@@ -136,7 +141,48 @@ async function scanDevice() {
   if (!perm.granted) return false
   raw = (await Native.scan()).tracks
   rebuild()
+  loadArtistImages().catch(() => {})
   return true
+}
+
+/* ----------------------------- תמונות אמנים ----------------------------- */
+// נאספות ברקע: תמונה בתיקיית השירים (בשם האמן, folder, cover...) או התמונה שבתוך קובץ השיר. נשמרות מוקטנות ונזכרות
+const imgPathOf = (id: number) => (st.showImg !== false && st.artImg?.[keyOfId.get(id) || ''] ? st.artImg![keyOfId.get(id)!] : null)
+const applyImages = () => { artists = artists.map((a) => ({ ...a, image_path: imgPathOf(a.id) })) }
+const emitArtists = () => window.dispatchEvent(new CustomEvent('kauto-artists', { detail: null }))
+let imgRunning = false
+async function loadArtistImages() {
+  if (imgRunning || st.showImg === false || !Native.artistImages) return
+  imgRunning = true
+  try {
+    if (st.artImgPerm === undefined && Native.ensureImagePermission) {
+      try { st.artImgPerm = (await Native.ensureImagePermission()).granted } catch { st.artImgPerm = false }
+      save()
+    }
+    const m = (st.artImg ||= {})
+    const pathsOf = new Map<number, string[]>()
+    for (const t of tracks) { const a = pathsOf.get(t.artist_id); if (!a) pathsOf.set(t.artist_id, [t.file_path]); else if (a.length < 4) a.push(t.file_path) }
+    const todo = artists.filter((a) => a.name !== UNKNOWN && m[keyOfId.get(a.id) || ''] === undefined).sort((x, y) => y.track_count - x.track_count)
+    let lastEmit = Date.now()
+    for (let i = 0; i < todo.length; i += 20) {
+      if ((st.showImg as boolean | undefined) === false) break
+      const items = todo.slice(i, i + 20).map((a) => ({ key: keyOfId.get(a.id)!, name: a.name, paths: pathsOf.get(a.id) || [] })).filter((x) => x.key)
+      const { img } = await Native.artistImages({ items })
+      for (const it of items) m[it.key] = img?.[it.key] ?? ''
+      applyImages(); save()
+      if (Date.now() - lastEmit > 1500 || i + 20 >= todo.length) { lastEmit = Date.now(); emitArtists() }
+    }
+  } catch { /* ננסה בפעם הבאה */ } finally { imgRunning = false }
+}
+async function setShowArtistImages(on: boolean) {
+  st.showImg = !!on
+  if (on && Native.ensureImagePermission) {
+    // הפעלה ידנית: מבקשים שוב הרשאה לתמונות; אם ניתנה עכשיו, מחפשים שוב אצל מי שלא נמצאה לו תמונה
+    try { const g = (await Native.ensureImagePermission()).granted; if (g && !st.artImgPerm) { for (const [k, v] of Object.entries(st.artImg || {})) if (!v) delete st.artImg![k] } st.artImgPerm = g } catch { /* ignore */ }
+  }
+  save(); applyImages(); emitArtists()
+  if (on) loadArtistImages().catch(() => {})
+  return st.showImg
 }
 
 /* --------------------------------- תיקיות --------------------------------- */
@@ -855,6 +901,7 @@ const api: Record<string, any> = {
   fetchMissingCovers: async () => ({ total: 0, found: 0 }), setCoversPaused: async () => {}, fetchArtistImage: async () => null, setArtistImage: async () => null,
 
   getArtists: async () => artists,
+  setShowArtistImages: async (on: boolean) => setShowArtistImages(on),
   getArtistTracks: async (id: number) => tracks.filter((t) => t.artist_id === id).sort(sortArtistTracks),
   getTracksByArtists: async (ids: number[]) => { const s = new Set(ids || []); return tracks.filter((t) => s.has(t.artist_id)) },
   getAllTracks: async () => shuffled(tracks).slice(0, 3000),
@@ -972,7 +1019,7 @@ export async function installAndroidApi() {
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
-    setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string) => Native.setPlaying({ on, playing, title, artist }).catch(() => {}),
+    setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string, extra?: { art?: string | null; duration?: number; position?: number }) => Native.setPlaying({ on, playing, title, artist, ...(extra || {}) }).catch(() => {}),
     setVolumeSkip: (on: boolean) => Native.setVolumeSkip({ on }).then((r) => r.on).catch(() => false),
     getVolumeSkip: () => Native.getVolumeSkip().then((r) => r.on).catch(() => false),
     minimize: () => CapApp.minimizeApp(),

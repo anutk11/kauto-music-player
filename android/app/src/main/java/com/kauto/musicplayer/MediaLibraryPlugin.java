@@ -51,7 +51,8 @@ import java.util.concurrent.TimeUnit;
     name = "MediaLibrary",
     permissions = {
         @Permission(alias = "audio", strings = { Manifest.permission.READ_MEDIA_AUDIO }),
-        @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE })
+        @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE }),
+        @Permission(alias = "images", strings = { Manifest.permission.READ_MEDIA_IMAGES })
     }
 )
 public class MediaLibraryPlugin extends Plugin {
@@ -229,6 +230,113 @@ public class MediaLibraryPlugin extends Plugin {
     @PluginMethod
     public void getVolumeSkip(PluginCall call) {
         JSObject r = new JSObject(); r.put("on", volumeSkip(getContext())); call.resolve(r);
+    }
+
+    /* ------------------- תמונות אמנים: מתמונה בתיקיית השירים או מהתמונה שבתוך הקובץ ------------------- */
+    // בתיקייה: קודם תמונה בשם האמן/artist, אחר כך folder/cover/front; אם אין - התמונה המוטמעת בשירים עצמם
+    private static final String[] FOLDER_NAMES = { "artist", "folder", "cover", "front", "albumart" };
+
+    /** הרשאה לתמונות (אנדרואיד 13+), כדי לקרוא folder.jpg וכדומה מתיקיות המוזיקה. בלי הרשאה: רק תמונות מוטמעות */
+    @PluginMethod
+    public void ensureImagePermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 33 || getPermissionState("images") == PermissionState.GRANTED) { JSObject r = new JSObject(); r.put("granted", true); call.resolve(r); return; }
+        requestPermissionForAlias("images", call, "imagePermCallback");
+    }
+
+    @PermissionCallback
+    private void imagePermCallback(PluginCall call) {
+        JSObject r = new JSObject(); r.put("granted", getPermissionState("images") == PermissionState.GRANTED); call.resolve(r);
+    }
+
+    /** items: [{key, name, paths}] -> img: {key: נתיב לתמונה מוקטנת באחסון האפליקציה, או "" אם לא נמצאה} */
+    @PluginMethod
+    public void artistImages(PluginCall call) {
+        final android.content.Context ctx = getContext();
+        new Thread(() -> {
+            JSObject img = new JSObject();
+            try {
+                JSONArray items = call.getData().getJSONArray("items");
+                File dir = new File(ctx.getFilesDir(), "artists");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject it = items.getJSONObject(i);
+                    String key = it.optString("key");
+                    JSONArray paths = it.optJSONArray("paths");
+                    String found = "";
+                    try { found = findArtistImage(dir, key, it.optString("name", ""), paths); } catch (Throwable ignored) { }
+                    img.put(key, found);
+                }
+            } catch (Exception ignored) { }
+            JSObject r = new JSObject(); r.put("img", img); call.resolve(r);
+        }).start();
+    }
+
+    private static String findArtistImage(File outDir, String key, String name, JSONArray paths) throws Exception {
+        if (paths == null || paths.length() == 0) return "";
+        MessageDigest md = MessageDigest.getInstance("SHA-1");
+        StringBuilder safe = new StringBuilder();
+        for (byte x : md.digest(key.getBytes(StandardCharsets.UTF_8))) { if (safe.length() >= 20) break; safe.append(String.format("%02x", x)); }
+        File out = new File(outDir, safe + ".jpg");
+        // 1. תמונה בתיקיית השירים (עד 3 תיקיות שונות)
+        java.util.LinkedHashSet<String> dirs = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < paths.length() && dirs.size() < 3; i++) { File p = new File(paths.getString(i)).getParentFile(); if (p != null) dirs.add(p.getAbsolutePath()); }
+        String nm = name.trim().toLowerCase();
+        for (String d : dirs) {
+            File[] files = new File(d).listFiles();
+            if (files == null) continue;
+            File best = null; int bestRank = 99;
+            for (File f : files) {
+                String fn = f.getName().toLowerCase();
+                int dot = fn.lastIndexOf('.');
+                if (dot <= 0) continue;
+                String ext = fn.substring(dot + 1), base = fn.substring(0, dot);
+                if (!ext.equals("jpg") && !ext.equals("jpeg") && !ext.equals("png") && !ext.equals("webp")) continue;
+                int rank = 99;
+                if (!nm.isEmpty() && base.equals(nm)) rank = 0;
+                else for (int k = 0; k < FOLDER_NAMES.length; k++) if (base.equals(FOLDER_NAMES[k]) || base.startsWith(FOLDER_NAMES[k] + "_") || base.startsWith(FOLDER_NAMES[k] + " ")) { rank = k + 1; break; }
+                if (rank < bestRank) { bestRank = rank; best = f; }
+            }
+            if (best != null) {
+                android.graphics.Bitmap b = decodeScaled(null, best.getAbsolutePath());
+                if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+            }
+        }
+        // 2. התמונה המוטמעת בקובץ השמע (כמו במחשב)
+        for (int i = 0; i < paths.length() && i < 4; i++) {
+            android.media.MediaMetadataRetriever mr = new android.media.MediaMetadataRetriever();
+            try {
+                mr.setDataSource(paths.getString(i));
+                byte[] pic = mr.getEmbeddedPicture();
+                if (pic != null && pic.length > 0) {
+                    android.graphics.Bitmap b = decodeScaled(pic, null);
+                    if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try { mr.release(); } catch (Exception ignored) { }
+            }
+        }
+        return "";
+    }
+
+    /** פענוח מוקטן (הצלע הקצרה כ-480 פיקסלים) */
+    private static android.graphics.Bitmap decodeScaled(byte[] data, String file) {
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        if (data != null) android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o); else android.graphics.BitmapFactory.decodeFile(file, o);
+        int minSide = Math.min(o.outWidth, o.outHeight);
+        if (minSide <= 0) return null;
+        int sample = 1; while (minSide / (sample * 2) >= 480) sample *= 2;
+        o = new android.graphics.BitmapFactory.Options();
+        o.inSampleSize = sample;
+        return data != null ? android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o) : android.graphics.BitmapFactory.decodeFile(file, o);
+    }
+
+    private static boolean saveJpeg(android.graphics.Bitmap b, File out) {
+        try (FileOutputStream os = new FileOutputStream(out)) { return b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, os); }
+        catch (Exception e) { return false; }
+        finally { b.recycle(); }
     }
 
     /* ------------------- שמירת קובץ טקסט בתיקיית ההורדות (סנכרון סימונים למחשב) ------------------- */
@@ -482,6 +590,11 @@ public class MediaLibraryPlugin extends Plugin {
                 i.putExtra("playing", Boolean.TRUE.equals(call.getBoolean("playing", true)));
                 i.putExtra("title", call.getString("title", "Kauto"));
                 i.putExtra("artist", call.getString("artist", ""));
+                String art = call.getString("art", null);
+                if (art != null && art.startsWith("/")) i.putExtra("art", art);
+                Double dur = call.getDouble("duration"), pos = call.getDouble("position");
+                if (dur != null && dur > 0) i.putExtra("duration", (long) (dur * 1000));
+                if (pos != null && pos >= 0) i.putExtra("position", (long) (pos * 1000));
                 if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i); else getContext().startService(i);
             } else {
                 getContext().stopService(i);

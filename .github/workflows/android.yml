@@ -18,6 +18,9 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - name: Install web dependencies (בלי הרכיבים של Electron)
         run: npm ci --ignore-scripts
+      - name: Type check (כמו npm run build במחשב; לא עוצר את בניית ה-APK)
+        continue-on-error: true
+        run: npx tsc --noEmit -p . 2>&1 | tee tsc.txt; echo "TSC_ERRORS=$(grep -c 'error TS' tsc.txt || true)"
       - name: Build web UI and sync Capacitor
         run: npm run android:sync
       - name: Build debug APK

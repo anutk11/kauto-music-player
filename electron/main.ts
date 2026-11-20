@@ -317,6 +317,7 @@ app.whenReady().then(() => {
 
   // מנוע ההמלצות (מעבדה): סריקה ברקע בתהליך נפרד
   const scanner = createScanner(db, (ch, data) => win?.webContents.send(ch, data))
+  setTimeout(() => scanner.warm(), 4000) // בניית אינדקס התור החכם ברקע, אחרי שהחלון עלה
   ipcMain.handle('rec-summary', () => scanner.summary())
   ipcMain.handle('rec-set-auto-scan', (_e, on: boolean) => scanner.setAutoScan(!!on))
   ipcMain.handle('rec-start', (_e, limit: number) => scanner.start(limit || 0))

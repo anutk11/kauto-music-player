@@ -108,13 +108,24 @@ const loadSetting = <T,>(key: string, def: T): T => {
 const saveSetting = (key: string, v: unknown) => { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* ignore */ } };
 
 /* ------------------------------- רכיבים ------------------------------- */
+// הצגת תמונות אמנים (הגדרה). משתנה ברמת המודול כדי שכל רכיבי התמונה יקראו אותו; App מרנדר מחדש כשהוא משתנה
+let SHOW_IMG = loadSetting('showArtistImages', true);
+const imgOf = (a?: Artist | null) => (SHOW_IMG && a?.image_path ? a.image_path : null);
+// בלי תמונה: האות הראשונה על רקע בצבע קבוע לפי השם (במקום ריבוע אפור זהה לכולם)
+const hueOf = (s: string) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h % 360; };
 function ArtistImg({ artist, className = '' }: { artist?: Artist | null; className?: string }) {
-  if (artist?.image_path) {
-    return <img src={mediaUrl(artist.image_path)} alt="" draggable={false} loading="lazy" decoding="async" className={`object-cover ${className}`} />;
-  }
-  return (
+  const p = imgOf(artist);
+  if (p) return <img src={mediaUrl(p)} alt="" draggable={false} loading="lazy" decoding="async" className={`object-cover ${className}`} />;
+  const name = (artist?.name || '').trim();
+  if (!name) return (
     <div className={`bg-[#282828] flex items-center justify-center text-[#7f7f7f] ${className}`}>
       <Music className="w-1/2 h-1/2" />
+    </div>
+  );
+  const h = hueOf(name);
+  return (
+    <div className={`flex items-center justify-center font-black select-none [container-type:size] ${className}`} style={{ background: `linear-gradient(135deg, hsl(${h} 32% 30%), hsl(${(h + 40) % 360} 28% 18%))`, color: `hsl(${h} 45% 80%)` }}>
+      <span style={{ fontSize: '42cqmin' }}>{[...name][0]}</span>
     </div>
   );
 }
@@ -214,6 +225,51 @@ function FloatingMenu({ x, y, className = 'w-56', children }: { x: number; y: nu
   );
 }
 
+// החלקות במגע (לא בעכבר): ימינה/שמאלה/למטה/למעלה, עם תזוזה שעוקבת אחרי האצבע. לחיצה אחרי החלקה לא נחשבת
+function useSwipe(o: { onLeft?: () => void; onRight?: () => void; onDown?: () => void; onUp?: () => void; axis?: 'x' | 'y' | 'both' }) {
+  const s = useRef<{ x: number; y: number; id: number; dx: number; dy: number; lock: '' | 'x' | 'y'; moved: boolean } | null>(null);
+  const [off, setOff] = useState({ x: 0, y: 0, active: false });
+  const ax = o.axis || 'both';
+  const reset = () => { s.current = null; setOff({ x: 0, y: 0, active: false }); };
+  const handlers = {
+    onPointerDown: (e: React.PointerEvent) => { if (e.pointerType === 'mouse') return; s.current = { x: e.clientX, y: e.clientY, id: e.pointerId, dx: 0, dy: 0, lock: '', moved: false }; },
+    onPointerMove: (e: React.PointerEvent) => {
+      const c = s.current; if (!c || c.id !== e.pointerId) return;
+      c.dx = e.clientX - c.x; c.dy = e.clientY - c.y;
+      if (!c.lock && Math.hypot(c.dx, c.dy) > 12) {
+        const l = Math.abs(c.dx) > Math.abs(c.dy) ? 'x' : 'y';
+        if ((l === 'x' && ax === 'y') || (l === 'y' && ax === 'x')) { s.current = null; return; }
+        c.lock = l; c.moved = true;
+        try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      }
+      if (c.lock) setOff({ x: c.lock === 'x' ? c.dx : 0, y: c.lock === 'y' ? (o.onDown && !o.onUp ? Math.max(0, c.dy) : c.dy) : 0, active: true });
+    },
+    onPointerUp: (e: React.PointerEvent) => {
+      const c = s.current; if (!c || c.id !== e.pointerId) return;
+      if (c.lock === 'x' && Math.abs(c.dx) > 60) (c.dx > 0 ? o.onRight : o.onLeft)?.();
+      else if (c.lock === 'y' && c.dy > 90) o.onDown?.();
+      else if (c.lock === 'y' && c.dy < -60) o.onUp?.();
+      const moved = c.moved; reset();
+      if (moved) { const stop = (ev: Event) => { ev.stopPropagation(); ev.preventDefault(); }; window.addEventListener('click', stop, { capture: true, once: true }); setTimeout(() => window.removeEventListener('click', stop, { capture: true }), 50); }
+    },
+    onPointerCancel: () => reset(),
+  };
+  const style: React.CSSProperties = { transform: off.x || off.y ? `translate(${off.x}px, ${off.y}px)` : undefined, transition: off.active ? 'none' : 'transform .2s ease', touchAction: ax === 'x' ? 'pan-y' : 'none' };
+  return { handlers, style, off };
+}
+
+// פס התקדמות דק לנגן המוקטן בטלפון
+function MiniProgress({ audioRef, duration }: { audioRef: React.RefObject<HTMLAudioElement | null>; duration: number }) {
+  const [t, setT] = useState(0);
+  useEffect(() => {
+    const a = audioRef.current; if (!a) return;
+    const upd = () => setT(a.currentTime), reset = () => setT(0);
+    a.addEventListener('timeupdate', upd); a.addEventListener('seeked', upd); a.addEventListener('loadstart', reset);
+    return () => { a.removeEventListener('timeupdate', upd); a.removeEventListener('seeked', upd); a.removeEventListener('loadstart', reset); };
+  }, [audioRef]);
+  return <div className="h-0.5 bg-white/15 rounded-full overflow-hidden" dir="ltr"><div className="h-full bg-white" style={{ width: `${duration ? Math.min(100, (100 * t) / duration) : 0}%` }} /></div>;
+}
+
 // זמן ההתקדמות מתעדכן ברכיב משלו: בלי זה כל עדכון נגן (4 בשנייה) צייר מחדש את כל האפליקציה
 function PlayerProgress({ audioRef, duration, onSeek }: { audioRef: React.RefObject<HTMLAudioElement | null>; duration: number; onSeek: (v: number) => void }) {
   const [t, setT] = useState(0);
@@ -233,7 +289,7 @@ function PlayerProgress({ audioRef, duration, onSeek }: { audioRef: React.RefObj
 }
 
 function PlaylistCover({ artists, className = '' }: { artists: Artist[]; className?: string }) {
-  const withImg = artists.filter((a) => a.image_path);
+  const withImg = artists.filter((a) => imgOf(a));
   if (withImg.length >= 4) {
     return (
       <div className={`grid grid-cols-2 grid-rows-2 overflow-hidden ${className}`}>
@@ -462,6 +518,11 @@ export default function App() {
 
   // מסך נגינה גדול והעברת שיר לאמן אחר
   const [showNow, setShowNow] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  // החלקות (בטלפון): נגן מוקטן ותמונה במסך הנגינה - ימינה = הבא, שמאלה = הקודם (כיוון הקריאה מימין לשמאל); למעלה פותח, למטה סוגר
+  const miniSwipe = useSwipe({ onRight: () => goNextRef.current(true), onLeft: () => goPrevRef.current(), onUp: () => setShowNow(true) });
+  const artSwipe = useSwipe({ onRight: () => goNextRef.current(true), onLeft: () => goPrevRef.current(), onDown: () => setShowNow(false) });
+  const nowSwipe = useSwipe({ onDown: () => setShowNow(false), axis: 'y' });
   const [nowColor, setNowColor] = useState('#3a3a3a');
   const [moveFor, setMoveFor] = useState<Track | null>(null);
   const [moveQuery, setMoveQuery] = useState('');
@@ -508,6 +569,10 @@ export default function App() {
   const [volumeSkip, setVolumeSkip] = useState(false);
   useEffect(() => { if (isAndroid) K?.getVolumeSkip?.().then((v: boolean) => setVolumeSkip(!!v)); }, []);
   const [autoplay, setAutoplay] = useState<boolean>(() => loadSetting('autoplay', true));
+  // מעבר רך בין שירים (שניות; 0 = כבוי): סוף השיר נחלש בזמן שהבא מתחזק
+  const [crossfade, setCrossfade] = useState<number>(() => loadSetting('crossfade', 0));
+  useEffect(() => saveSetting('crossfade', crossfade), [crossfade]);
+  const fadeMul = useRef(1);
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
   const [smartOpen, setSmartOpen] = useState(false);
@@ -547,6 +612,15 @@ export default function App() {
 
   /* ------------------------------ טעינה ראשונית ------------------------------ */
   const loadArtists = async () => setArtists(await api.getArtists());
+  const [showImg, setShowImgState] = useState<boolean>(SHOW_IMG);
+  const setShowImg = (on: boolean) => { SHOW_IMG = on; saveSetting('showArtistImages', on); setShowImgState(on); if (isAndroid) (api as any).setShowArtistImages?.(on); };
+  // בטלפון: תמונות האמנים נאספות ברקע מתיקיות השירים / מהתמונה שבקובץ, ומגיעות בהדרגה
+  useEffect(() => {
+    if (!isAndroid) return;
+    const on = () => { loadArtists(); };
+    window.addEventListener('kauto-artists', on);
+    return () => window.removeEventListener('kauto-artists', on);
+  }, []);
   const refreshDuplicates = async () => setDupGroups(await api.findDuplicateArtists('normal'));
   // "שהפרדתי": אמנים דומים שסימנתי בעבר כשונים, כדי למזג אותם בכמות אם התחרטתי
   const [dupMode, setDupMode] = useState<'normal' | 'separated'>('normal');
@@ -769,10 +843,21 @@ export default function App() {
   };
   // אנדרואיד: שירות רקע שומר על הנגינה כשהאפליקציה ברקע
   // השירות נשאר פעיל כל עוד יש שיר טעון (גם בהשהיה), כדי שכפתורי האוזניות ימשיכו להגיע אלינו
+  // מסך הנעילה וההתראה: תמונת האמן, משך ומיקום (המערכת ממשיכה לספור לבד מהמיקום האחרון)
+  const pushNativeRef = useRef(() => {});
+  pushNativeRef.current = () => {
+    if (!isAndroid) return;
+    const a = audioRef.current;
+    K.setPlaying(!!curTrack, isPlaying, curTrack?.title, curTrack?.artist_name, { art: imgOf(curArtist), duration: a && Number.isFinite(a.duration) ? a.duration : curTrack?.duration || 0, position: a ? a.currentTime : 0 });
+  };
+  useEffect(() => { pushNativeRef.current(); }, [isPlaying, curTrack?.id, showImg, curArtist?.image_path]);
   useEffect(() => {
     if (!isAndroid) return;
-    K.setPlaying(!!curTrack, isPlaying, curTrack?.title, curTrack?.artist_name);
-  }, [isPlaying, curTrack?.id]);
+    const a = audioRef.current; if (!a) return;
+    const h = () => pushNativeRef.current();
+    a.addEventListener('loadedmetadata', h); a.addEventListener('seeked', h);
+    return () => { a.removeEventListener('loadedmetadata', h); a.removeEventListener('seeked', h); };
+  }, []);
   // כפתורי מדיה מהאוזניות (AirPods וכו'), ממסך הנעילה ומהתראת המערכת
   const mediaRef = useRef<(a: string) => void>(() => {});
   mediaRef.current = (a) => {
@@ -780,6 +865,7 @@ export default function App() {
     else if (a === 'pause') { if (isPlaying) togglePlay(); }
     else if (a === 'next') goNext(true);
     else if (a === 'prev') goPrev();
+    else if (a.startsWith('seek:')) { const ms = Number(a.slice(5)); if (audioRef.current && Number.isFinite(ms)) audioRef.current.currentTime = ms / 1000; }
   };
   useEffect(() => {
     if (!isAndroid) return;
@@ -1064,6 +1150,20 @@ export default function App() {
     }
     // תור חכם: ממשיכים אוטומטית לפי דמיון לשירי המקור; אם הם לא נותחו, חוזרים לשירים מאותם אמנים
     if (autoplay && queue.length > 0) {
+      // הרחבה מוקדמת שעוד רצה (לקראת מעבר רך): מחכים לה; אם לא מצאה כלום, מנסים שוב עם הודעות
+      const pending = extendP.current;
+      let added = pending ? await pending : false;
+      if (!added) added = await extendQueue(false);
+      if (added) { setIdx(idx + 1); return; }
+    }
+    setIsPlaying(false);
+  };
+
+  /** מאריך את התור עם התור החכם. silent = הרחבה מוקדמת (לקראת מעבר רך): בלי הודעות. מחזיר האם נוספו שירים */
+  const extendP = useRef<Promise<boolean> | null>(null);
+  const extendQueue = (silent: boolean): Promise<boolean> => {
+    if (extendP.current) return extendP.current;
+    const p = (async () => {
       let more: Track[] = [], radioWhy = '', radioReason = '', nearest = false;
       try {
         // מקור: השירים שכבר נותחו מבין האחרונים בתור (שירים שלא נותחו מדולגים). ננעל אחרי הצלחה, כדי שהתור לא יסחף
@@ -1081,17 +1181,19 @@ export default function App() {
         // אין המשך מתאים לפי הדמיון: שירים מגוונים משירים שנותחו (אם יש ניתוח בספרייה), בלי האמנים האחרונים ובלי אמן השיר האחרון
         const artistIds = [...new Set(queue.slice(-30).map((q) => q.track.artist_id))];
         more = await api.getRadioTracks(artistIds, queue.map((q) => q.track.id), 20, { analyzedOnly: true, lastArtistId: queue[queue.length - 1]?.track.artist_id ?? null });
-        if (more.length) showToast(`אין המשך דומה מספיק${radioWhy ? ` (${radioWhy})` : ''}. מוסיף שירים מגוונים שנותחו`);
+        if (more.length && !silent) showToast(`אין המשך דומה מספיק${radioWhy ? ` (${radioWhy})` : ''}. מוסיף שירים מגוונים שנותחו`);
       }
       if (more.length) {
         setQueue((q) => [...q, ...more.map(mk)]);
-        setIdx(idx + 1);
-        if (!radioWhy) showToast(nearest ? 'אין המשך דומה מאוד: נוספו השירים הקרובים ביותר מאותו סגנון' : 'התור הורחב אוטומטית עם שירים נוספים');
-        return;
+        if (!radioWhy && !silent) showToast(nearest ? 'אין המשך דומה מאוד: נוספו השירים הקרובים ביותר מאותו סגנון' : 'התור הורחב אוטומטית עם שירים נוספים');
+        return true;
       }
-      showToast(`התור החכם לא מצא המשך${radioWhy ? `: ${radioWhy}` : ''}`);
-    }
-    setIsPlaying(false);
+      if (!silent) showToast(`התור החכם לא מצא המשך${radioWhy ? `: ${radioWhy}` : ''}`);
+      return false;
+    })().catch(() => false);
+    extendP.current = p;
+    p.finally(() => { if (extendP.current === p) extendP.current = null; });
+    return p;
   };
 
   const goPrev = () => {
@@ -1115,13 +1217,76 @@ export default function App() {
     setHistory((h) => [curItem.track, ...h.filter((t) => t.id !== curItem.track.id)].slice(0, 50));
   }, [curItem?.uid]);
 
-  // עוצמה + נרמול (ReplayGain)
+  // עוצמה + נרמול (ReplayGain). fadeMul = מכפיל זמני בזמן מעבר רך
+  const targetVolRef = useRef(() => 1);
+  targetVolRef.current = () => {
+    const gain = normalize && curTrack?.replay_gain != null ? Math.min(1, Math.pow(10, curTrack.replay_gain / 20)) : 1;
+    return muted ? 0 : Math.max(0, Math.min(1, volume * gain));
+  };
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
-    const gain = normalize && curTrack?.replay_gain != null ? Math.min(1, Math.pow(10, curTrack.replay_gain / 20)) : 1;
-    a.volume = muted ? 0 : Math.max(0, Math.min(1, volume * gain));
+    a.volume = targetVolRef.current() * fadeMul.current;
   }, [volume, muted, normalize, curItem?.uid]);
+
+  // מעבר רך: נגן "צל" ממשיך את סוף השיר הנוכחי ונחלש, והנגן הראשי עובר לשיר הבא ומתחזק. כך שאר הנגן נשאר עם נגן אחד
+  const xf = useRef<{ uid?: number; prefetched?: number; ghost?: HTMLAudioElement | null; timer?: number }>({});
+  const endFade = () => {
+    const x = xf.current;
+    if (x.timer) window.clearInterval(x.timer);
+    x.timer = undefined;
+    if (x.ghost) { try { x.ghost.pause(); x.ghost.removeAttribute('src'); x.ghost.load(); } catch { /* ignore */ } x.ghost = null; }
+    fadeMul.current = 1;
+    const a = audioRef.current; if (a) a.volume = targetVolRef.current();
+  };
+  const startCrossfade = (a: HTMLAudioElement, secs: number) => {
+    const g = new Audio();
+    g.preload = 'auto';
+    g.src = a.currentSrc || a.src;
+    const v0 = a.volume;
+    g.volume = v0;
+    xf.current.ghost = g;
+    const go = () => {
+      g.currentTime = a.currentTime;
+      g.play().then(() => {
+        if (xf.current.ghost !== g) return;
+        fadeMul.current = 0;
+        goNextRef.current(false);
+        const t0 = performance.now(), dur = Math.max(1, secs) * 1000;
+        xf.current.timer = window.setInterval(() => {
+          const k = Math.min(1, (performance.now() - t0) / dur);
+          // עקומת עוצמה שווה: הסכום נשמע אחיד לאורך המעבר
+          g.volume = Math.max(0, v0 * Math.cos((k * Math.PI) / 2));
+          fadeMul.current = Math.sin((k * Math.PI) / 2);
+          const m = audioRef.current; if (m) m.volume = targetVolRef.current() * fadeMul.current;
+          if (k >= 1 || g.ended) endFade();
+        }, 80);
+      }).catch(() => endFade());
+    };
+    if (g.readyState >= 1) go(); else g.addEventListener('loadedmetadata', go, { once: true });
+    g.addEventListener('error', () => endFade(), { once: true });
+  };
+  const xfTick = useRef(() => {});
+  xfTick.current = () => {
+    const a = audioRef.current, x = xf.current;
+    if (!a || !curItem || crossfade <= 0 || repeat === 'one' || a.paused) return;
+    const d = a.duration;
+    if (!Number.isFinite(d) || d < crossfade * 3 + 10) return;
+    const left = d - a.currentTime;
+    // התור החכם: מרחיבים מעט לפני הסוף, כדי שיהיה שיר הבא למעבר
+    if (left < crossfade + 15 && idx >= queue.length - 1 && autoplay && repeat === 'off' && x.prefetched !== curItem.uid) { x.prefetched = curItem.uid; void extendQueue(true); }
+    if (left > crossfade || x.uid === curItem.uid || x.ghost) return;
+    if (!(idx < queue.length - 1 || (repeat === 'all' && queue.length > 1))) return;
+    x.uid = curItem.uid;
+    startCrossfade(a, Math.min(crossfade, left));
+  };
+  useEffect(() => {
+    const a = audioRef.current; if (!a) return;
+    const h = () => xfTick.current();
+    const p = () => { if (xf.current.ghost) endFade(); }; // השהיה באמצע מעבר: מסיימים מיד
+    a.addEventListener('timeupdate', h); a.addEventListener('pause', p);
+    return () => { a.removeEventListener('timeupdate', h); a.removeEventListener('pause', p); };
+  }, []);
 
   // מקשי מדיה של מערכת ההפעלה
   useEffect(() => {
@@ -1132,18 +1297,18 @@ export default function App() {
           title: curTrack.title,
           artist: curArtist?.name || curTrack.artist_name || '',
           album: curTrack.album,
-          artwork: curArtist?.image_path ? [{ src: mediaUrl(curArtist.image_path), sizes: '512x512' }] : [],
+          artwork: imgOf(curArtist) ? [{ src: mediaUrl(imgOf(curArtist)!), sizes: '512x512' }] : [],
         })
       : null;
     ms.setActionHandler('play', () => togglePlayRef.current());
     ms.setActionHandler('pause', () => togglePlayRef.current());
     ms.setActionHandler('nexttrack', () => goNextRef.current(true));
     ms.setActionHandler('previoustrack', () => goPrevRef.current());
-  }, [curItem?.uid, curArtist?.image_path]);
+  }, [curItem?.uid, curArtist?.image_path, showImg]);
 
   // צבע רקע למסך הנגינה הגדול - ממוצע צבעי תמונת האמן
   useEffect(() => {
-    const p = curArtist?.image_path;
+    const p = imgOf(curArtist);
     if (!p) { setNowColor('#3a3a3a'); return; }
     let dead = false;
     const img = new Image();
@@ -1164,7 +1329,7 @@ export default function App() {
     img.onerror = () => { if (!dead) setNowColor('#3a3a3a'); };
     img.src = mediaUrl(p);
     return () => { dead = true; };
-  }, [curArtist?.image_path]);
+  }, [curArtist?.image_path, showImg]);
 
   // רווח = ניגון/השהיה
   useEffect(() => {
@@ -1285,13 +1450,9 @@ export default function App() {
 
       {/* ---------- שורת עליונה ---------- */}
       <header className="h-14 sm:h-16 flex items-center px-2 md:px-4 gap-1.5 sm:gap-2 md:gap-4 shrink-0">
-        <button onClick={() => setLibOpen(true)} title="הספרייה" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><Library size={20} /></button>
-        {/* בטלפון: חזרה ובית מופיעים בכל מסך שאינו הבית */}
-        {(view !== 'home' || showNow) && (
-          <button onClick={() => (showNow ? setShowNow(false) : returnTo.current ? goBack() : goTo('home'))} title="חזרה" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><ArrowRight size={20} /></button>
-        )}
+        {/* בטלפון: חזרה בכל מסך שאינו הבית (בית, חיפוש, ספרייה ותור נמצאים בסרגל התחתון) */}
         {view !== 'home' && (
-          <button onClick={() => goTo('home')} title="בית" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><Home size={20} /></button>
+          <button onClick={() => (returnTo.current ? goBack() : goTo('home'))} title="חזרה" className="md:hidden w-10 h-10 sm:w-12 sm:h-12 shrink-0 rounded-full bg-[#1f1f1f] flex items-center justify-center text-[#b3b3b3]"><ArrowRight size={20} /></button>
         )}
         <div className="hidden md:flex w-[300px] items-center gap-2 text-white font-black text-lg">
           <div className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center"><Music size={18} /></div>
@@ -1304,6 +1465,7 @@ export default function App() {
           <div className="relative w-full max-w-[480px] min-w-0">
             <Search size={20} className="absolute right-3 sm:right-4 top-1/2 -translate-y-1/2 text-[#b3b3b3] pointer-events-none" />
             <input
+              ref={searchRef}
               value={view === 'mix' ? mixQuery : searchQuery}
               onChange={(e) => { if (view === 'mix') { setMixQuery(e.target.value); mainRef.current?.scrollTo(0, 0); return; } setSearchQuery(e.target.value); if (view !== 'search') goTo('search'); }}
               onFocus={() => view !== 'search' && view !== 'mix' && goTo('search')}
@@ -1480,6 +1642,10 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+                <label className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-white/10 cursor-pointer" title={isAndroid ? 'מתמונה בתיקיית השירים (folder.jpg, cover.jpg, תמונה בשם האמן) או מהתמונה שבתוך קובץ השיר' : undefined}>
+                  <span>הצג תמונות אמנים</span>
+                  <input type="checkbox" checked={showImg} onChange={(e) => setShowImg(e.target.checked)} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                </label>
                 {isAndroid && (
                   <label className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-white/10 cursor-pointer" title="לחיצה ארוכה: עוצמה למעלה = השיר הבא, למטה = הקודם. כשהאפליקציה פתוחה על המסך">
                     <span>לחיצה ארוכה על עוצמה מעבירה שיר</span>
@@ -1494,6 +1660,14 @@ export default function App() {
                   <span>המשך אוטומטי כשהתור נגמר</span>
                   <input type="checkbox" checked={autoplay} onChange={(e) => setAutoplay(e.target.checked)} className="accent-[#1ed760] w-4 h-4" />
                 </label>
+                <div className="flex items-center justify-between gap-2 px-3 py-2.5" title="סוף השיר נחלש בזמן שהשיר הבא מתחזק">
+                  <span>מעבר רך בין שירים</span>
+                  <div className="flex gap-1">
+                    {[0, 3, 6, 10].map((v) => (
+                      <button key={v} onClick={() => setCrossfade(v)} className={`px-2 py-0.5 rounded-full text-xs transition ${crossfade === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 0 ? 'כבוי' : `${v} ש׳`}</button>
+                    ))}
+                  </div>
+                </div>
                 <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setSmartOpen(true); }}>
                   <Sparkles size={16} className="text-[#b3b3b3]" /> הגדרות תור חכם
                 </button>
@@ -1806,7 +1980,7 @@ export default function App() {
 
         {/* ---------- פאנל תור ---------- */}
         {showQueue && (
-          <aside className="fixed md:static inset-y-2 inset-x-2 z-40 md:inset-auto md:w-[340px] shrink-0 bg-[#121212] rounded-lg flex flex-col min-h-0">
+          <aside className="fixed md:static inset-y-2 inset-x-2 z-[45] md:inset-auto md:w-[340px] shrink-0 bg-[#121212] rounded-lg flex flex-col min-h-0">
             <div className="flex items-center justify-between px-4 pt-4 pb-2">
               <div className="flex gap-4 font-bold">
                 <button onClick={() => setQueueTab('queue')} className={`pb-1 border-b-2 ${queueTab === 'queue' ? 'text-white border-[#1ed760]' : 'text-[#b3b3b3] border-transparent hover:text-white'}`}>תור</button>
@@ -1905,19 +2079,43 @@ export default function App() {
 
         {/* ---------- תצוגת נגינה גדולה ---------- */}
         {showNow && curTrack && (
-          <div className="absolute inset-x-2 inset-y-0 rounded-lg overflow-hidden z-20 flex flex-col transition-colors duration-500" style={{ background: `linear-gradient(180deg, ${nowColor} 0%, #121212 88%)` }}>
-            <button onClick={() => setShowNow(false)} title="סגור" className="absolute top-4 right-4 w-10 h-10 rounded-full bg-black/40 hover:bg-black/60 flex items-center justify-center transition"><ChevronDown size={22} /></button>
-            <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-6 md:gap-8 p-4 md:p-8">
-              <div style={{ width: 'min(46vh, 80vw, 440px)', height: 'min(46vh, 80vw, 440px)' }}>
-                <ArtistImg artist={curArtist} className="w-full h-full rounded-xl shadow-[0_16px_64px_rgba(0,0,0,0.6)]" />
+          <div className="fixed inset-0 z-40 md:absolute md:inset-x-2 md:inset-y-0 md:z-20 md:rounded-lg overflow-hidden flex flex-col transition-colors duration-500 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:p-0" style={{ background: `linear-gradient(180deg, ${nowColor} 0%, #121212 88%)`, transition: nowSwipe.style.transition, transform: nowSwipe.off.y > 0 ? `translateY(${nowSwipe.off.y}px)` : undefined }}>
+            {/* פס עליון: החלקה למטה סוגרת */}
+            <div {...nowSwipe.handlers} className="shrink-0 h-14 md:h-0 flex items-center justify-center md:block" style={{ touchAction: 'none' }}>
+              <div className="md:hidden w-10 h-1 rounded-full bg-white/30" />
+            </div>
+            <button onClick={() => setShowNow(false)} title="סגור" className="absolute top-[max(0.75rem,env(safe-area-inset-top))] md:top-4 right-3 md:right-4 w-10 h-10 rounded-full bg-black/40 hover:bg-black/60 flex items-center justify-center transition"><ChevronDown size={22} /></button>
+            <div className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center gap-4 md:gap-8 px-4 pb-2 md:p-8">
+              <div {...artSwipe.handlers} className="w-[min(40vh,80vw,440px)] h-[min(40vh,80vw,440px)] md:w-[min(46vh,80vw,440px)] md:h-[min(46vh,80vw,440px)] shrink-0" style={{ ...artSwipe.style, opacity: 1 - Math.min(0.5, Math.abs(artSwipe.off.x) / 400) }}>
+                <ArtistImg artist={curArtist} className="w-full h-full rounded-xl shadow-[0_16px_64px_rgba(0,0,0,0.6)] pointer-events-none" />
               </div>
-              <div className="text-center max-w-[680px]">
-                <h2 className="text-2xl md:text-4xl font-black leading-tight break-words">{curTrack.title}</h2>
+              <div className="text-center max-w-[680px] w-full">
+                <h2 className="text-xl sm:text-2xl md:text-4xl font-black leading-tight break-words">{curTrack.title}</h2>
                 <button onClick={() => curArtist && openArtist(curArtist)} className="mt-2 text-lg text-white/80 hover:text-white hover:underline">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</button>
                 {curTrack.album && <div className="mt-1 text-sm text-white/50">{curTrack.album}</div>}
                 <div className="mt-4 flex items-center justify-center gap-3">
                   <button onClick={() => toggleLike(curTrack)} title="אהבתי" className={`w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center transition ${curLiked ? 'text-[#1ed760]' : 'text-white/80'}`}><Heart size={20} fill={curLiked ? 'currentColor' : 'none'} /></button>
                   <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center text-white/80 transition"><MoreVertical size={20} /></button>
+                  <button onClick={() => setShowQueue(true)} title="תור" className="md:hidden w-10 h-10 rounded-full bg-black/30 flex items-center justify-center text-white/80"><ListMusic size={20} /></button>
+                </div>
+                {/* בטלפון: כל הבקרות כאן (בנגן המוקטן יש רק נגן/השהה) */}
+                <div className="md:hidden mt-5 w-full max-w-[440px] mx-auto">
+                  <div className="w-full flex items-center gap-2 text-xs text-white/70" dir="ltr">
+                    <PlayerProgress audioRef={audioRef} duration={duration} onSeek={seek} />
+                    <span className="w-10">{formatTime(duration)}</span>
+                  </div>
+                  <div className="mt-3 flex items-center justify-between px-2" dir="ltr">
+                    <button onClick={toggleShuffle} title="ערבוב" className={`relative ${shuffle ? 'text-[#1ed760]' : 'text-white/70'}`}><Shuffle size={22} />{shuffle && <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#1ed760]" />}</button>
+                    <button onClick={goPrev} className="text-white"><SkipBack size={30} fill="currentColor" /></button>
+                    <button onClick={togglePlay} className="w-16 h-16 rounded-full bg-white text-black flex items-center justify-center active:scale-95 transition">
+                      {isPlaying ? <Pause size={28} fill="currentColor" /> : <Play size={28} fill="currentColor" className="ml-1" />}
+                    </button>
+                    <button onClick={() => goNext(true)} className="text-white"><SkipForward size={30} fill="currentColor" /></button>
+                    <button onClick={cycleRepeat} title="חזרה" className={`relative ${repeat !== 'off' ? 'text-[#1ed760]' : 'text-white/70'}`}>
+                      {repeat === 'one' ? <Repeat1 size={22} /> : <Repeat size={22} />}
+                      {repeat !== 'off' && <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#1ed760]" />}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2257,29 +2455,32 @@ export default function App() {
 
       {/* ---------- הודעה קצרה ---------- */}
       {toast && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-white text-black font-bold text-sm px-5 py-3 rounded-full shadow-2xl z-50">{toast}</div>
+        <div className="fixed bottom-36 md:bottom-28 left-1/2 -translate-x-1/2 max-w-[92vw] text-center bg-white text-black font-bold text-sm px-5 py-3 rounded-full shadow-2xl z-50">{toast}</div>
       )}
 
       {/* ---------- נגן תחתון ---------- */}
-      <footer className="md:h-[84px] px-3 md:px-4 py-2 md:py-0 flex flex-wrap md:flex-nowrap items-center justify-between shrink-0 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-        <div onContextMenu={(e) => curTrack && openMenuAt(e, curTrack, curItem?.uid)} className="w-full md:w-[30%] flex items-center gap-3 min-w-0">
+      <footer className={`${curTrack ? '' : 'hidden md:flex'} relative md:h-[84px] mx-2 md:mx-0 mt-1 md:mt-0 px-2 md:px-4 py-1.5 md:py-0 flex md:flex-nowrap items-center justify-between shrink-0 rounded-md md:rounded-none bg-[#2a2a2a] md:bg-transparent md:pb-[max(0px,env(safe-area-inset-bottom))]`}>
+        {curTrack && <div className="md:hidden absolute bottom-0 inset-x-2"><MiniProgress audioRef={audioRef} duration={duration} /></div>}
+        <div {...miniSwipe.handlers} style={miniSwipe.style} onContextMenu={(e) => curTrack && openMenuAt(e, curTrack, curItem?.uid)} className="w-full md:w-[30%] flex items-center gap-3 min-w-0">
           {curTrack ? (
             <>
-              <div onClick={() => setShowNow((v) => !v)} title="פתח תצוגה גדולה" className="cursor-pointer shrink-0"><ArtistImg artist={curArtist} className="w-14 h-14 rounded shadow-md" /></div>
-              <div className="min-w-0 flex-1 md:flex-none">
-                <div onClick={() => setShowNow((v) => !v)} className="text-sm font-medium truncate hover:underline cursor-pointer">{curTrack.title}</div>
-                <div onClick={() => curArtist && openArtist(curArtist)} className="text-xs text-[#b3b3b3] truncate hover:underline hover:text-white cursor-pointer">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</div>
+              <div onClick={() => setShowNow((v) => !v)} title="פתח תצוגה גדולה" className="cursor-pointer shrink-0"><ArtistImg artist={curArtist} className="w-11 h-11 md:w-14 md:h-14 rounded shadow-md" /></div>
+              <div onClick={() => isAndroid || window.innerWidth < 768 ? setShowNow(true) : undefined} className="min-w-0 flex-1 md:flex-none">
+                <div onClick={(e) => { if (window.innerWidth >= 768) { e.stopPropagation(); setShowNow((v) => !v); } }} className="text-sm font-medium truncate md:hover:underline cursor-pointer">{curTrack.title}</div>
+                <div onClick={(e) => { if (window.innerWidth >= 768) { e.stopPropagation(); if (curArtist) openArtist(curArtist); } }} className="text-xs text-[#b3b3b3] truncate md:hover:underline md:hover:text-white cursor-pointer">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</div>
               </div>
               <button onClick={() => toggleLike(curTrack)} title="אהבתי" className={`shrink-0 transition hover:scale-110 ${curLiked ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}><Heart size={18} fill={curLiked ? 'currentColor' : 'none'} /></button>
-              <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="shrink-0 text-[#b3b3b3] hover:text-white"><MoreVertical size={18} /></button>
+              <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="hidden md:block shrink-0 text-[#b3b3b3] hover:text-white"><MoreVertical size={18} /></button>
+              <button onClick={togglePlay} title={isPlaying ? 'השהה' : 'נגן'} className="md:hidden shrink-0 w-9 h-9 flex items-center justify-center text-white">
+                {isPlaying ? <Pause size={24} fill="currentColor" /> : <Play size={24} fill="currentColor" />}
+              </button>
             </>
           ) : (
             <div className="text-[#7f7f7f] text-sm">בחר שיר כדי להתחיל לנגן</div>
           )}
-          <button onClick={() => setShowQueue((q) => !q)} title="תור" className={`md:hidden mr-auto shrink-0 ${showQueue ? 'text-[#1ed760]' : 'text-[#b3b3b3]'}`}><ListMusic size={22} /></button>
         </div>
 
-        <div className="w-full md:w-[40%] max-w-[722px] flex flex-col items-center gap-2 mt-1 md:mt-0" dir="ltr">
+        <div className="hidden md:flex w-[40%] max-w-[722px] flex-col items-center gap-2" dir="ltr">
           <div className="flex items-center gap-5">
             <button onClick={toggleShuffle} title="ערבוב" className={`relative transition hover:scale-105 ${shuffle ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}>
               <Shuffle size={18} />{shuffle && <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#1ed760]" />}
@@ -2308,6 +2509,20 @@ export default function App() {
           </div>
         </div>
       </footer>
+      {/* ---------- סרגל ניווט תחתון (טלפון) ---------- */}
+      <nav className="md:hidden shrink-0 grid grid-cols-4 pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black via-black to-black/90 text-[10px]">
+        {([
+          { k: 'home', label: 'בית', icon: Home, on: view === 'home' && !libOpen && !showQueue, act: () => { setLibOpen(false); setShowQueue(false); setShowNow(false); goTo('home'); } },
+          { k: 'search', label: 'חיפוש', icon: Search, on: view === 'search' && !libOpen && !showQueue, act: () => { setLibOpen(false); setShowQueue(false); setShowNow(false); if (view !== 'search') goTo('search'); setTimeout(() => searchRef.current?.focus(), 50); } },
+          { k: 'lib', label: 'הספרייה', icon: Library, on: libOpen, act: () => { setShowQueue(false); setShowNow(false); setLibOpen((v) => !v); } },
+          { k: 'queue', label: 'תור', icon: ListMusic, on: showQueue, act: () => { setLibOpen(false); setShowQueue((v) => !v); } },
+        ] as const).map((it) => (
+          <button key={it.k} onClick={it.act} className={`flex flex-col items-center gap-0.5 py-1 transition ${it.on ? 'text-white' : 'text-[#9a9a9a]'}`}>
+            <it.icon size={22} strokeWidth={it.on ? 2.6 : 2} />
+            <span className={it.on ? 'font-bold' : ''}>{it.label}</span>
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }

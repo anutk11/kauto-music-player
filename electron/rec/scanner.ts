@@ -63,31 +63,89 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null; harm: Float32Array; hasHarm: Uint8Array } | null = null
   let labels: string[] | null = null
   let combined: { key: string; ix: any; space: SimSpace; stats: { mean: number; std: number }; legacyStd: number; center: Float32Array | null; kc: number } | null = null
-  // בזמן סריקה לא טוענים מחדש את כל הווקטורים אחרי כל שיר (זה חוסם את התהליך הראשי בכל מעבר שיר):
-  // משתמשים באינדקס הקיים עד RELOAD_EVERY_MS, וטוענים מחדש בסוף הסריקה
+  // האינדקס (כל הווקטורים בזיכרון) נבנה מחדש ברקע, בחלקים, כשמשהו משתנה: התור החכם ממשיך לעבוד עם הקיים בינתיים,
+  // כך שהתהליך הראשי (והממשק) לא נתקע לשניות. בזמן סריקה בונים מחדש לכל היותר כל RELOAD_EVERY_MS, ובסוף הסריקה מיד.
+  // רק בפעם הראשונה (אין אינדקס בכלל) הבנייה סינכרונית; ובפועל היא קורית כבר בחימום שאחרי הפתיחה (warm)
   const RELOAD_EVERY_MS = 10 * 60 * 1000
-  let indexDirty = false, indexLoadedAt = 0
-  const invalidateIndex = () => { if (running && index) indexDirty = true; else { index = null; indexDirty = false } }
-  function loadIndex() {
-    if (index && (!indexDirty || Date.now() - indexLoadedAt < RELOAD_EVERY_MS)) return index
-    index = null; indexDirty = false; indexLoadedAt = Date.now()
-    const rows: any[] = db.prepare("SELECT track_id, vector, activations, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?").all(ALGO_VERSION)
+  let indexDirty = false, indexLoadedAt = 0, dirtyGen = 0
+  let rebuilding: Promise<void> | null = null, rebuildT: ReturnType<typeof setTimeout> | null = null
+  const tick = () => new Promise<void>((res) => setImmediate(res))
+  const IDX_SQL = "SELECT track_id, vector, activations, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?"
+  type IdxRow = { id: number; v: Float32Array; a: Float32Array | null; x: boolean }
+  const convRow = (r: any): IdxRow => ({ id: r.track_id, v: bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), a: r.activations && r.activations.byteLength === ACT_DIMS_N * 4 ? bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength)) : null, x: !!r.exclude_radio })
+  function assembleIndex(rows: IdxRow[], harmRows: any[]) {
     const n = rows.length
     const vecs = new Float32Array(n * EMB_DIMS), ids: number[] = [], excl = new Uint8Array(n), rawAct = new Float32Array(n * ACT_DIMS_N), hasAct = new Uint8Array(n)
     rows.forEach((r, i) => {
-      vecs.set(bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), i * EMB_DIMS); ids.push(r.track_id); excl[i] = r.exclude_radio ? 1 : 0
-      if (r.activations && r.activations.byteLength === ACT_DIMS_N * 4) { rawAct.set(bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength)), i * ACT_DIMS_N); hasAct[i] = 1 }
+      vecs.set(r.v, i * EMB_DIMS); ids.push(r.id); excl[i] = r.x ? 1 : 0
+      if (r.a) { rawAct.set(r.a, i * ACT_DIMS_N); hasAct[i] = 1 }
     })
     const acMean = actsMean(rawAct, n, hasAct)
     const ac = prepareActsWith(rawAct, n, hasAct, acMean)
     // פרופילים הרמוניים (טבלה נפרדת; שירים שעוד לא הושלמו - בלי)
     const harm = new Float32Array(n * HARM_DIMS), hasHarm = new Uint8Array(n), pos = new Map<number, number>(ids.map((id, i) => [id, i]))
-    for (const h of db.prepare('SELECT track_id, profile FROM track_harmony WHERE version = ? AND profile IS NOT NULL').all(HARMONY_VERSION) as any[]) {
+    for (const h of harmRows) {
       const i = pos.get(h.track_id); if (i === undefined || h.profile.byteLength !== HARM_DIMS * 4) continue
       harm.set(bytesToF32(new Uint8Array(h.profile.buffer, h.profile.byteOffset, h.profile.byteLength)), i * HARM_DIMS); hasHarm[i] = 1
     }
-    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean, harm, hasHarm })
+    return { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean, harm, hasHarm }
   }
+  /** בנייה ברקע: קריאה בדפים של 400 שירים עם הפסקות, החלפה בסוף, וחישוב מוקדם של מרחב הדמיון */
+  function rebuildAsync(): Promise<void> {
+    if (rebuilding) return rebuilding
+    const gen = dirtyGen
+    rebuilding = (async () => {
+      try {
+        const rows: IdxRow[] = []
+        let last = -1
+        for (;;) {
+          const page = db.prepare(IDX_SQL + ' AND track_id > ? ORDER BY track_id LIMIT 400').all(ALGO_VERSION, last) as any[]
+          for (const r of page) rows.push(convRow(r))
+          if (page.length < 400) break
+          last = page[page.length - 1].track_id
+          await tick()
+        }
+        const harmRows: any[] = []
+        last = -1
+        for (;;) {
+          const page = db.prepare('SELECT track_id, profile FROM track_harmony WHERE version = ? AND profile IS NOT NULL AND track_id > ? ORDER BY track_id LIMIT 2000').all(HARMONY_VERSION, last) as any[]
+          harmRows.push(...page)
+          if (page.length < 2000) break
+          last = page[page.length - 1].track_id
+          await tick()
+        }
+        await tick()
+        const next = assembleIndex(rows, harmRows)
+        index = next; indexLoadedAt = Date.now(); indexDirty = dirtyGen !== gen
+        await tick()
+        try { simCtx() } catch { /* יחושב בשימוש */ }
+      } finally { rebuilding = null }
+    })()
+    return rebuilding
+  }
+  const scheduleRebuild = (ms = 400) => { if (rebuildT) clearTimeout(rebuildT); rebuildT = setTimeout(() => { rebuildT = null; void rebuildAsync().catch(() => {}) }, ms) }
+  const invalidateIndex = () => {
+    dirtyGen++
+    if (!index) return
+    indexDirty = true
+    if (!running) { indexLoadedAt = 0; scheduleRebuild() }
+  }
+  function loadIndex() {
+    if (index) {
+      if (indexDirty && Date.now() - indexLoadedAt >= RELOAD_EVERY_MS && !rebuilding) scheduleRebuild(0)
+      return index
+    }
+    indexDirty = false; indexLoadedAt = Date.now()
+    return (index = assembleIndex((db.prepare(IDX_SQL).all(ALGO_VERSION) as any[]).map(convRow), db.prepare('SELECT track_id, profile FROM track_harmony WHERE version = ? AND profile IS NOT NULL').all(HARMONY_VERSION) as any[]))
+  }
+  /** אינדקס עדכני (לייצוא ולחישובים שחייבים לכלול את כל השירים): מחכה לבנייה שרצה, או בונה אם יש שינויים */
+  async function freshIndex() {
+    if (rebuilding) await rebuilding
+    if (index && indexDirty) await rebuildAsync()
+    return loadIndex()
+  }
+  /** חימום אחרי פתיחת התוכנה: בונה את האינדקס ואת מרחב הדמיון ברקע, כדי שהלחיצה הראשונה על התור החכם תהיה מהירה */
+  const warm = () => { if (!index && !rebuilding) void rebuildAsync().catch(() => {}) }
   /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
   /** מרחב הדמיון: במצב יחסי הווקטור ממורכז (ממוצע הספרייה מופחת) והכיול מחושב מחדש. stats = דמיון של זוג אקראי, לספים יחסיים */
   function simCtx() {
@@ -310,7 +368,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       for (let k = 0; k < 2000; k++) { const a = Math.floor(Math.random() * rows.length), b = Math.floor(Math.random() * rows.length); maxErr = Math.max(maxErr, Math.abs(dot(full(a), full(b)) - dot(rd(a), rd(b)))) }
     }
     // סגנונות דיסקוגס (400 פעילויות אחרי הכנה: שורש, מרכוז, נרמול), באותו סדר שורות; שורה בלי פעילויות = אפסים
-    const ixa = loadIndex(), posA = new Map<number, number>(ixa.ids.map((id, i) => [id, i]))
+    const ixa = await freshIndex(), posA = new Map<number, number>(ixa.ids.map((id, i) => [id, i]))
     // קבוצת הסגנון שהמחשב משתמש בה בפועל לכל שיר (מסומן לפי האמן, או משויך לפי הקרבה), כדי שהטלפון יחסום בדיוק אותם מעברים
     const gr = groupsFor(ixa)
     const abuf = Buffer.alloc(rows.length * ACT_DIMS_N * bpv)
@@ -385,7 +443,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     if (clustering) return null
     clustering = true
     try {
-      const ix = loadIndex()
+      const ix = await freshIndex()
       if (ix.ids.length < 200) return { error: 'צריך לפחות 200 שירים מנותחים' }
       const k = chooseK(ix.ids.length)
       const r = await kmeansSpherical(ix.vecs, EMB_DIMS, ix.ids.length, k, {}, () => new Promise<void>((res) => setImmediate(res)))
@@ -400,7 +458,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   /** מחשב מחדש אם אין אשכולות, או אם מספר השירים המנותחים השתנה ביותר מ-10% */
   async function maybeClusters() {
     try {
-      const n = loadIndex().ids.length, was = Number(getSetting('cluster_n', '0'))
+      const n = (await freshIndex()).ids.length, was = Number(getSetting('cluster_n', '0'))
       if (n >= 200 && (!was || Math.abs(n - was) > was * 0.1)) await computeClusters()
     } catch { /* לא קריטי */ }
   }
@@ -746,7 +804,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       } catch (e: any) {
         stats.message = 'שגיאה בהפעלת הסריקה: ' + String(e?.message || e)
       } finally {
-        running = false; stats.current = null; index = null; indexDirty = false; emit()
+        running = false; stats.current = null; if (index && indexDirty) { indexLoadedAt = 0; scheduleRebuild(0) } emit()
         void maybeClusters() // סגנונות שהתגלו: מחשבים מחדש אחרי סריקה אם מספר השירים המנותחים השתנה
       }
     })()
@@ -800,7 +858,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, importMarks, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),
