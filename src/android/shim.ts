@@ -5,8 +5,9 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
-import { createSimSpace, prepareActsWith, actsMean, calibrate, type SimSpace } from '../../electron/rec/blend'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
@@ -19,7 +20,7 @@ interface MediaLibraryPlugin {
   pickFolder(): Promise<{ path?: string; uri?: string; cancelled?: boolean }>
   indexFolder(o: { uri: string; deleteNomedia?: boolean }): Promise<{ found: number; alreadyIndexed: number; requested: number; indexedNow: number; dirs: number; nomedia: number; nomediaDeleted: number; sampleMissing?: string }>
   fingerprints(o: { paths: string[] }): Promise<{ fp: Record<string, string> }>
-  setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string }): Promise<void>
+  setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string; art?: string | null; duration?: number; position?: number }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
   addListener(name: 'analysis', cb: (e: NativeAnalysis) => void): Promise<unknown>
   // ניתוח בטלפון (AnalysisService)
@@ -30,14 +31,18 @@ interface MediaLibraryPlugin {
   pickModel(): Promise<{ ok?: boolean; cancelled?: boolean; size?: number; error?: string; activations?: boolean }>
   setVolumeSkip(o: { on: boolean }): Promise<{ on: boolean }>
   getVolumeSkip(): Promise<{ on: boolean }>
+  saveDownload(o: { name: string; text: string }): Promise<{ path: string }>
+  artistImages(o: { items: { key: string; name: string; paths: string[] }[] }): Promise<{ img: Record<string, string> }>
+  ensureImagePermission(): Promise<{ granted: boolean }>
+  setAutoAnalyze(o: { on: boolean; tracks?: { id: number; key: string; path: string; title: string }[]; maxSeconds?: number; patches?: number }): Promise<{ on: boolean }>
 }
-interface NativeAnalysis { running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
+interface NativeAnalysis { auto?: boolean; running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
 // __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
 const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || registerPlugin<MediaLibraryPlugin>('MediaLibrary')
 
 /* --------------------------------- טיפוסים -------------------------------- */
 interface Track { id: number; title: string; artist_id: number; artist_name: string; album: string; file_path: string; duration: number; replay_gain: number | null; track_no: number | null; added_at: number }
-interface ArtistRow { id: number; name: string; image_path: null; image_source: null; track_count: number }
+interface ArtistRow { id: number; name: string; image_path: string | null; image_source: null; track_count: number }
 interface State {
   nextArtistId: number; artistIds: Record<string, number>
   names: Record<string, string>              // שם תצוגה שנקבע ידנית (שינוי שם/מיזוג), לפי מפתח אמן
@@ -48,7 +53,7 @@ interface State {
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]; likes?: number[]   // "פחות אהוב" ולייק
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
-  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight">
+  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight" | "simMode" | "minZ" | "tasteWeight" | "skipPenalty" | "harmonyWeight">
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
   weights?: { sameArtist: number; dislikeTrack: number; dislikeArtist: number }  // קנסות הניקוד, מיובאים מהמחשב
   stylesLocal?: boolean                      // סומנה קבוצת סגנון בטלפון אחרי הייבוא: מחשבים קבוצות כאן במקום להשתמש בקבוצות של המחשב
@@ -60,12 +65,18 @@ interface State {
   localSkip?: Record<string, 'l' | 's' | 'e'>
   localErr?: Record<string, string>         // הודעת השגיאה האחרונה לשיר (לתצוגה), עד 200
   pcAnalysis?: { maxSeconds: number; patches: number; actsMean: number[] | null } // מהייצוא של המחשב: אותם כללים בדיוק
+  pcSpace?: { center: number[]; kc: number; mean: number; std: number; legacyStd: number } | null // מרחב הדמיון של המחשב (מרכז, כיול, פיזור)
+  skips?: Record<number, number[]>          // דילוגים מהירים על שירים שהתור הציע (זמנים), 60 יום
+  artImg?: Record<string, string>           // תמונת אמן שנמצאה (לפי מפתח אמן): נתיב באחסון האפליקציה, "" = חיפשנו ואין
+  artImgPerm?: boolean                       // האם החיפוש נעשה עם הרשאה לתמונות (folder.jpg וכו'); undefined = עוד לא ביקשנו
+  showImg?: boolean                          // הצגת תמונות אמנים (ברירת מחדל: כן)
+  markTs?: Record<string, number>           // זמן השינוי האחרון של כל סימון ("like:12", "dt:12", "da:3"), לסנכרון עם המחשב
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
   nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
-  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight }, vec: null,
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight, simMode: RADIO_DEFAULTS.simMode, minZ: RADIO_DEFAULTS.minZ, tasteWeight: RADIO_DEFAULTS.tasteWeight, skipPenalty: RADIO_DEFAULTS.skipPenalty, harmonyWeight: RADIO_DEFAULTS.harmonyWeight }, vec: null,
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
@@ -117,7 +128,7 @@ function rebuild() {
   const counts = new Map<number, number>()
   for (const t of list) { t.artist_name = nameOf(t.artist_id); counts.set(t.artist_id, (counts.get(t.artist_id) || 0) + 1) }
   tracks = list; byId = new Map(list.map((t) => [t.id, t]))
-  artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: null, image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
+  artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: imgPathOf(id), image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
   dirIdx = null
   // פלייליסטים שהצביעו על אמן שמוזג: מעבירים ליעד
   const live = new Set(counts.keys())
@@ -130,7 +141,48 @@ async function scanDevice() {
   if (!perm.granted) return false
   raw = (await Native.scan()).tracks
   rebuild()
+  loadArtistImages().catch(() => {})
   return true
+}
+
+/* ----------------------------- תמונות אמנים ----------------------------- */
+// נאספות ברקע: תמונה בתיקיית השירים (בשם האמן, folder, cover...) או התמונה שבתוך קובץ השיר. נשמרות מוקטנות ונזכרות
+const imgPathOf = (id: number) => (st.showImg !== false && st.artImg?.[keyOfId.get(id) || ''] ? st.artImg![keyOfId.get(id)!] : null)
+const applyImages = () => { artists = artists.map((a) => ({ ...a, image_path: imgPathOf(a.id) })) }
+const emitArtists = () => window.dispatchEvent(new CustomEvent('kauto-artists', { detail: null }))
+let imgRunning = false
+async function loadArtistImages() {
+  if (imgRunning || st.showImg === false || !Native.artistImages) return
+  imgRunning = true
+  try {
+    if (st.artImgPerm === undefined && Native.ensureImagePermission) {
+      try { st.artImgPerm = (await Native.ensureImagePermission()).granted } catch { st.artImgPerm = false }
+      save()
+    }
+    const m = (st.artImg ||= {})
+    const pathsOf = new Map<number, string[]>()
+    for (const t of tracks) { const a = pathsOf.get(t.artist_id); if (!a) pathsOf.set(t.artist_id, [t.file_path]); else if (a.length < 4) a.push(t.file_path) }
+    const todo = artists.filter((a) => a.name !== UNKNOWN && m[keyOfId.get(a.id) || ''] === undefined).sort((x, y) => y.track_count - x.track_count)
+    let lastEmit = Date.now()
+    for (let i = 0; i < todo.length; i += 20) {
+      if ((st.showImg as boolean | undefined) === false) break
+      const items = todo.slice(i, i + 20).map((a) => ({ key: keyOfId.get(a.id)!, name: a.name, paths: pathsOf.get(a.id) || [] })).filter((x) => x.key)
+      const { img } = await Native.artistImages({ items })
+      for (const it of items) m[it.key] = img?.[it.key] ?? ''
+      applyImages(); save()
+      if (Date.now() - lastEmit > 1500 || i + 20 >= todo.length) { lastEmit = Date.now(); emitArtists() }
+    }
+  } catch { /* ננסה בפעם הבאה */ } finally { imgRunning = false }
+}
+async function setShowArtistImages(on: boolean) {
+  st.showImg = !!on
+  if (on && Native.ensureImagePermission) {
+    // הפעלה ידנית: מבקשים שוב הרשאה לתמונות; אם ניתנה עכשיו, מחפשים שוב אצל מי שלא נמצאה לו תמונה
+    try { const g = (await Native.ensureImagePermission()).granted; if (g && !st.artImgPerm) { for (const [k, v] of Object.entries(st.artImg || {})) if (!v) delete st.artImg![k] } st.artImgPerm = g } catch { /* ignore */ }
+  }
+  save(); applyImages(); emitArtists()
+  if (on) loadArtistImages().catch(() => {})
+  return st.showImg
 }
 
 /* --------------------------------- תיקיות --------------------------------- */
@@ -156,7 +208,7 @@ const idb = (): Promise<IDBDatabase> => new Promise((res, rej) => { const r = in
 const idbGet = async (k: string) => { const d = await idb(); return new Promise<any>((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error) }) }
 const idbSet = async (k: string, v: any) => { const d = await idb(); return new Promise<void>((res, rej) => { const q = d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); q.onsuccess = () => res(); q.onerror = () => rej(q.error) }) }
 
-const DIMS = 1280, ACTS = 400
+const DIMS = 1280, ACTS = 400, HARM = 24
 let LUT: Float32Array | null = null
 const lut = () => { if (!LUT) { LUT = new Float32Array(65536); for (let i = 0; i < 65536; i++) LUT[i] = f16ToF32(i) } return LUT }
 
@@ -164,6 +216,7 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
   pcArtist: Int32Array | null   // מזהה האמן במחשב לכל שיר (אחרי מיזוגי אמנים שנעשו שם), -1 = לא ידוע
   grp: Int16Array | null; grpNames: string[]  // קבוצת הסגנון שהמחשב חישב לכל שיר, -1 = בלי קבוצה (וכל שיר שנותח בטלפון)
   nPc: number                   // השורות 0..nPc-1 מהמחשב, השאר נותחו בטלפון
+  harm: Float32Array | null; hasHarm: Uint8Array | null  // פרופיל הרמוני (24 רבעי טון) לכל שיר
   clusterCos: number[][] | null
 }
 
@@ -171,12 +224,12 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
 // כל שיר שנותח בטלפון נשמר ב-IndexedDB בגושים של 512 שירים (וקטור f32 + סגנונות גולמיים), לפי מפתח "גודל|נתיב".
 // כך אין צורך לכתוב מחדש את כל הנתונים אחרי כל שיר, ושיר שעבר מספר ב-MediaStore עדיין מזוהה.
 const CHUNK = 512
-interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number }
+interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array }
 let localIdx: Map<string, { c: number; r: number }> | null = null
 let localChunkCount = 0
 let lastChunk: { c: number; data: LocalChunk } | null = null
 const localKey = (r: { size: number; path: string }) => r.size + '|' + np(r.path)
-const emptyChunk = (): LocalChunk => ({ keys: [], fps: [], vec: new ArrayBuffer(CHUNK * DIMS * 4), act: new ArrayBuffer(CHUNK * ACTS * 4), has: new Uint8Array(CHUNK), n: 0 })
+const emptyChunk = (): LocalChunk => ({ keys: [], fps: [], vec: new ArrayBuffer(CHUNK * DIMS * 4), act: new ArrayBuffer(CHUNK * ACTS * 4), has: new Uint8Array(CHUNK), n: 0, harm: new ArrayBuffer(CHUNK * HARM * 4), hh: new Uint8Array(CHUNK) })
 async function ensureLocal() {
   if (localIdx) return localIdx
   const m = new Map<string, { c: number; r: number }>()
@@ -223,6 +276,9 @@ async function storeResults(lines: string[]) {
     new Float32Array(ch.vec, pos.r * DIMS * 4, DIMS).set(b64ToF32(r.vec))
     const act = r.act ? b64ToF32(r.act) : null
     if (act && act.length === ACTS) { new Float32Array(ch.act, pos.r * ACTS * 4, ACTS).set(act); ch.has[pos.r] = 1 } else ch.has[pos.r] = 0
+    if (!ch.harm || !ch.hh) { ch.harm = new ArrayBuffer(CHUNK * HARM * 4); ch.hh = new Uint8Array(CHUNK) } // גוש ישן, מלפני ההרמוניה
+    const hv = r.harm ? b64ToF32(r.harm) : null
+    if (hv && hv.length === HARM) { new Float32Array(ch.harm, pos.r * HARM * 4, HARM).set(hv); ch.hh[pos.r] = 1 } else ch.hh[pos.r] = 0
     dirty.set(pos.c, ch)
     stored++
   }
@@ -274,6 +330,10 @@ async function buildIndex(): Promise<Index | null> {
   const grpNames: string[] = rec?.grpNames || [], grp = rec?.grp ? new Int16Array(n).fill(-1) : null
   // סגנונות: שורות המחשב כבר מוכנות; שורות הטלפון גולמיות, ומוכנות כאן עם ממוצע המחשב (או של הטלפון, אם אין)
   const rawLocAct = new Float32Array(loc.length * ACTS), hasLoc = new Uint8Array(loc.length)
+  // פרופילים הרמוניים: מהמחשב (בייבוא) ומהטלפון (בניתוח)
+  const hrec = rec ? await idbGet('harmony').catch(() => null) : null
+  const harm = new Float32Array(n * HARM), hasHarm = new Uint8Array(n)
+  const hsrc = hrec ? new Float32Array(hrec.buf) : null
   let anyAct = !!arec
   pcRows.forEach((row, i) => {
     const o = i * DIMS, s0 = row * DIMS
@@ -282,6 +342,7 @@ async function buildIndex(): Promise<Index | null> {
     excl[i] = rec.excl[row]; cluster[i] = rec.cluster ? rec.cluster[row] : -1
     if (pcArtist) pcArtist[i] = rec.pcArtist[row]
     if (grp) grp[i] = rec.grp[row]
+    if (hsrc && hrec.has[row]) { harm.set(hsrc.subarray(row * HARM, (row + 1) * HARM), i * HARM); hasHarm[i] = 1 }
   })
   // גושי הטלפון: טוענים אחד אחד ומעתיקים
   const byChunk = new Map<number, number[]>()
@@ -294,6 +355,7 @@ async function buildIndex(): Promise<Index | null> {
       const r = loc[j].r, i = nPc + j
       vecs.set(cv.subarray(r * DIMS, (r + 1) * DIMS), i * DIMS)
       if (ch.has[r]) { rawLocAct.set(ca.subarray(r * ACTS, (r + 1) * ACTS), j * ACTS); hasLoc[j] = 1; anyAct = true }
+      if (ch.harm && ch.hh?.[r]) { harm.set(new Float32Array(ch.harm, r * HARM * 4, HARM), i * HARM); hasHarm[i] = 1 }
       excl[i] = looksLikeMix(byId.get(loc[j].id)?.title || '') ? 1 : 0
     }
   }
@@ -314,7 +376,7 @@ async function buildIndex(): Promise<Index | null> {
       if (lc?.assign) { clusterCos = lc.cos; const rawById = new Map(raw.map((x) => [x.id, x])); for (let j = 0; j < loc.length; j++) { const raw0 = rawById.get(loc[j].id); const a = raw0 ? lc.assign[localKey(raw0)] : undefined; if (a !== undefined) cluster[nPc + j] = a } }
     }
   }
-  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm }
 }
 /** הקצאה לאשכול: argmax_c (x·c - mean·c) במרחב המרוכז, כמו ב-cluster.ts. המרכזים מחושבים משירי המחשב לפי ההקצאה שלו */
 function assignToPcClusters(vecs: Float32Array, nPc: number, n: number, cluster: Int16Array, K: number) {
@@ -370,6 +432,7 @@ async function onNativeAnalysis(e: NativeAnalysis) {
     await drainNow()
     invalidateIndex(true)
     try { await computeLocalClusters() } catch { /* לא קריטי */ }
+    pushAutoTodo().catch(() => {})
   }
   emitAnalysis()
 }
@@ -398,6 +461,24 @@ async function phoneStatus() {
   const cmp = compare ? { n: compare.cos.length, pending: compare.pending.size, errors: compare.errors, avg: compare.cos.length ? compare.cos.reduce((a, b) => a + b, 0) / compare.cos.length : null, min: compare.cos.length ? Math.min(...compare.cos) : null } : null
   // total/done = התקדמות הריצה הנוכחית; library = כל השירים בספרייה
   return { ...nativeState, phone, pc, todo: todo.length, long: long + skip.filter((x) => x === 'l').length, errors: skip.filter((x) => x === 'e').length, library: tracks.length, compare: cmp, maxSeconds: maxSec }
+}
+/** ניתוח אוטומטי בזמן טעינה: השירות של המערכת מקבל את רשימת השירים שנשארו (מתעדכנת אחרי כל איסוף תוצאות) */
+let autoSig = ''
+async function pushAutoTodo(force = false) {
+  if (!nativeState.auto || !Native.setAutoAnalyze) return
+  await ensureLocal()
+  const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
+  const { todo } = phoneTodo(maxSec)
+  const sig = todo.length + '|' + (todo[0]?.key || '') + '|' + (todo[todo.length - 1]?.key || '')
+  if (!force && sig === autoSig) return
+  autoSig = sig
+  try { await Native.setAutoAnalyze({ on: true, tracks: shuffled(todo), maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES }) } catch { autoSig = '' }
+}
+async function phoneSetAuto(on: boolean) {
+  if (on) { nativeState = { ...nativeState, auto: true }; await drainNow(); await pushAutoTodo(true) }
+  else await Native.setAutoAnalyze({ on: false })
+  try { nativeState = await Native.analysisStatus() } catch { /* ignore */ }
+  return phoneStatus()
 }
 async function phoneStart() {
   await ensureLocal(); await drainNow()
@@ -434,14 +515,107 @@ async function analysisOf(trackId: number) {
 }
 
 let lastPickedUri: string | null = null
-let combined: { ix: Index; key: string; space: SimSpace } | null = null
-/** מרחב הדמיון: משולב עם סגנונות דיסקוגס לפי המשקל (אם יובא acts.bin), אחרת הווקטור לבד. אותו חישוב כמו במחשב, בלי עותק בזיכרון */
-function simIndex(ix: Index, w: number): SimSpace {
-  const key = w.toFixed(3)
-  if (combined && combined.ix === ix && combined.key === key) return combined.space
-  const space = createSimSpace(ix.vecs, DIMS, ix.ac, ix.ids.length, w, ix.k)
-  combined = { ix, key, space }
-  return space
+let combined: { ix: Index; key: string; space: SimSpace; stats: { mean: number; std: number }; legacyStd: number } | null = null
+/**
+ * מרחב הדמיון: משולב עם סגנונות דיסקוגס לפי המשקל, בלי עותק בזיכרון. במצב יחסי הווקטור ממורכז.
+ * כשיש ייבוא מהמחשב משתמשים במרכז, בכיול ובפיזור של המחשב, כדי ששני המכשירים יבחרו אותו דבר; בלי ייבוא - מחשבים כאן.
+ */
+function simCtx(ix: Index, w: number) {
+  const mode = normalizeRadioOpts(st.radio).simMode
+  const key = w.toFixed(3) + mode
+  if (combined && combined.ix === ix && combined.key === key) return combined
+  const n = ix.ids.length, pcs = ix.nPc > 0 ? st.pcSpace : null
+  const legacy = createSimSpace(ix.vecs, DIMS, ix.ac, n, w, ix.k)
+  const legacyStd = pcs?.legacyStd ?? spaceStats(legacy).std
+  let space = legacy, stats = spaceStats(legacy)
+  if (mode === 'relative') {
+    const center = pcs?.center?.length === DIMS ? Float32Array.from(pcs.center) : meanVector(ix.vecs, DIMS, n)
+    let kc = pcs?.kc ?? 0
+    if (!pcs && ix.ac) { const has = new Uint8Array(n); for (let i = 0; i < n; i++) for (let d = 0; d < ACTS; d++) if (ix.ac[i * ACTS + d] !== 0) { has[i] = 1; break } kc = calibrateCentered(ix.vecs, DIMS, ix.ac, n, has, center) }
+    space = createSimSpace(ix.vecs, DIMS, ix.ac, n, w, kc, center)
+    stats = pcs && pcs.std > 0 ? { mean: pcs.mean, std: pcs.std } : spaceStats(space)
+  }
+  combined = { ix, key, space, stats, legacyStd }
+  return combined
+}
+function simIndex(ix: Index, w: number): SimSpace { return simCtx(ix, w).space }
+/** דילוג מהיר על שיר שהתור הציע: אות שלילי חלש (כמו במחשב), נשמר 60 יום */
+function recordSkip(trackId: number) {
+  if (!st.picks?.[trackId]) return false
+  const now = Date.now(), sk = (st.skips ||= {})
+  sk[trackId] = [...(sk[trackId] || []).filter((t) => now - t < 60 * 86400e3), now]
+  for (const [k, v] of Object.entries(sk)) { const f = v.filter((t) => now - t < 60 * 86400e3); if (f.length) sk[Number(k)] = f; else delete sk[Number(k)] }
+  save(); return true
+}
+
+/* ------------------------- סימונים: מצב וסנכרון עם המחשב ------------------------- */
+const markArr = (k: MarkKind) => (k === 'like' ? (st.likes ||= []) : k === 'dt' ? st.disT : st.disA)
+const markOn = (k: MarkKind, id: number) => markArr(k).includes(id)
+const noteMark = (k: MarkKind, id: number, ts: number) => { (st.markTs ||= {})[k + ':' + id] = ts }
+/** קובע מצב סימון, עם אותם כללים כמו במחשב: לייק מבטל "פחות אהוב" לאותו שיר ולהפך. לא שומר (save) */
+function setMark(k: MarkKind, id: number, on: boolean, ts = Date.now()): boolean {
+  if (markOn(k, id) === on) return false
+  const a = markArr(k)
+  if (on) a.push(id); else a.splice(a.indexOf(id), 1)
+  noteMark(k, id, ts)
+  if (k !== 'da') {
+    const other: MarkKind = k === 'like' ? 'dt' : 'like'
+    if (on && markOn(other, id)) { const b = markArr(other); b.splice(b.indexOf(id), 1); noteMark(other, id, ts) }
+    setFeedback(id, on ? k === 'like' : null)
+  }
+  return true
+}
+async function marksPayload(): Promise<MarksPayload> {
+  const ts = st.markTs || {}
+  const all: { k: MarkKind; id: number; on: boolean }[] = []
+  for (const k of ['like', 'dt', 'da'] as MarkKind[]) for (const id of markArr(k)) all.push({ k, id, on: true })
+  const yearAgo = Date.now() - 365 * 86400e3
+  for (const [key, t] of Object.entries(ts)) { const [k, id] = key.split(':'); if (t > yearAgo && !markOn(k as MarkKind, Number(id))) all.push({ k: k as MarkKind, id: Number(id), on: false }) }
+  const ids = [...new Set(all.filter((m) => m.k !== 'da').map((m) => m.id))].filter((id) => byId.has(id))
+  const fps: Record<string, string> = {}
+  for (let i = 0; i < ids.length; i += 100) { try { Object.assign(fps, (await Native.fingerprints({ paths: ids.slice(i, i + 100).map((id) => byId.get(id)!.file_path) })).fp) } catch { /* בלי טביעה: יותאם לפי שם */ } }
+  const ref = (id: number): TrackRef | null => { const t = byId.get(id); if (!t) return null; return { fp: fps[t.file_path] || null, file: t.file_path.slice(t.file_path.lastIndexOf('/') + 1), title: t.title, artist: t.artist_name, dur: t.duration ?? null } }
+  const nameOfArtist = new Map(artists.map((a) => [a.id, a.name]))
+  const items: MarkItem[] = []
+  for (const m of all) {
+    const t = ts[m.k + ':' + m.id] ?? 0
+    if (m.k === 'da') { const a = nameOfArtist.get(m.id); if (a) items.push({ k: m.k, on: m.on, ts: t, a }) }
+    else { const r = ref(m.id); if (r) items.push({ k: m.k, on: m.on, ts: t, t: r }) }
+  }
+  const styles = Object.entries(st.styles).map(([id, g]) => ({ a: nameOfArtist.get(Number(id)) || '', g })).filter((x) => x.a && x.g)
+  return { format: 'kauto-marks', version: 1, from: 'phone', createdAt: Date.now(), items, styles }
+}
+/** קליטת סימונים מהמחשב: השינוי המאוחר מנצח; קבוצת סגנון רק לאמן שאין לו קבוצה כאן */
+async function applyMarks(p: MarksPayload) {
+  if (!p || p.format !== 'kauto-marks' || !Array.isArray(p.items)) throw new Error('קובץ סימונים לא תקין')
+  const sizeOf = new Map(raw.map((r) => [r.id, r.size]))
+  const ix = refIndex(tracks.map((t) => ({ id: t.id, title: t.title, artist: t.artist_name, dur: t.duration ?? null, file: t.file_path.slice(t.file_path.lastIndexOf('/') + 1), size: sizeOf.get(t.id) ?? null })))
+  // טביעות אצבע רק לשירים בטלפון שגודלם תואם לאחד הסימונים
+  const want = new Set(p.items.map((it) => fpSize(it.t?.fp ?? null)).filter((x) => x > 0))
+  const cand = tracks.filter((t) => want.has(sizeOf.get(t.id) ?? -1))
+  const byFp = new Map<string, number>()
+  for (let i = 0; i < cand.length; i += 100) {
+    try { const { fp } = await Native.fingerprints({ paths: cand.slice(i, i + 100).map((t) => t.file_path) }); for (const t of cand.slice(i, i + 100)) if (fp[t.file_path]) byFp.set(fp[t.file_path], t.id) } catch { /* נמשיך לפי שם */ }
+  }
+  const resolveTrack = (r: TrackRef): number | null => {
+    if (r.fp && byFp.has(r.fp)) return byFp.get(r.fp)!
+    const f = ix.fileCands(r).find((c) => !r.fp || c.size === fpSize(r.fp)); if (f) return f.id
+    return ix.byName(r)?.id ?? null
+  }
+  // לייק ו"פחות אהוב" לשיר סותרים זה את זה: שינוי מקומי באחד מהם נחשב שינוי של השיר
+  const tsOf = (k: MarkKind, id: number) => st.markTs?.[k + ':' + id] ?? 0
+  const localTs = (k: MarkKind, id: number) => (k === 'da' ? tsOf(k, id) : Math.max(tsOf('like', id), tsOf('dt', id)))
+  const artistByName = new Map(artists.map((a) => [a.name.trim().toLowerCase(), a.id]))
+  let applied = 0, unmatched = 0, styles = 0
+  for (const it of [...p.items].sort((x, y) => x.ts - y.ts)) {
+    const id = it.k === 'da' ? artistByName.get(String(it.a || '').trim().toLowerCase()) ?? null : it.t ? resolveTrack(it.t) : null
+    if (id == null) { unmatched++; continue }
+    if (shouldApply(it, { on: markOn(it.k, id), ts: localTs(it.k, id) }) && setMark(it.k, id, it.on, it.ts || Date.now())) applied++
+  }
+  for (const s of p.styles || []) { const id = artistByName.get(String(s.a || '').trim().toLowerCase()); if (id != null && s.g && st.styles[id] === undefined) { st.styles[id] = s.g; styles++ } }
+  if (styles) { st.stylesLocal = true; groupCache = null }
+  save()
+  return { applied, unmatched, styles, total: p.items.length }
 }
 
 async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m: string) => void, actsFile?: File) {
@@ -506,7 +680,19 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     grp: hasGrp ? Int16Array.from(mt.map((t: any) => (t.group ? gIdx.get(t.group)! : -1))) : null, grpNames,
   })
   // הגדרות התור של המחשב (כולל משקל הסגנונות שנלמד שם): הטלפון מתנהג אותו דבר. ייבוא חוזר מעדכן אותן
-  if (man.radio) { st.radio = { ...defaults().radio, ...st.radio }; for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) st.radio[k] = v } }
+  if (man.radio) {
+    st.radio = { ...defaults().radio, ...st.radio }
+    for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) (st.radio as any)[k] = v }
+    if (man.radio.simMode === 'legacy' || man.radio.simMode === 'relative') st.radio.simMode = man.radio.simMode
+  }
+  st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
+  // פרופילים הרמוניים של המחשב (בתוך manifest, חצי דיוק): נשמרים כ-f32 לפי סדר השורות
+  if (man.harmony?.b64 && man.harmony.dims === HARM) {
+    const hb = Uint8Array.from(atob(man.harmony.b64), (c) => c.charCodeAt(0)), h16 = new Uint16Array(hb.buffer), L2 = lut()
+    const hf = new Float32Array(man.count * HARM); for (let i = 0; i < hf.length && i < h16.length; i++) hf[i] = L2[h16[i]]
+    const has = Uint8Array.from(atob(man.harmony.has || ''), (c) => c.charCodeAt(0))
+    await idbSet('harmony', { buf: hf.buffer, has })
+  } else await idbSet('harmony', null)
   if (man.weights) st.weights = { ...W, ...man.weights }
   st.stylesLocal = false
   // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
@@ -526,7 +712,9 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   invalidateIndex(true)
   save()
   await getIndex()
-  return { exported: man.count, byFp, byFile, byName, unmatched, total: tracks.length, notClaimed: man.count - claimed.size, missingOnPhone, sameSizeOnPhone, sample, phoneTotal: raw.length }
+  let marks: Awaited<ReturnType<typeof applyMarks>> | null = null
+  if (man.marks) { onStep('מסנכרן סימונים...'); try { marks = await applyMarks(man.marks) } catch { marks = null } }
+  return { marks, exported: man.count, byFp, byFile, byName, unmatched, total: tracks.length, notClaimed: man.count - claimed.size, missingOnPhone, sameSizeOnPhone, sample, phoneTotal: raw.length }
 }
 
 /* ---------------------------------- רדיו ---------------------------------- */
@@ -609,16 +797,18 @@ function groupsFor(ix: Index): Int16Array {
   groupCache = { key, ix, g }
   return g
 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null }> {
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null; taste?: boolean }> {
   const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [], reason: 'noIndex' }
   // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
   const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
   const seedIdx = usable.map((id) => ix.rowOfId.get(id)!)
   if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
   seedIds = usable
-  const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
+  const opts: RadioOpts = normalizeRadioOpts(st.radio)
   const actW = effectiveActWeight()
-  const space = simIndex(ix, actW), w = weights()
+  const ctx = simCtx(ix, actW), space = ctx.space, w0 = weights()
+  const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
+  const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
   const q = space.query(seedIdx)
   const skip = new Set<number>([...excludeIds, ...historyIds])
   const sims: { i: number; s: number }[] = []
@@ -632,13 +822,21 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   { const cnt = new Map<number, number>(); for (const si of seedIdx) { const c = ix.cluster[si]; if (c >= 0) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
   const cands: RadioCandidate[] = sims.slice(0, 600).map(({ i, s }) => {
     const t = byId.get(ix.ids[i])!, a = artistKey(ix, t.id)
-    const cp = cos && seedCl >= 0 ? clusterPenalty(cos, seedCl, ix.cluster[i], opts.clusterPenalty) : 0
+    const cp = cos && seedCl >= 0 ? clusterPenalty(cos, seedCl, ix.cluster[i], opts.clusterPenalty * ps) : 0
     return { idx: i, artistId: a, score: s - cp - (seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(t.id) ? w.dislikeTrack : 0) - (disA.has(t.artist_id) ? w.dislikeArtist : 0) }
   })
+  // טעם אישי ודילוגים, כמו במחשב (רק במצב היחסי)
+  let taste = false
+  if (th.relative) {
+    const likeIdx = (st.likes || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+    const disIdx = st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+    taste = personalize(cands, space, likeIdx, disIdx, (i) => st.skips?.[ix.ids[i]]?.length || 0, opts, th.unit).taste
+    harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
+  }
   const hist = historyIds.map((id) => artistKey(ix, id))
-  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax)
   try { recordPicks(ix, seedIdx, cands.map((c) => c.idx), picked, actW) } catch { /* הלמידה לא קריטית לניגון */ }
-  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null }
+  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
 }
 
 const stylesList = () => {
@@ -703,6 +901,7 @@ const api: Record<string, any> = {
   fetchMissingCovers: async () => ({ total: 0, found: 0 }), setCoversPaused: async () => {}, fetchArtistImage: async () => null, setArtistImage: async () => null,
 
   getArtists: async () => artists,
+  setShowArtistImages: async (on: boolean) => setShowArtistImages(on),
   getArtistTracks: async (id: number) => tracks.filter((t) => t.artist_id === id).sort(sortArtistTracks),
   getTracksByArtists: async (ids: number[]) => { const s = new Set(ids || []); return tracks.filter((t) => s.has(t.artist_id)) },
   getAllTracks: async () => shuffled(tracks).slice(0, 3000),
@@ -778,35 +977,36 @@ const api: Record<string, any> = {
   // ניתוח בטלפון
   recPhoneStatus: async () => phoneStatus(),
   recPhoneStart: async () => phoneStart(),
+  recPhoneSetAuto: async (on: boolean) => phoneSetAuto(!!on),
   recPhoneStop: async () => { nativeState = await Native.stopAnalysis(); emitAnalysis(); return phoneStatus() },
   recPhoneCompare: async () => phoneCompare(),
   recPhonePickModel: async () => { const r = await Native.pickModel(); emitAnalysis(); return r },
   recPhoneRetryErrors: async () => { for (const [k, v] of Object.entries(st.localSkip || {})) if (v === 'e') delete st.localSkip![k]; st.localErr = {}; save(); return phoneStatus() },
-  recToggleLike: async (trackId: number) => {
-    const a = (st.likes ||= []); const i = a.indexOf(trackId)
-    if (i >= 0) { a.splice(i, 1); setFeedback(trackId, null) }
-    else { a.push(trackId); const j = st.disT.indexOf(trackId); if (j >= 0) st.disT.splice(j, 1); setFeedback(trackId, true) } // לייק מבטל "פחות אהוב"
-    save(); return i < 0
-  },
+  recToggleLike: async (trackId: number) => { const on = !markOn('like', trackId); setMark('like', trackId, on); save(); return on },
+  recExportMarks: async () => { const p = await marksPayload(); const r = await Native.saveDownload({ name: 'kauto-marks.json', text: JSON.stringify(p) }); return { path: r.path, count: p.items.filter((i) => i.on).length, styles: p.styles.length } },
+  recImportMarksFile: async (f: File) => applyMarks(JSON.parse(await f.text())),
   recFeedbackSummary: async () => feedbackSummary(),
   recSetActAuto: async (on: boolean) => { st.actAuto = !!on; save(); return feedbackSummary() },
   recResetFeedback: async () => { st.fb = {}; st.picks = {}; save(); return feedbackSummary() },
-  recToggleDislike: async (kind: 'track' | 'artist', id: number) => {
-    const arr = kind === 'track' ? st.disT : st.disA; const i = arr.indexOf(id)
-    if (i >= 0) { arr.splice(i, 1); if (kind === 'track') setFeedback(id, null) }
-    else { arr.push(id); if (kind === 'track') { const a = st.likes || []; const j = a.indexOf(id); if (j >= 0) a.splice(j, 1); setFeedback(id, false) } } // "פחות אהוב" מבטל לייק, כמו במחשב
-    save(); return i < 0
-  },
+  recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const k: MarkKind = kind === 'track' ? 'dt' : 'da', on = !markOn(k, id); setMark(k, id, on); save(); return on },
   recRadio: radio,
   recGetStyles: async () => stylesList(),
   recSetArtistStyle: async (artistId: number, name: string | null) => { const n = (name || '').trim(); if (n) st.styles[artistId] = n; else delete st.styles[artistId]; st.stylesLocal = true; groupCache = null; save(); return stylesList() },
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
-  recGetRadioOpts: async () => ({ ...st.radio }),
+  recGetRadioOpts: async () => normalizeRadioOpts(st.radio),
   recSetRadioOpts: async (o: any) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5] }
+    st.radio = normalizeRadioOpts(st.radio)
     for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
-    save(); return { ...st.radio }
+    if (o?.simMode === 'legacy' || o?.simMode === 'relative') st.radio.simMode = o.simMode
+    save(); return normalizeRadioOpts(st.radio)
   },
+  recRadioStats: async () => {
+    const ix = await getIndex(); if (!ix) return null
+    const o = normalizeRadioOpts(st.radio), c = simCtx(ix, effectiveActWeight()), th = thresholdsFor(o, c.stats, c.legacyStd)
+    return { mode: o.simMode, mean: c.stats.mean, std: c.stats.std, minScore: th.minScore, floor: th.relax.floor, n: ix.ids.length, skips: Object.values(st.skips || {}).reduce((a, v) => a + v.length, 0) }
+  },
+  recSkip: async (trackId: number) => recordSkip(trackId),
   recSummary: async () => null, recStart: async () => null, recStop: async () => null, recScanOne: async () => null, recSkippedLong: async () => [], recErrors: async () => [],
   recSetMaxSeconds: async () => null, recNeighbors: async () => ({ error: 'לא זמין בטלפון' }), recFind: async () => [], recDiagnose: async () => ({ error: 'לא זמין בטלפון' }), recSetWeights: async () => null, recSmoke: async () => null, recExport: async () => null,
 }
@@ -819,7 +1019,7 @@ export async function installAndroidApi() {
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
-    setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string) => Native.setPlaying({ on, playing, title, artist }).catch(() => {}),
+    setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string, extra?: { art?: string | null; duration?: number; position?: number }) => Native.setPlaying({ on, playing, title, artist, ...(extra || {}) }).catch(() => {}),
     setVolumeSkip: (on: boolean) => Native.setVolumeSkip({ on }).then((r) => r.on).catch(() => false),
     getVolumeSkip: () => Native.getVolumeSkip().then((r) => r.on).catch(() => false),
     minimize: () => CapApp.minimizeApp(),
@@ -829,5 +1029,5 @@ export async function installAndroidApi() {
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
   // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)
-  try { nativeState = await Native.analysisStatus(); await drainNow() } catch { /* בלי ניתוח בטלפון */ }
+  try { nativeState = await Native.analysisStatus(); await drainNow(); await pushAutoTodo(true) } catch { /* בלי ניתוח בטלפון */ }
 }

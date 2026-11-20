@@ -317,6 +317,7 @@ app.whenReady().then(() => {
 
   // מנוע ההמלצות (מעבדה): סריקה ברקע בתהליך נפרד
   const scanner = createScanner(db, (ch, data) => win?.webContents.send(ch, data))
+  setTimeout(() => scanner.warm(), 4000) // בניית אינדקס התור החכם ברקע, אחרי שהחלון עלה
   ipcMain.handle('rec-summary', () => scanner.summary())
   ipcMain.handle('rec-set-auto-scan', (_e, on: boolean) => scanner.setAutoScan(!!on))
   ipcMain.handle('rec-start', (_e, limit: number) => scanner.start(limit || 0))
@@ -348,6 +349,8 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-artist-style', (_e, artistId: number) => scanner.styleOfArtist(artistId))
   ipcMain.handle('rec-get-radio-opts', () => scanner.getRadioOpts())
   ipcMain.handle('rec-set-radio-opts', (_e, o: any) => scanner.setRadioOpts(o || {}))
+  ipcMain.handle('rec-radio-stats', () => scanner.radioStats())
+  ipcMain.handle('rec-skip', (_e, trackId: number) => scanner.recordSkip(trackId))
   ipcMain.handle('rec-export', async (_e, half: boolean) => {
     if (!win) return null
     const pick = await dialog.showOpenDialog(win, { title: 'בחר תיקייה לייצוא', properties: ['openDirectory', 'createDirectory'] })
@@ -355,6 +358,21 @@ app.whenReady().then(() => {
     const dir = path.join(pick.filePaths[0], 'kauto-analysis')
     const res = await scanner.exportAnalysis(dir, !!half)
     return { ...res, dir }
+  })
+  // סנכרון סימונים עם הטלפון: קליטת kauto-marks.json שנשמר בטלפון, או ייצוא שלהם לבד (בלי כל הניתוח)
+  ipcMain.handle('rec-import-marks', async () => {
+    if (!win) return null
+    const pick = await dialog.showOpenDialog(win, { title: 'בחר את kauto-marks.json מהטלפון', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
+    if (pick.canceled || !pick.filePaths[0]) return null
+    return scanner.importMarks(JSON.parse(await fs.readFile(pick.filePaths[0], 'utf8')))
+  })
+  ipcMain.handle('rec-export-marks', async () => {
+    if (!win) return null
+    const pick = await dialog.showOpenDialog(win, { title: 'בחר תיקייה לשמירת הסימונים', properties: ['openDirectory', 'createDirectory'] })
+    if (pick.canceled) return null
+    const p = await scanner.marksPayload(), file = path.join(pick.filePaths[0], 'kauto-marks.json')
+    await fs.writeFile(file, JSON.stringify(p))
+    return { file, count: p.items.filter((i) => i.on).length, styles: p.styles.length }
   })
   ipcMain.handle('rec-open-path', async (_e, p: string) => { try { return (await shell.openPath(p)) === '' } catch { return false } })
   app.on('before-quit', () => scanner.shutdown())

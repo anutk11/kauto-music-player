@@ -51,7 +51,8 @@ import java.util.concurrent.TimeUnit;
     name = "MediaLibrary",
     permissions = {
         @Permission(alias = "audio", strings = { Manifest.permission.READ_MEDIA_AUDIO }),
-        @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE })
+        @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE }),
+        @Permission(alias = "images", strings = { Manifest.permission.READ_MEDIA_IMAGES })
     }
 )
 public class MediaLibraryPlugin extends Plugin {
@@ -82,6 +83,7 @@ public class MediaLibraryPlugin extends Plugin {
         o.put("failed", AnalysisService.failed);
         o.put("current", AnalysisService.current);
         o.put("error", AnalysisService.lastError);
+        o.put("auto", AutoAnalyzeWorker.enabled(c));
         File m = AnalysisService.modelFile(c);
         o.put("model", m.exists());
         o.put("modelSize", m.exists() ? m.length() : 0);
@@ -97,20 +99,55 @@ public class MediaLibraryPlugin extends Plugin {
     public void startAnalysis(PluginCall call) {
         try {
             if (!AnalysisService.modelFile(getContext()).exists()) { call.reject("קודם צריך לבחור את קובץ המודל effnet.onnx"); return; }
-            if (AnalysisService.running) { call.resolve(analysisState(getContext())); return; }
+            if (AnalysisService.running && !AutoAnalyzeWorker.active) { call.resolve(analysisState(getContext())); return; }
             JSONObject job = new JSONObject();
             job.put("tracks", call.getData().getJSONArray("tracks"));
             job.put("maxSeconds", call.getInt("maxSeconds", 480));
             job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
             job.put("threads", call.getInt("threads", 2));
             try (OutputStream o = new FileOutputStream(AnalysisService.jobFile(getContext()))) { o.write(job.toString().getBytes(StandardCharsets.UTF_8)); }
-            AnalysisService.state = "starting";
-            Intent i = new Intent(getContext(), AnalysisService.class);
-            if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i); else getContext().startService(i);
-            call.resolve(analysisState(getContext()));
+            final android.content.Context ctx = getContext();
+            Runnable go = () -> {
+                AnalysisService.state = "starting";
+                Intent i = new Intent(ctx, AnalysisService.class);
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+                call.resolve(analysisState(ctx));
+            };
+            if (!AutoAnalyzeWorker.active) { go.run(); return; }
+            // הניתוח האוטומטי (בטעינה) רץ: עוצרים אותו אחרי השיר הנוכחי ואז מתחילים את הניתוח הרגיל
+            AnalysisService.stopRequested = true;
+            new Thread(() -> {
+                for (int k = 0; k < 600 && AnalysisService.running; k++) { try { Thread.sleep(100); } catch (InterruptedException ignored) { } }
+                if (getActivity() != null) getActivity().runOnUiThread(go); else go.run();
+            }).start();
         } catch (Exception e) {
             call.reject("startAnalysis failed: " + e.getMessage());
         }
+    }
+
+    /** ניתוח אוטומטי בזמן טעינה: on, ורשימת השירים שעוד לא נותחו (מתעדכנת מהממשק) */
+    @PluginMethod
+    public void setAutoAnalyze(PluginCall call) {
+        try {
+            boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+            if (call.getData().has("tracks")) {
+                JSONObject job = new JSONObject();
+                job.put("tracks", call.getData().getJSONArray("tracks"));
+                job.put("maxSeconds", call.getInt("maxSeconds", 480));
+                job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
+                AutoAnalyzeWorker.writeTodo(getContext(), job);
+            }
+            if (on != AutoAnalyzeWorker.enabled(getContext()) || on) AutoAnalyzeWorker.schedule(getContext(), on);
+            if (!on && AutoAnalyzeWorker.active) AnalysisService.stopRequested = true;
+            JSObject r = new JSObject(); r.put("on", on); call.resolve(r);
+        } catch (Exception e) {
+            call.reject("setAutoAnalyze failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void getAutoAnalyze(PluginCall call) {
+        JSObject r = new JSObject(); r.put("on", AutoAnalyzeWorker.enabled(getContext())); call.resolve(r);
     }
 
     @PluginMethod
@@ -193,6 +230,146 @@ public class MediaLibraryPlugin extends Plugin {
     @PluginMethod
     public void getVolumeSkip(PluginCall call) {
         JSObject r = new JSObject(); r.put("on", volumeSkip(getContext())); call.resolve(r);
+    }
+
+    /* ------------------- תמונות אמנים: מתמונה בתיקיית השירים או מהתמונה שבתוך הקובץ ------------------- */
+    // בתיקייה: קודם תמונה בשם האמן/artist, אחר כך folder/cover/front; אם אין - התמונה המוטמעת בשירים עצמם
+    private static final String[] FOLDER_NAMES = { "artist", "folder", "cover", "front", "albumart" };
+
+    /** הרשאה לתמונות (אנדרואיד 13+), כדי לקרוא folder.jpg וכדומה מתיקיות המוזיקה. בלי הרשאה: רק תמונות מוטמעות */
+    @PluginMethod
+    public void ensureImagePermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 33 || getPermissionState("images") == PermissionState.GRANTED) { JSObject r = new JSObject(); r.put("granted", true); call.resolve(r); return; }
+        requestPermissionForAlias("images", call, "imagePermCallback");
+    }
+
+    @PermissionCallback
+    private void imagePermCallback(PluginCall call) {
+        JSObject r = new JSObject(); r.put("granted", getPermissionState("images") == PermissionState.GRANTED); call.resolve(r);
+    }
+
+    /** items: [{key, name, paths}] -> img: {key: נתיב לתמונה מוקטנת באחסון האפליקציה, או "" אם לא נמצאה} */
+    @PluginMethod
+    public void artistImages(PluginCall call) {
+        final android.content.Context ctx = getContext();
+        new Thread(() -> {
+            JSObject img = new JSObject();
+            try {
+                JSONArray items = call.getData().getJSONArray("items");
+                File dir = new File(ctx.getFilesDir(), "artists");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject it = items.getJSONObject(i);
+                    String key = it.optString("key");
+                    JSONArray paths = it.optJSONArray("paths");
+                    String found = "";
+                    try { found = findArtistImage(dir, key, it.optString("name", ""), paths); } catch (Throwable ignored) { }
+                    img.put(key, found);
+                }
+            } catch (Exception ignored) { }
+            JSObject r = new JSObject(); r.put("img", img); call.resolve(r);
+        }).start();
+    }
+
+    private static String findArtistImage(File outDir, String key, String name, JSONArray paths) throws Exception {
+        if (paths == null || paths.length() == 0) return "";
+        MessageDigest md = MessageDigest.getInstance("SHA-1");
+        StringBuilder safe = new StringBuilder();
+        for (byte x : md.digest(key.getBytes(StandardCharsets.UTF_8))) { if (safe.length() >= 20) break; safe.append(String.format("%02x", x)); }
+        File out = new File(outDir, safe + ".jpg");
+        // 1. תמונה בתיקיית השירים (עד 3 תיקיות שונות)
+        java.util.LinkedHashSet<String> dirs = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < paths.length() && dirs.size() < 3; i++) { File p = new File(paths.getString(i)).getParentFile(); if (p != null) dirs.add(p.getAbsolutePath()); }
+        String nm = name.trim().toLowerCase();
+        for (String d : dirs) {
+            File[] files = new File(d).listFiles();
+            if (files == null) continue;
+            File best = null; int bestRank = 99;
+            for (File f : files) {
+                String fn = f.getName().toLowerCase();
+                int dot = fn.lastIndexOf('.');
+                if (dot <= 0) continue;
+                String ext = fn.substring(dot + 1), base = fn.substring(0, dot);
+                if (!ext.equals("jpg") && !ext.equals("jpeg") && !ext.equals("png") && !ext.equals("webp")) continue;
+                int rank = 99;
+                if (!nm.isEmpty() && base.equals(nm)) rank = 0;
+                else for (int k = 0; k < FOLDER_NAMES.length; k++) if (base.equals(FOLDER_NAMES[k]) || base.startsWith(FOLDER_NAMES[k] + "_") || base.startsWith(FOLDER_NAMES[k] + " ")) { rank = k + 1; break; }
+                if (rank < bestRank) { bestRank = rank; best = f; }
+            }
+            if (best != null) {
+                android.graphics.Bitmap b = decodeScaled(null, best.getAbsolutePath());
+                if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+            }
+        }
+        // 2. התמונה המוטמעת בקובץ השמע (כמו במחשב)
+        for (int i = 0; i < paths.length() && i < 4; i++) {
+            android.media.MediaMetadataRetriever mr = new android.media.MediaMetadataRetriever();
+            try {
+                mr.setDataSource(paths.getString(i));
+                byte[] pic = mr.getEmbeddedPicture();
+                if (pic != null && pic.length > 0) {
+                    android.graphics.Bitmap b = decodeScaled(pic, null);
+                    if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try { mr.release(); } catch (Exception ignored) { }
+            }
+        }
+        return "";
+    }
+
+    /** פענוח מוקטן (הצלע הקצרה כ-480 פיקסלים) */
+    private static android.graphics.Bitmap decodeScaled(byte[] data, String file) {
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        if (data != null) android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o); else android.graphics.BitmapFactory.decodeFile(file, o);
+        int minSide = Math.min(o.outWidth, o.outHeight);
+        if (minSide <= 0) return null;
+        int sample = 1; while (minSide / (sample * 2) >= 480) sample *= 2;
+        o = new android.graphics.BitmapFactory.Options();
+        o.inSampleSize = sample;
+        return data != null ? android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o) : android.graphics.BitmapFactory.decodeFile(file, o);
+    }
+
+    private static boolean saveJpeg(android.graphics.Bitmap b, File out) {
+        try (FileOutputStream os = new FileOutputStream(out)) { return b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, os); }
+        catch (Exception e) { return false; }
+        finally { b.recycle(); }
+    }
+
+    /* ------------------- שמירת קובץ טקסט בתיקיית ההורדות (סנכרון סימונים למחשב) ------------------- */
+    @PluginMethod
+    public void saveDownload(PluginCall call) {
+        String name = call.getString("name", "kauto.json");
+        String text = call.getString("text", "");
+        try {
+            byte[] data = text.getBytes(StandardCharsets.UTF_8);
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentResolver cr = getContext().getContentResolver();
+                Uri coll = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                // קובץ קודם שלנו באותו שם נמחק, כדי שלא ייווצר "kauto-marks (1).json"
+                try (Cursor c = cr.query(coll, new String[]{MediaStore.MediaColumns._ID}, MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[]{name}, null)) {
+                    if (c != null) while (c.moveToNext()) cr.delete(android.content.ContentUris.withAppendedId(coll, c.getLong(0)), null, null);
+                } catch (Exception ignore) { }
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = cr.insert(coll, v);
+                if (uri == null) throw new Exception("לא ניתן ליצור קובץ בהורדות");
+                try (OutputStream os = cr.openOutputStream(uri)) { if (os == null) throw new Exception("לא ניתן לכתוב"); os.write(data); }
+            } else {
+                File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                try (FileOutputStream os = new FileOutputStream(new File(dir, name))) { os.write(data); }
+            }
+            JSObject r = new JSObject(); r.put("path", "Download/" + name); call.resolve(r);
+        } catch (Exception e) {
+            call.reject(String.valueOf(e.getMessage()));
+        }
     }
 
     private String alias() {
@@ -413,6 +590,11 @@ public class MediaLibraryPlugin extends Plugin {
                 i.putExtra("playing", Boolean.TRUE.equals(call.getBoolean("playing", true)));
                 i.putExtra("title", call.getString("title", "Kauto"));
                 i.putExtra("artist", call.getString("artist", ""));
+                String art = call.getString("art", null);
+                if (art != null && art.startsWith("/")) i.putExtra("art", art);
+                Double dur = call.getDouble("duration"), pos = call.getDouble("position");
+                if (dur != null && dur > 0) i.putExtra("duration", (long) (dur * 1000));
+                if (pos != null && pos >= 0) i.putExtra("position", (long) (pos * 1000));
                 if (Build.VERSION.SDK_INT >= 26) getContext().startForegroundService(i); else getContext().startService(i);
             } else {
                 getContext().stopService(i);

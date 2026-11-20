@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 
 // מסך מעבדה (ניסיוני): סריקת שירים למנוע ההמלצות. שלב 1 - בקרות סריקה, התקדמות, שירים ארוכים ושגיאות.
 type Prog = { running: boolean; done: number; skipped: number; errors: number; total: number; perMinute: number; etaMinutes: number | null; current: string | null; message: string | null };
-type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number }; autoScan: boolean; progress: Prog };
+type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number; harmony?: number }; autoScan: boolean; progress: Prog };
 type Row = { id: number; title: string; duration: number; error?: string; artist_name?: string };
 
 const api = () => (window as any).electronAPI;
@@ -20,6 +20,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
   const [found, setFound] = useState<any[]>([]);
   const [nb, setNb] = useState<any>(null);
   const [exp, setExp] = useState<any>(null);
+  const [marksMsg, setMarksMsg] = useState('');
   const [clu, setClu] = useState<any>(null);
   const [cluBusy, setCluBusy] = useState(false);
   useEffect(() => { api().recClusterSummary().then(setClu).catch(() => {}); }, []);
@@ -61,7 +62,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
 
       {sum?.pending && (
         <div className="bg-[#181818] rounded-lg px-4 py-3 mb-3 text-sm flex flex-wrap items-center gap-x-5 gap-y-2">
-          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated})</span></span>
+          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated}{sum.pending.harmony ? ` · השלמת פרופיל הרמוני ${sum.pending.harmony}` : ''})</span></span>
           <label className="flex items-center gap-2 cursor-pointer text-xs text-[#b3b3b3]"><input type="checkbox" checked={!!sum.autoScan} onChange={async (e) => { await api().recSetAutoScan(e.target.checked); setSum(await api().recSummary()); }} className="accent-[#1ed760]" /> סרוק אוטומטית שירים חדשים אחרי הוספה או ריענון</label>
         </div>
       )}
@@ -236,6 +237,16 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             {exp.withoutFingerprint > 0 && <span className="text-[#ffb35c]"> {exp.withoutFingerprint} שירים בלי טביעה (קובץ חסר).</span>}
           </div>
         )}
+      </div>
+
+      <h2 className="font-bold mb-2">סנכרון סימונים עם הטלפון</h2>
+      <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">
+        <p className="text-[#b3b3b3] mb-3">"אהבתי", "פחות אהוב" וקבוצות סגנון. השינוי האחרון בכל שיר קובע, כך שאפשר לסמן בשני המכשירים. הייצוא שלמעלה כבר כולל אותם; כאן אפשר להעביר רק אותם (קובץ קטן).</p>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={async () => { const r = await api().recImportMarks(); if (r) setMarksMsg(`נקלטו מהטלפון: עודכנו ${r.applied} סימונים${r.styles ? `, ${r.styles} קבוצות סגנון` : ''}${r.unmatched ? ` · ${r.unmatched} שירים שלא נמצאו במחשב` : ''}`); }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5">קלוט מהטלפון (kauto-marks.json)</button>
+          <button onClick={async () => { const r = await api().recExportMarks(); if (r) setMarksMsg(`נשמר: ${r.file} (${r.count} סימונים). בטלפון: ייבוא מהמחשב ← בחר קבצים ← הקובץ הזה`); }} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5">ייצא סימונים בלבד</button>
+        </div>
+        {marksMsg && <div className="mt-3 text-xs text-[#b3b3b3] select-text">{marksMsg}</div>}
       </div>
 
       <h2 className="font-bold mb-2">בדיקת עשן (אריזה)</h2>

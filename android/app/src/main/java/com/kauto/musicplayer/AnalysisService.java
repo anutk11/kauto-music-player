@@ -177,7 +177,7 @@ public class AnalysisService extends Service {
         return new float[][] { vec, act };
     }
 
-    private JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+    static JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
         JSONObject r = new JSONObject();
         long t0 = System.currentTimeMillis();
         try {
@@ -195,6 +195,8 @@ public class AnalysisService extends Service {
             if (starts.length == 0) { r.put("status", "skipped_short"); return r; }
             float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
             for (int i = 0; i < starts.length; i++) AudioCore.buildPatch(d.samples, d.n, starts[i], mel, melBuf, i * AudioCore.PATCH * AudioCore.BANDS);
+            // פרופיל הרמוני (רבעי טונים) מאותם קטעים, זהה ל-core.ts
+            try { float[] h = AudioCore.harmonyProfile(d.samples, d.n, starts); if (h != null) r.put("harm", b64(h)); } catch (Throwable ignored) { }
             d = null; // משחררים את השמע לפני הרצת המודל
             float[][] out = embed(env, session, melBuf, starts.length);
             r.put("status", "done");
@@ -317,9 +319,11 @@ public class AnalysisService extends Service {
         return Base64.encodeToString(b.array(), Base64.NO_WRAP);
     }
 
-    private void appendResult(JSONObject r) {
+    private void appendResult(JSONObject r) { appendResult(this, r); }
+
+    static void appendResult(Context c, JSONObject r) {
         synchronized (LOCK) {
-            try (FileOutputStream o = new FileOutputStream(resultsFile(this), true)) {
+            try (FileOutputStream o = new FileOutputStream(resultsFile(c), true)) {
                 o.write((r.toString() + "\n").getBytes(StandardCharsets.UTF_8));
             } catch (Exception ignored) { }
         }

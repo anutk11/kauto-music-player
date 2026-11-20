@@ -7,13 +7,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
-import { actsMean, prepareActsWith, calibrate, createSimSpace, ACT_DIMS_N, type SimSpace } from './blend'
+import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
+import { buildRadioAdaptive, assignGroups, normalizeRadioOpts, thresholdsFor, personalize, harmonize, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
 import { kmeansSpherical, chooseK, clusterPenalty } from './cluster'
-import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS } from './core'
+import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS, HARM_DIMS, HARMONY_VERSION } from './core'
 
 type Progress = {
   running: boolean; done: number; skipped: number; errors: number; total: number
@@ -59,37 +60,111 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
   /* ----------------- שכנים (בדיקת איכות במעבדה) ----------------- */
   // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
-  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null } | null = null
+  let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null; harm: Float32Array; hasHarm: Uint8Array } | null = null
   let labels: string[] | null = null
-  let combined: { key: string; ix: any; space: SimSpace } | null = null
-  // בזמן סריקה לא טוענים מחדש את כל הווקטורים אחרי כל שיר (זה חוסם את התהליך הראשי בכל מעבר שיר):
-  // משתמשים באינדקס הקיים עד RELOAD_EVERY_MS, וטוענים מחדש בסוף הסריקה
+  let combined: { key: string; ix: any; space: SimSpace; stats: { mean: number; std: number }; legacyStd: number; center: Float32Array | null; kc: number } | null = null
+  // האינדקס (כל הווקטורים בזיכרון) נבנה מחדש ברקע, בחלקים, כשמשהו משתנה: התור החכם ממשיך לעבוד עם הקיים בינתיים,
+  // כך שהתהליך הראשי (והממשק) לא נתקע לשניות. בזמן סריקה בונים מחדש לכל היותר כל RELOAD_EVERY_MS, ובסוף הסריקה מיד.
+  // רק בפעם הראשונה (אין אינדקס בכלל) הבנייה סינכרונית; ובפועל היא קורית כבר בחימום שאחרי הפתיחה (warm)
   const RELOAD_EVERY_MS = 10 * 60 * 1000
-  let indexDirty = false, indexLoadedAt = 0
-  const invalidateIndex = () => { if (running && index) indexDirty = true; else { index = null; indexDirty = false } }
-  function loadIndex() {
-    if (index && (!indexDirty || Date.now() - indexLoadedAt < RELOAD_EVERY_MS)) return index
-    index = null; indexDirty = false; indexLoadedAt = Date.now()
-    const rows: any[] = db.prepare("SELECT track_id, vector, activations, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?").all(ALGO_VERSION)
+  let indexDirty = false, indexLoadedAt = 0, dirtyGen = 0
+  let rebuilding: Promise<void> | null = null, rebuildT: ReturnType<typeof setTimeout> | null = null
+  const tick = () => new Promise<void>((res) => setImmediate(res))
+  const IDX_SQL = "SELECT track_id, vector, activations, exclude_radio FROM track_analysis WHERE status = 'done' AND algo_version = ?"
+  type IdxRow = { id: number; v: Float32Array; a: Float32Array | null; x: boolean }
+  const convRow = (r: any): IdxRow => ({ id: r.track_id, v: bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), a: r.activations && r.activations.byteLength === ACT_DIMS_N * 4 ? bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength)) : null, x: !!r.exclude_radio })
+  function assembleIndex(rows: IdxRow[], harmRows: any[]) {
     const n = rows.length
     const vecs = new Float32Array(n * EMB_DIMS), ids: number[] = [], excl = new Uint8Array(n), rawAct = new Float32Array(n * ACT_DIMS_N), hasAct = new Uint8Array(n)
     rows.forEach((r, i) => {
-      vecs.set(bytesToF32(new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength)), i * EMB_DIMS); ids.push(r.track_id); excl[i] = r.exclude_radio ? 1 : 0
-      if (r.activations && r.activations.byteLength === ACT_DIMS_N * 4) { rawAct.set(bytesToF32(new Uint8Array(r.activations.buffer, r.activations.byteOffset, r.activations.byteLength)), i * ACT_DIMS_N); hasAct[i] = 1 }
+      vecs.set(r.v, i * EMB_DIMS); ids.push(r.id); excl[i] = r.x ? 1 : 0
+      if (r.a) { rawAct.set(r.a, i * ACT_DIMS_N); hasAct[i] = 1 }
     })
     const acMean = actsMean(rawAct, n, hasAct)
     const ac = prepareActsWith(rawAct, n, hasAct, acMean)
-    return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean })
+    // פרופילים הרמוניים (טבלה נפרדת; שירים שעוד לא הושלמו - בלי)
+    const harm = new Float32Array(n * HARM_DIMS), hasHarm = new Uint8Array(n), pos = new Map<number, number>(ids.map((id, i) => [id, i]))
+    for (const h of harmRows) {
+      const i = pos.get(h.track_id); if (i === undefined || h.profile.byteLength !== HARM_DIMS * 4) continue
+      harm.set(bytesToF32(new Uint8Array(h.profile.buffer, h.profile.byteOffset, h.profile.byteLength)), i * HARM_DIMS); hasHarm[i] = 1
+    }
+    return { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean, harm, hasHarm }
   }
+  /** בנייה ברקע: קריאה בדפים של 400 שירים עם הפסקות, החלפה בסוף, וחישוב מוקדם של מרחב הדמיון */
+  function rebuildAsync(): Promise<void> {
+    if (rebuilding) return rebuilding
+    const gen = dirtyGen
+    rebuilding = (async () => {
+      try {
+        const rows: IdxRow[] = []
+        let last = -1
+        for (;;) {
+          const page = db.prepare(IDX_SQL + ' AND track_id > ? ORDER BY track_id LIMIT 400').all(ALGO_VERSION, last) as any[]
+          for (const r of page) rows.push(convRow(r))
+          if (page.length < 400) break
+          last = page[page.length - 1].track_id
+          await tick()
+        }
+        const harmRows: any[] = []
+        last = -1
+        for (;;) {
+          const page = db.prepare('SELECT track_id, profile FROM track_harmony WHERE version = ? AND profile IS NOT NULL AND track_id > ? ORDER BY track_id LIMIT 2000').all(HARMONY_VERSION, last) as any[]
+          harmRows.push(...page)
+          if (page.length < 2000) break
+          last = page[page.length - 1].track_id
+          await tick()
+        }
+        await tick()
+        const next = assembleIndex(rows, harmRows)
+        index = next; indexLoadedAt = Date.now(); indexDirty = dirtyGen !== gen
+        await tick()
+        try { simCtx() } catch { /* יחושב בשימוש */ }
+      } finally { rebuilding = null }
+    })()
+    return rebuilding
+  }
+  const scheduleRebuild = (ms = 400) => { if (rebuildT) clearTimeout(rebuildT); rebuildT = setTimeout(() => { rebuildT = null; void rebuildAsync().catch(() => {}) }, ms) }
+  const invalidateIndex = () => {
+    dirtyGen++
+    if (!index) return
+    indexDirty = true
+    if (!running) { indexLoadedAt = 0; scheduleRebuild() }
+  }
+  function loadIndex() {
+    if (index) {
+      if (indexDirty && Date.now() - indexLoadedAt >= RELOAD_EVERY_MS && !rebuilding) scheduleRebuild(0)
+      return index
+    }
+    indexDirty = false; indexLoadedAt = Date.now()
+    return (index = assembleIndex((db.prepare(IDX_SQL).all(ALGO_VERSION) as any[]).map(convRow), db.prepare('SELECT track_id, profile FROM track_harmony WHERE version = ? AND profile IS NOT NULL').all(HARMONY_VERSION) as any[]))
+  }
+  /** אינדקס עדכני (לייצוא ולחישובים שחייבים לכלול את כל השירים): מחכה לבנייה שרצה, או בונה אם יש שינויים */
+  async function freshIndex() {
+    if (rebuilding) await rebuilding
+    if (index && indexDirty) await rebuildAsync()
+    return loadIndex()
+  }
+  /** חימום אחרי פתיחת התוכנה: בונה את האינדקס ואת מרחב הדמיון ברקע, כדי שהלחיצה הראשונה על התור החכם תהיה מהירה */
+  const warm = () => { if (!index && !rebuilding) void rebuildAsync().catch(() => {}) }
   /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
-  function simIndex(): SimSpace {
-    const ix = loadIndex(), w = getActWeight()
-    const key = w.toFixed(3)
-    if (combined && combined.ix === ix && combined.key === key) return combined.space
-    const space = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, ix.ids.length, w, ix.k)
-    combined = { key, ix, space }
-    return space
+  /** מרחב הדמיון: במצב יחסי הווקטור ממורכז (ממוצע הספרייה מופחת) והכיול מחושב מחדש. stats = דמיון של זוג אקראי, לספים יחסיים */
+  function simCtx() {
+    const ix = loadIndex(), w = getActWeight(), mode = getRadioOpts().simMode
+    const key = w.toFixed(3) + mode
+    if (combined && combined.ix === ix && combined.key === key) return combined
+    const n = ix.ids.length
+    const legacy = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, n, w, ix.k)
+    const legacyStd = spaceStats(legacy).std
+    let space = legacy, center: Float32Array | null = null, kc = ix.k
+    if (mode === 'relative') {
+      center = meanVector(ix.vecs, EMB_DIMS, n)
+      kc = calibrateCentered(ix.vecs, EMB_DIMS, ix.ac, n, ix.hasAct, center)
+      space = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, n, w, kc, center)
+    }
+    combined = { key, ix, space, stats: spaceStats(space), legacyStd, center, kc }
+    return combined
   }
+  function simIndex(): SimSpace { return simCtx().space }
   function styleLabels(): string[] {
     if (labels) return labels
     const m = findModel()
@@ -128,18 +203,110 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     db.prepare('INSERT INTO rec_feedback (track_id, positive, vec_dev, act_dev, ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET positive = excluded.positive, ts = excluded.ts')
       .run(trackId, positive ? 1 : 0, p.vec_dev, p.act_dev, Date.now())
   }
-  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
-    if (isDisliked(kind, id)) { db.prepare('DELETE FROM rec_dislikes WHERE kind = ? AND id = ?').run(kind, id); if (kind === 'track') setFeedback(id, null); return false }
-    db.prepare('INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES (?, ?)').run(kind, id)
-    if (kind === 'track') { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); setFeedback(id, false) }
+  // תיעוד זמן השינוי של כל סימון (לסנכרון). נרשם רק כשהמצב באמת משתנה
+  const isLiked = (id: number) => !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(id)
+  const markOn = (k: MarkKind, id: number) => (k === 'like' ? isLiked(id) : isDisliked(k === 'dt' ? 'track' : 'artist', id))
+  const noteMark = (k: MarkKind, id: number, on: boolean, ts = Date.now()) =>
+    db.prepare('INSERT INTO rec_mark_state (kind, id, on_, ts) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET on_ = excluded.on_, ts = excluded.ts').run(k, id, on ? 1 : 0, ts)
+  /** קובע מצב סימון (כולל הכללים: לייק מבטל פחות אהוב לאותו שיר ולהפך). מחזיר האם השתנה */
+  function setMark(k: MarkKind, id: number, on: boolean, ts = Date.now()): boolean {
+    if (markOn(k, id) === on) return false
+    if (k === 'da') { if (on) db.prepare("INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES ('artist', ?)").run(id); else db.prepare("DELETE FROM rec_dislikes WHERE kind = 'artist' AND id = ?").run(id); noteMark(k, id, on, ts); return true }
+    if (k === 'like') {
+      if (!on) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); setFeedback(id, null) }
+      else { db.prepare('INSERT OR IGNORE INTO rec_likes (track_id) VALUES (?)').run(id); if (isDisliked('track', id)) { db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(id); noteMark('dt', id, false, ts) } setFeedback(id, true) }
+    } else {
+      if (!on) { db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(id); setFeedback(id, null) }
+      else { db.prepare("INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES ('track', ?)").run(id); if (isLiked(id)) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); noteMark('like', id, false, ts) } setFeedback(id, false) }
+    }
+    noteMark(k, id, on, ts)
     return true
   }
+  function toggleDislike(kind: 'track' | 'artist', id: number): boolean {
+    const k: MarkKind = kind === 'track' ? 'dt' : 'da', on = !markOn(k, id)
+    setMark(k, id, on)
+    return on
+  }
   function toggleLike(trackId: number): boolean {
-    if (db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId)) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(trackId); setFeedback(trackId, null); return false }
-    db.prepare('INSERT OR IGNORE INTO rec_likes (track_id) VALUES (?)').run(trackId)
-    db.prepare("DELETE FROM rec_dislikes WHERE kind = 'track' AND id = ?").run(trackId) // לייק מבטל "פחות אהוב" על אותו שיר
-    setFeedback(trackId, true)
-    return true
+    const on = !isLiked(trackId)
+    setMark('like', trackId, on)
+    return on
+  }
+
+  /* ----------------- סנכרון סימונים עם הטלפון ----------------- */
+  async function trackRefs(ids: number[]): Promise<Map<number, TrackRef>> {
+    const out = new Map<number, TrackRef>()
+    const setFp = db.prepare('UPDATE track_analysis SET fingerprint = ? WHERE track_id = ?')
+    for (const id of ids) {
+      const r = db.prepare('SELECT t.title, t.file_path, t.duration, ar.name AS artist, a.fingerprint FROM tracks t LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN track_analysis a ON a.track_id = t.id WHERE t.id = ?').get(id) as any
+      if (!r) continue
+      let fp: string | null = r.fingerprint || null
+      if (!fp) { try { fp = await fingerprintFile(r.file_path); setFp.run(fp, id) } catch { fp = null } }
+      out.set(id, { fp, file: String(r.file_path || '').split(/[\\/]/).pop() || null, title: r.title, artist: r.artist || '', dur: r.duration ?? null })
+    }
+    return out
+  }
+  /** כל הסימונים (פעילים, וביטולים מהשנה האחרונה) עם זיהוי השיר/האמן, לטלפון */
+  async function marksPayload(): Promise<MarksPayload> {
+    const state = new Map<string, { on: boolean; ts: number }>()
+    for (const r of db.prepare('SELECT kind, id, on_, ts FROM rec_mark_state').all() as any[]) state.set(r.kind + ':' + r.id, { on: !!r.on_, ts: r.ts })
+    const raw: { k: MarkKind; id: number; on: boolean }[] = []
+    for (const r of db.prepare('SELECT track_id FROM rec_likes').all() as any[]) raw.push({ k: 'like', id: r.track_id, on: true })
+    for (const r of db.prepare('SELECT kind, id FROM rec_dislikes').all() as any[]) raw.push({ k: r.kind === 'track' ? 'dt' : 'da', id: r.id, on: true })
+    const yearAgo = Date.now() - 365 * 86400e3
+    for (const [key, v] of state) if (!v.on && v.ts > yearAgo) { const [k, id] = key.split(':'); raw.push({ k: k as MarkKind, id: Number(id), on: false }) }
+    const refs = await trackRefs([...new Set(raw.filter((m) => m.k !== 'da').map((m) => m.id))])
+    const artistName = (id: number) => (db.prepare('SELECT name FROM artists WHERE id = ?').get(id) as any)?.name as string | undefined
+    const items: MarkItem[] = []
+    for (const m of raw) {
+      const ts = state.get(m.k + ':' + m.id)?.ts ?? 0
+      if (m.k === 'da') { const a = artistName(m.id); if (a) items.push({ k: m.k, on: m.on, ts, a }) }
+      else { const t = refs.get(m.id); if (t) items.push({ k: m.k, on: m.on, ts, t }) }
+    }
+    const styles = (db.prepare('SELECT a.name, s.grp FROM artist_style s JOIN artists a ON a.id = s.artist_id').all() as any[]).map((r) => ({ a: r.name, g: r.grp }))
+    return { format: 'kauto-marks', version: 1, from: 'pc', createdAt: Date.now(), items, styles }
+  }
+  /** קליטת סימונים מהטלפון: השינוי המאוחר מנצח; קבוצת סגנון רק לאמן שאין לו קבוצה כאן */
+  async function importMarks(p: MarksPayload) {
+    if (!p || p.format !== 'kauto-marks' || !Array.isArray(p.items)) throw new Error('קובץ סימונים לא תקין')
+    const all = db.prepare('SELECT t.id, t.title, t.file_path, t.duration, ar.name AS artist, a.fingerprint FROM tracks t LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN track_analysis a ON a.track_id = t.id').all() as any[]
+    const byFp = new Map<string, number>()
+    for (const r of all) if (r.fingerprint) byFp.set(r.fingerprint, r.id)
+    const ix = refIndex(all.map((r) => ({ id: r.id, title: r.title, artist: r.artist || '', dur: r.duration ?? null, file: String(r.file_path || '').split(/[\\/]/).pop() || null, path: r.file_path as string })))
+    // שירים בלי טביעה שמורה: גדלי הקבצים נקראים פעם אחת (רק אם צריך), ואז טביעה לקבצים באותו גודל בלבד
+    let bySize: Map<number, any[]> | null = null
+    const sizeMap = async () => {
+      if (bySize) return bySize
+      bySize = new Map()
+      for (const r of all) { if (r.fingerprint) continue; try { const sz = (await fs.promises.stat(r.file_path)).size; const a = bySize.get(sz); if (a) a.push(r); else bySize.set(sz, [r]) } catch { /* חסר */ } }
+      return bySize
+    }
+    const resolveTrack = async (t: TrackRef): Promise<number | null> => {
+      if (t.fp && byFp.has(t.fp)) return byFp.get(t.fp)!
+      for (const c of ix.fileCands(t)) {
+        try { const st = await fs.promises.stat((c as any).path); if (!t.fp || st.size === fpSize(t.fp)) return c.id } catch { /* חסר */ }
+      }
+      if (t.fp) for (const r of (await sizeMap()).get(fpSize(t.fp)) || []) { if (r.fingerprint) { if (r.fingerprint === t.fp) return r.id; continue } try { const f = await fingerprintFile(r.file_path); r.fingerprint = f; byFp.set(f, r.id); if (f === t.fp) return r.id } catch { /* חסר */ } }
+      return ix.byName(t)?.id ?? null
+    }
+    const artistByName = new Map<string, number>()
+    for (const r of db.prepare('SELECT id, name FROM artists').all() as any[]) artistByName.set(String(r.name).trim().toLowerCase(), r.id)
+    // לייק ו"פחות אהוב" לשיר סותרים זה את זה: שינוי מקומי באחד מהם נחשב שינוי של השיר
+    const tsOf = (k: MarkKind, id: number) => ((db.prepare('SELECT ts FROM rec_mark_state WHERE kind = ? AND id = ?').get(k, id) as any)?.ts ?? 0) as number
+    const local = (k: MarkKind, id: number) => ({ on: markOn(k, id), ts: k === 'da' ? tsOf(k, id) : Math.max(tsOf('like', id), tsOf('dt', id)) })
+    let applied = 0, unmatched = 0, styles = 0
+    // לפי סדר זמנים, כדי שכללי "לייק מבטל פחות אהוב" יתנהגו כמו במכשיר שבו נעשו
+    for (const it of [...p.items].sort((x, y) => x.ts - y.ts)) {
+      const id = it.k === 'da' ? artistByName.get(String(it.a || '').trim().toLowerCase()) ?? null : it.t ? await resolveTrack(it.t) : null
+      if (id == null) { unmatched++; continue }
+      if (shouldApply(it, local(it.k, id)) && setMark(it.k, id, it.on, it.ts || Date.now())) applied++
+    }
+    for (const s of p.styles || []) {
+      const id = artistByName.get(String(s.a || '').trim().toLowerCase())
+      if (id != null && s.g && !styleOfArtist(id)) { setArtistStyle(id, s.g); styles++ }
+    }
+    if (applied || styles) invalidateIndex()
+    return { applied, unmatched, styles, total: p.items.length }
   }
   /** מצב הלמידה: כמה משוב, המשקל הידני, הנלמד, והאפקטיבי בשימוש */
   function feedbackSummary() {
@@ -201,7 +368,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       for (let k = 0; k < 2000; k++) { const a = Math.floor(Math.random() * rows.length), b = Math.floor(Math.random() * rows.length); maxErr = Math.max(maxErr, Math.abs(dot(full(a), full(b)) - dot(rd(a), rd(b)))) }
     }
     // סגנונות דיסקוגס (400 פעילויות אחרי הכנה: שורש, מרכוז, נרמול), באותו סדר שורות; שורה בלי פעילויות = אפסים
-    const ixa = loadIndex(), posA = new Map<number, number>(ixa.ids.map((id, i) => [id, i]))
+    const ixa = await freshIndex(), posA = new Map<number, number>(ixa.ids.map((id, i) => [id, i]))
     // קבוצת הסגנון שהמחשב משתמש בה בפועל לכל שיר (מסומן לפי האמן, או משויך לפי הקרבה), כדי שהטלפון יחסום בדיוק אותם מעברים
     const gr = groupsFor(ixa)
     const abuf = Buffer.alloc(rows.length * ACT_DIMS_N * bpv)
@@ -215,6 +382,15 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       clusterCos: cl ? cl.cos : null,
       // ההגדרות שהמחשב משתמש בהן בפועל (כולל משקל הסגנונות שנלמד ממשוב), כדי שהתור בטלפון יתנהג אותו דבר
       radio: { ...getRadioOpts(), actWeight: getActWeight() }, weights: getWeights(),
+      // מרחב הדמיון של המחשב (מרכז, כיול, פיזור), כדי שהטלפון ישתמש בדיוק באותם ערכים
+      harmony: (() => {
+        if (!ixa.hasHarm.some((x) => x)) return null
+        const hb = Buffer.alloc(rows.length * HARM_DIMS * 2), has: number[] = []
+        rows.forEach((r, ri) => { const i = posA.get(r.track_id); const ok = i !== undefined && ixa.hasHarm[i] === 1; has.push(ok ? 1 : 0); if (ok) hb.set(f32ToF16Bytes(ixa.harm.subarray(i! * HARM_DIMS, (i! + 1) * HARM_DIMS)), ri * HARM_DIMS * 2) })
+        return { dims: HARM_DIMS, version: HARMONY_VERSION, dtype: 'f16', b64: hb.toString('base64'), has: Buffer.from(Uint8Array.from(has)).toString('base64') }
+      })(),
+      marks: await marksPayload(),
+      space: (() => { const c = simCtx(); return c.center ? { center: Array.from(c.center, (v) => Math.round(v * 1e7) / 1e7), kc: c.kc, mean: c.stats.mean, std: c.stats.std, legacyStd: c.legacyStd } : null })(),
     }
     await fs.promises.mkdir(dir, { recursive: true })
     await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
@@ -225,16 +401,32 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   /* ----------------- תור חכם ----------------- */
-  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight']
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight']
   const getRadioOpts = (): RadioOpts => {
-    const o: any = { ...RADIO_DEFAULTS }
+    const o: any = {}
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
-    return o
+    const mode = getSetting('radio_simMode', ''); if (mode) o.simMode = mode
+    return normalizeRadioOpts(o)
   }
   const setRadioOpts = (p: Partial<RadioOpts>) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5] }
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
+    if (p.simMode === 'legacy' || p.simMode === 'relative') setSetting('radio_simMode', p.simMode)
     return getRadioOpts()
+  }
+  /** לחלון ההגדרות ולמעבדה: כמה דומים שני שירים אקראיים בספרייה, ומה הסף בפועל */
+  function radioStats() {
+    const ix = loadIndex()
+    if (!ix.ids.length) return null
+    const c = simCtx(), o = getRadioOpts(), th = thresholdsFor(o, c.stats, c.legacyStd)
+    return { mode: o.simMode, mean: c.stats.mean, std: c.stats.std, minScore: th.minScore, floor: th.relax.floor, n: ix.ids.length, skips: (db.prepare('SELECT COUNT(*) n FROM rec_skips').get() as any).n }
+  }
+  /** דילוג מהיר על שיר שהתור החכם הציע: נשמר כאות שלילי חלש (רק אם השיר באמת הוצע), 60 הימים האחרונים */
+  function recordSkip(trackId: number) {
+    if (!db.prepare('SELECT 1 FROM rec_picks WHERE track_id = ?').get(trackId)) return false
+    db.prepare('INSERT INTO rec_skips (track_id, ts) VALUES (?, ?)').run(trackId, Date.now())
+    db.prepare('DELETE FROM rec_skips WHERE ts < ?').run(Date.now() - 60 * 86400e3)
+    return true
   }
   /* ----------------- סגנונות שהתגלו אוטומטית (אשכולות) ----------------- */
   let clusterCache: { ofTrack: Map<number, number>; cos: number[][] } | null = null
@@ -251,7 +443,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     if (clustering) return null
     clustering = true
     try {
-      const ix = loadIndex()
+      const ix = await freshIndex()
       if (ix.ids.length < 200) return { error: 'צריך לפחות 200 שירים מנותחים' }
       const k = chooseK(ix.ids.length)
       const r = await kmeansSpherical(ix.vecs, EMB_DIMS, ix.ids.length, k, {}, () => new Promise<void>((res) => setImmediate(res)))
@@ -266,7 +458,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   /** מחשב מחדש אם אין אשכולות, או אם מספר השירים המנותחים השתנה ביותר מ-10% */
   async function maybeClusters() {
     try {
-      const n = loadIndex().ids.length, was = Number(getSetting('cluster_n', '0'))
+      const n = (await freshIndex()).ids.length, was = Number(getSetting('cluster_n', '0'))
       if (n >= 200 && (!was || Math.abs(n - was) > was * 0.1)) await computeClusters()
     } catch { /* לא קריטי */ }
   }
@@ -356,9 +548,11 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const seedIdx = usable.map((id) => idxOf.get(id)!)
     if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
     seedIds = usable
-    const opts = getRadioOpts(), w = getWeights()
+    const opts = getRadioOpts(), w0 = getWeights()
     // וקטור המקור: ממוצע שירי המקור, מנורמל (בווקטורים המשולבים עם הסגנונות)
-    const space = simIndex()
+    const ctx = simCtx(), space = ctx.space
+    const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
+    const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
     const q = space.query(seedIdx)
 
     const skip = new Set<number>([...excludeIds, ...historyIds])
@@ -388,14 +582,25 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
 
     const cands = top.map(({ i, s }) => {
       const id = ix.ids[i], a = artistOf.get(id) ?? null
-      const cp = cl && seedCl >= 0 ? clusterPenalty(cl.cos, seedCl, cl.ofTrack.get(id) ?? -1, opts.clusterPenalty) : 0
+      const cp = cl && seedCl >= 0 ? clusterPenalty(cl.cos, seedCl, cl.ofTrack.get(id) ?? -1, opts.clusterPenalty * ps) : 0
       const score = s - cp - (a != null && seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(id) ? w.dislikeTrack : 0) - (a != null && disA.has(a) ? w.dislikeArtist : 0)
       return { idx: i, artistId: a, score }
     })
+    // טעם אישי ודילוגים (במצב היחסי בלבד, כדי שהמצב הישן יישאר בדיוק כמו קודם)
+    let taste = false
+    if (th.relative) {
+      const likeIdx: number[] = [], disIdx: number[] = []
+      for (const r of db.prepare('SELECT track_id FROM rec_likes').all() as any[]) { const i = idxOf.get(r.track_id); if (i !== undefined) likeIdx.push(i) }
+      for (const id of disT) { const i = idxOf.get(id); if (i !== undefined) disIdx.push(i) }
+      const skipCnt = new Map<number, number>()
+      for (const r of db.prepare('SELECT track_id, COUNT(*) n FROM rec_skips GROUP BY track_id').all() as any[]) skipCnt.set(r.track_id, r.n)
+      taste = personalize(cands, space, likeIdx, disIdx, (i) => skipCnt.get(ix.ids[i]) || 0, opts, th.unit).taste
+      harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
+    }
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
-    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix).groupOf)
+    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax)
     recordPicks(ix, seedIdx, top.map((t) => t.i), picked, getActWeight())
-    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null }
+    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
   }
 
   function neighbors(trackId: number, k = 5) {
@@ -412,7 +617,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const w = getWeights()
     const qTrack = trackRow(trackId)
     const info = db.prepare('SELECT artist_id FROM tracks WHERE id = ?')
-    const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1, cPen = getRadioOpts().clusterPenalty
+    const cx = simCtx(), cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1, cPen = getRadioOpts().clusterPenalty * thresholdsFor(getRadioOpts(), cx.stats, cx.legacyStd).penaltyScale
     const head = scored.slice(0, 150)
     const duplicateCount = head.filter((x) => x.dup).length // עותקים זהים של אותו שיר בספרייה: לא מוצגים כהתאמה
     const pool = head.filter((x) => !x.dup).map(({ i, s }) => {
@@ -515,7 +720,13 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       patches=excluded.patches, duration_sec=excluded.duration_sec, decode_ms=excluded.decode_ms, infer_ms=excluded.infer_ms, fingerprint=excluded.fingerprint,
       exclude_radio=excluded.exclude_radio, error=excluded.error, analyzed_at=excluded.analyzed_at`)
 
+  const upsertHarm = db.prepare('INSERT INTO track_harmony (track_id, version, profile) VALUES (?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET version = excluded.version, profile = excluded.profile')
+  function saveHarmony(trackId: number, h: Float32Array | null | undefined) {
+    upsertHarm.run(trackId, HARMONY_VERSION, h && h.length === HARM_DIMS ? Buffer.from(f32ToBytes(h)) : null)
+  }
   function save(t: any, r: any) {
+    if (r.status === 'harmony') { saveHarmony(t.id, r.harmony); return } // השלמה הרמונית לשיר שכבר נותח
+    if (r.harmony !== undefined) saveHarmony(t.id, r.harmony)
     const done = r.status === 'done'
     upsert.run({
       track_id: t.id, status: r.status, algo_version: ALGO_VERSION,
@@ -538,6 +749,15 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       LEFT JOIN track_analysis a ON a.track_id = t.id
       WHERE a.track_id IS NULL OR a.status = 'error' OR (a.status = 'done' AND a.algo_version != ?)
       ORDER BY RANDOM() ${limit > 0 ? 'LIMIT ' + Math.floor(limit) : ''}`).all(ALGO_VERSION)
+    // השלמה הרמונית: שירים שכבר נותחו (באותה גרסה) אבל בלי פרופיל הרמוני. רק פענוח, בלי המודל, ובסוף התור
+    const harmRows: any[] = limit > 0 ? [] : db.prepare(`
+      SELECT t.id, t.title, t.file_path, t.duration FROM tracks t
+      JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' AND a.algo_version = ?
+      LEFT JOIN track_harmony h ON h.track_id = t.id
+      WHERE h.track_id IS NULL OR h.version != ?
+      ORDER BY RANDOM()`).all(ALGO_VERSION, HARMONY_VERSION)
+    for (const r of harmRows) r.harmonyOnly = true
+    rows.push(...harmRows)
     if (!fs.existsSync(ffmpegBin())) {
       stats.message = 'ffmpeg.exe לא נמצא. הרץ בתיקיית הפרויקט: node node_modules\\ffmpeg-static\\install.js'
       emit(); return progress()
@@ -551,8 +771,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         const limitSec = maxSeconds()
         for (const t of rows) {
           if (stopRequested) break
-          stats.current = t.title; 
+          stats.current = (t.harmonyOnly ? 'השלמת הרמוניה: ' : '') + t.title
           let r: any
+          if (t.harmonyOnly) {
+            r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES, harmonyOnly: true })
+            if (r.status === 'error' && /ENOENT|EACCES|נעצר באמצע/.test(r.error || '')) { stats.message = 'הסריקה נעצרה: ' + r.error; break }
+            if (r.status === 'harmony') { save(t, r); stats.done++; invalidateIndex() } else { saveHarmony(t.id, null); stats.skipped++ } // שגיאה/ארוך: מסמנים כדי לא לנסות שוב בכל סריקה
+            emit(); continue
+          }
           if (isTooLong(t.duration, limitSec)) r = { status: 'skipped_long', durationSec: t.duration } // תגית אומרת שארוך: לא מפענחים בכלל
           else {
             // קובץ זהה (אותה טביעת אצבע) שכבר נותח, למשל עותק בתיקייה אחרת: מעתיקים את הניתוח במקום לפענח שוב
@@ -561,6 +787,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
             const same = fp && db.prepare("SELECT * FROM track_analysis WHERE fingerprint = ? AND status = 'done' AND algo_version = ? AND track_id != ? LIMIT 1").get(fp, ALGO_VERSION, t.id)
             if (same) {
               r = { status: 'done', vector: bytesToF32(new Uint8Array(same.vector.buffer, same.vector.byteOffset, same.vector.byteLength)), activations: bytesToF32(new Uint8Array(same.activations.buffer, same.activations.byteOffset, same.activations.byteLength)), patches: same.patches, durationSec: same.duration_sec, decodeMs: 0, inferMs: 0 }
+              const sh = db.prepare('SELECT profile FROM track_harmony WHERE track_id = ? AND version = ?').get(same.track_id, HARMONY_VERSION) as any
+              if (sh?.profile) r.harmony = bytesToF32(new Uint8Array(sh.profile.buffer, sh.profile.byteOffset, sh.profile.byteLength))
             } else {
               r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES })
             }
@@ -576,7 +804,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       } catch (e: any) {
         stats.message = 'שגיאה בהפעלת הסריקה: ' + String(e?.message || e)
       } finally {
-        running = false; stats.current = null; index = null; indexDirty = false; emit()
+        running = false; stats.current = null; if (index && indexDirty) { indexLoadedAt = 0; scheduleRebuild(0) } emit()
         void maybeClusters() // סגנונות שהתגלו: מחשבים מחדש אחרי סריקה אם מספר השירים המנותחים השתנה
       }
     })()
@@ -606,6 +834,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         fresh: db.prepare('SELECT COUNT(*) n FROM tracks t LEFT JOIN track_analysis a ON a.track_id = t.id WHERE a.track_id IS NULL').get().n,
         errors: c('error'),
         outdated: db.prepare("SELECT COUNT(*) n FROM track_analysis WHERE status = 'done' AND algo_version != ?").get(ALGO_VERSION).n,
+        // שירים שנותחו אבל עוד בלי פרופיל הרמוני: הסריקה הבאה משלימה אותם (רק פענוח, בלי המודל)
+        harmony: db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_harmony h ON h.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (h.track_id IS NULL OR h.version != ?)").get(ALGO_VERSION, HARMONY_VERSION).n,
       },
       autoScan: getSetting('auto_scan_new', '0') === '1',
       excludedFromRadio: db.prepare('SELECT COUNT(*) n FROM track_analysis WHERE exclude_radio = 1').get().n,
@@ -628,7 +858,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),
