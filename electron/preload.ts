@@ -71,6 +71,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   recArtistStyle: (artistId: number) => ipcRenderer.invoke('rec-artist-style', artistId),
   recGetRadioOpts: () => ipcRenderer.invoke('rec-get-radio-opts'),
   recSetRadioOpts: (o: any) => ipcRenderer.invoke('rec-set-radio-opts', o),
+  recRadioStats: () => ipcRenderer.invoke('rec-radio-stats'),
+  recSkip: (trackId: number) => ipcRenderer.invoke('rec-skip', trackId),
   recExport: (half: boolean) => ipcRenderer.invoke('rec-export', half),
   onRecProgress: listen('rec-progress'),
 

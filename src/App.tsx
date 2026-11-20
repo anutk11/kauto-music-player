@@ -496,8 +496,10 @@ export default function App() {
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
   const [smartOpen, setSmartOpen] = useState(false);
-  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number } | null>(null);
+  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number; simMode?: "relative" | "legacy"; minZ?: number; tasteWeight?: number; skipPenalty?: number } | null>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recGetRadioOpts().then(setSmartOpts).catch(() => {}); }, [smartOpen]);
+  const [smartStats, setSmartStats] = useState<any>(null);
+  useEffect(() => { if (smartOpen) (window as any).electronAPI.recRadioStats?.().then(setSmartStats).catch(() => {}); }, [smartOpen, smartOpts?.simMode, smartOpts?.minZ, smartOpts?.actWeight]);
   const saveSmart = async (patch: any) => { setSmartOpts((o) => (o ? { ...o, ...patch } : o)); setSmartOpts(await (window as any).electronAPI.recSetRadioOpts(patch)); };
   const [showQueue, setShowQueue] = useState(false);
   const [queueTab, setQueueTab] = useState<'queue' | 'history'>('queue');
@@ -761,7 +763,7 @@ export default function App() {
   mediaRef.current = (a) => {
     if (a === 'play') { if (!isPlaying) togglePlay(); }
     else if (a === 'pause') { if (isPlaying) togglePlay(); }
-    else if (a === 'next') goNext();
+    else if (a === 'next') goNext(true);
     else if (a === 'prev') goPrev();
   };
   useEffect(() => {
@@ -1035,8 +1037,11 @@ export default function App() {
     if (a.paused) a.play().catch(() => undefined); else a.pause();
   };
 
-  const goNext = async () => {
+  // שירים שהתור החכם הציע: דילוג מהיר (פחות מ-30 שניות) עליהם נרשם כאות שלילי חלש למנוע
+  const radioIdsRef = useRef<Set<number>>(new Set());
+  const goNext = async (user = false) => {
     const a = audioRef.current;
+    if (user && curItem && a && a.currentTime < 30 && radioIdsRef.current.has(curItem.track.id)) (window as any).electronAPI.recSkip?.(curItem.track.id)?.catch?.(() => {});
     if (idx < queue.length - 1) { setIdx(idx + 1); return; }
     if (repeat === 'all' && queue.length > 0) {
       if (queue.length === 1 && a) { a.currentTime = 0; a.play().catch(() => undefined); } else setIdx(0);
@@ -1051,6 +1056,7 @@ export default function App() {
         const played = queue.slice(Math.max(0, idx - 29), idx + 1).map((q) => q.track.id);
         const r = await (window as any).electronAPI.recRadio(seeds, played, queue.map((q) => q.track.id), 20);
         more = r.tracks;
+        for (const t of more) radioIdsRef.current.add(t.id);
         if (more.length && !radioSeeds.current) radioSeeds.current = r.seeds;
         if (!more.length) { radioWhy = RADIO_WHY[r.reason as string] || (r.error ? `שגיאה: ${r.error}` : ''); radioReason = r.reason || 'error'; }
         else if (r.mode === 'nearest') nearest = true;
@@ -1116,7 +1122,7 @@ export default function App() {
       : null;
     ms.setActionHandler('play', () => togglePlayRef.current());
     ms.setActionHandler('pause', () => togglePlayRef.current());
-    ms.setActionHandler('nexttrack', () => goNextRef.current());
+    ms.setActionHandler('nexttrack', () => goNextRef.current(true));
     ms.setActionHandler('previoustrack', () => goPrevRef.current());
   }, [curItem?.uid, curArtist?.image_path]);
 
@@ -2084,17 +2090,42 @@ export default function App() {
       )}
 
       {smartOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center" onClick={() => setSmartOpen(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-[420px] p-6 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" onClick={() => setSmartOpen(false)}>
+          <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[420px] max-h-[90vh] overflow-y-auto p-4 sm:p-6 shadow-2xl">
             <div className="font-black text-xl mb-1">הגדרות תור חכם</div>
             <div className="text-sm text-[#b3b3b3] mb-5">חל על "רדיו מהשיר" ועל ההמשך האוטומטי כשהתור נגמר</div>
             {!smartOpts ? <Loader2 className="animate-spin mx-auto" /> : (
               <div className="space-y-5 text-sm">
-                <label className="block">
-                  <div className="flex justify-between mb-1"><span>רמת דמיון מינימלית</span><b dir="ltr">{smartOpts.minScore.toFixed(2)}</b></div>
-                  <input type="range" min={0.6} max={0.98} step={0.01} value={smartOpts.minScore} onChange={(e) => saveSmart({ minScore: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                  <div className="text-xs text-[#b3b3b3] mt-1">גבוה יותר = פחות שירים, אבל קרובים יותר</div>
-                </label>
+                <div>
+                  <div className="mb-1">שיטת התאמה</div>
+                  <div className="flex gap-1">
+                    {([['relative', 'יחסית (מומלץ)'], ['legacy', 'הישנה']] as const).map(([v, l]) => (
+                      <button key={v} onClick={() => saveSmart({ simMode: v })} className={`px-3 py-1 rounded-full text-xs transition ${(smartOpts.simMode ?? 'relative') === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{l}</button>
+                    ))}
+                  </div>
+                  <div className="text-xs text-[#b3b3b3] mt-1">{(smartOpts.simMode ?? 'relative') === 'relative' ? 'משווה כל שיר לשאר הספרייה שלך, כך שגם בסגנונות שקטים הוא נשאר באותו סגנון. הישנה = כמו קודם, להשוואה' : 'סף קבוע, כמו בגרסאות הקודמות'}</div>
+                  {smartStats && <div className="text-xs text-[#7f7f7f] mt-1" dir="rtl">בספרייה שלך: שני שירים אקראיים דומים בממוצע ב-{smartStats.mean.toFixed(2)} (פיזור {smartStats.std.toFixed(2)}); הסף עכשיו {smartStats.minScore.toFixed(2)} · {smartStats.n} שירים מנותחים</div>}
+                </div>
+                {(smartOpts.simMode ?? 'relative') === 'relative' ? (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>קפדנות התאמה</span><b dir="ltr">{(smartOpts.minZ ?? 2).toFixed(1)}</b></div>
+                    <input type="range" min={1} max={3.5} step={0.1} value={smartOpts.minZ ?? 2} onChange={(e) => saveSmart({ minZ: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">כמה השיר הבא צריך להיות קרוב יותר משיר אקראי. גבוה יותר = קרוב יותר, פחות מגוון</div>
+                  </label>
+                ) : (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>רמת דמיון מינימלית</span><b dir="ltr">{smartOpts.minScore.toFixed(2)}</b></div>
+                    <input type="range" min={0.6} max={0.98} step={0.01} value={smartOpts.minScore} onChange={(e) => saveSmart({ minScore: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">גבוה יותר = פחות שירים, אבל קרובים יותר</div>
+                  </label>
+                )}
+                {(smartOpts.simMode ?? 'relative') === 'relative' && (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>טעם אישי</span><b dir="ltr">{(smartOpts.tasteWeight ?? 0.6).toFixed(1)}</b></div>
+                    <input type="range" min={0} max={1.5} step={0.1} value={smartOpts.tasteWeight ?? 0.6} onChange={(e) => saveSmart({ tasteWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים שקרובים למה שאהבת ורחוקים ממה שסימנת "פחות אהוב" (מ-5 סימונים). דילוג מהיר על שיר שהוצע מוריד אותו קצת. 0 = כבוי</div>
+                  </label>
+                )}
                 <label className="block">
                   <div className="flex justify-between mb-1"><span>קפדנות סגנון</span><b dir="ltr">{(smartOpts.clusterPenalty ?? 0.06).toFixed(2)}</b></div>
                   <input type="range" min={0} max={0.2} step={0.01} value={smartOpts.clusterPenalty ?? 0.06} onChange={(e) => saveSmart({ clusterPenalty: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
@@ -2185,7 +2216,7 @@ export default function App() {
             <button onClick={togglePlay} className="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition">
               {isPlaying ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" className="ml-0.5" />}
             </button>
-            <button onClick={() => goNext()} className="text-[#b3b3b3] hover:text-white transition"><SkipForward size={22} fill="currentColor" /></button>
+            <button onClick={() => goNext(true)} className="text-[#b3b3b3] hover:text-white transition"><SkipForward size={22} fill="currentColor" /></button>
             <button onClick={cycleRepeat} title="חזרה" className={`relative transition hover:scale-105 ${repeat !== 'off' ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}>
               {repeat === 'one' ? <Repeat1 size={18} /> : <Repeat size={18} />}
               {repeat !== 'off' && <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#1ed760]" />}

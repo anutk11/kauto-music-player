@@ -348,6 +348,8 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-artist-style', (_e, artistId: number) => scanner.styleOfArtist(artistId))
   ipcMain.handle('rec-get-radio-opts', () => scanner.getRadioOpts())
   ipcMain.handle('rec-set-radio-opts', (_e, o: any) => scanner.setRadioOpts(o || {}))
+  ipcMain.handle('rec-radio-stats', () => scanner.radioStats())
+  ipcMain.handle('rec-skip', (_e, trackId: number) => scanner.recordSkip(trackId))
   ipcMain.handle('rec-export', async (_e, half: boolean) => {
     if (!win) return null
     const pick = await dialog.showOpenDialog(win, { title: 'בחר תיקייה לייצוא', properties: ['openDirectory', 'createDirectory'] })

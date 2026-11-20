@@ -23,9 +23,62 @@ export interface RadioOpts {
   topN: number            // מתוך כמה מהטובים בוחרים אקראית
   clusterPenalty: number  // קנס מרבי על מעבר בין סגנונות שהתגלו אוטומטית (0 = כבוי)
   actWeight: number       // משקל 400 הסגנונות של דיסקוגס בדמיון המשולב (0 = הווקטור לבד); נבנה ב-blend.ts
+  // מצב 'relative' (ברירת מחדל): ווקטור ממורכז, והסף נמדד בסטיות תקן מעל הדמיון של שני שירים אקראיים בספרייה.
+  // כך הסף לא תלוי ב"כמה הכול נראה דומה" (בסגנון שקט כל הציונים נמוכים). 'legacy' = ההתנהגות הקודמת בדיוק, להשוואה
+  simMode: 'relative' | 'legacy'
+  minZ: number            // הסף במצב יחסי: כמה סטיות תקן מעל זוג אקראי (2 ≈ 2.3% הקרובים ביותר בספרייה)
+  tasteWeight: number     // משקל הטעם האישי (קרוב למה שאהבת, רחוק ממה שלא), בסטיות תקן. 0 = כבוי
+  skipPenalty: number     // קנס על שיר שדילגת עליו מהר כשהתור הציע אותו (לכל דילוג, עד 2), בסטיות תקן. 0 = כבוי
+}
+export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06, actWeight: 0.2, simMode: 'relative', minZ: 2, tasteWeight: 0.6, skipPenalty: 0.5 }
+/** הגדרות שמורות ישנות (בלי השדות החדשים) מקבלות את ברירות המחדל */
+export function normalizeRadioOpts(o: Partial<RadioOpts> | null | undefined): RadioOpts {
+  const r = { ...RADIO_DEFAULTS, ...(o || {}) } as RadioOpts
+  if (r.simMode !== 'legacy' && r.simMode !== 'relative') r.simMode = 'relative'
+  for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'recentWeight', 'topN', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty'] as const) if (!Number.isFinite(Number(r[k]))) (r as any)[k] = RADIO_DEFAULTS[k]
+  return r
 }
 
-export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06, actWeight: 0.2 }
+/**
+ * הספים בפועל. במצב יחסי: סף = ממוצע זוג אקראי + minZ סטיות תקן; ההורדה ההדרגתית ב-0.3 סטיות תקן עד רצפה של +0.8;
+ * הקנסות (אותו אמן, פחות אהוב, אשכולות) מוכפלים ביחס הפיזור החדש/הישן, כדי שישפיעו באותה מידה כמו קודם.
+ * stats = במרחב שבשימוש; legacyStd = פיזור המרחב הישן (לא ממורכז), לחישוב היחס.
+ */
+export interface Thresholds { minScore: number; relax: { steps: number[]; floor: number }; penaltyScale: number; unit: number; relative: boolean }
+export function thresholdsFor(opts: RadioOpts, stats: { mean: number; std: number } | null, legacyStd: number): Thresholds {
+  if (opts.simMode === 'legacy' || !stats || !(stats.std > 0)) return { minScore: opts.minScore, relax: { steps: RELAX_STEPS, floor: RELAX_FLOOR }, penaltyScale: 1, unit: legacyStd || 0.05, relative: false }
+  const { mean, std } = stats
+  return {
+    minScore: mean + opts.minZ * std,
+    relax: { steps: [0, 0.3, 0.6, 0.9, 1.2].map((z) => z * std), floor: mean + 0.8 * std },
+    penaltyScale: legacyStd > 0 ? std / legacyStd : 1,
+    unit: std,
+    relative: true,
+  }
+}
+
+/**
+ * טעם אישי ודילוגים, על מועמדים שכבר קיבלו ציון:
+ * טעם = (דמיון לממוצע מה שאהבת) פחות (דמיון לממוצע מה שסימנת "פחות אהוב"), מנורמל בין המועמדים, כפול tasteWeight סטיות תקן.
+ * מתחיל רק מ-5 סימונים, ומקבל משקל מלא ב-20. דילוג מהיר על שיר שהתור הציע: קנס skipPenalty סטיות תקן לכל דילוג (עד 2).
+ */
+export function personalize(cands: RadioCandidate[], space: SimSpace, likeIdx: number[], disIdx: number[], skipsOf: (idx: number) => number, opts: RadioOpts, unit: number): { taste: boolean } {
+  let taste = false
+  const nEv = likeIdx.length + disIdx.length
+  if (opts.tasteWeight > 0 && nEv >= 5 && cands.length > 5) {
+    const ql = likeIdx.length ? space.query(likeIdx.slice(-300)) : null, qd = disIdx.length ? space.query(disIdx.slice(-300)) : null
+    const t = cands.map((c) => (ql ? space.score(ql, c.idx) : 0) - (qd ? space.score(qd, c.idx) : 0))
+    let m = 0; for (const v of t) m += v; m /= t.length
+    let sd = 0; for (const v of t) sd += (v - m) ** 2; sd = Math.sqrt(sd / t.length)
+    if (sd > 1e-9) {
+      const ramp = Math.min(1, nEv / 20)
+      cands.forEach((c, k) => { c.score += Math.max(-2, Math.min(2, (t[k] - m) / sd)) * opts.tasteWeight * ramp * unit })
+      taste = true
+    }
+  }
+  if (opts.skipPenalty > 0) for (const c of cands) { const n = skipsOf(c.idx); if (n > 0) c.score -= Math.min(2, n) * opts.skipPenalty * unit }
+  return { taste }
+}
 
 /**
  * קבוצת סגנון לכל שיר: ממוינים (labeled >= 0) נשארים כמו שהם; לשאר, הקבוצה הקרובה ביותר (לפי מרכז הקבוצה) אם היא מובילה על השנייה
@@ -115,11 +168,11 @@ export function buildRadio(space: SimSpace, seedIdx: number[], cands: RadioCandi
 export const RELAX_STEPS = [0, 0.03, 0.06, 0.09, 0.12]
 export const RELAX_FLOOR = 0.65
 export type RadioMode = 'normal' | 'relaxed' | 'nearest'
-export function buildRadioAdaptive(space: SimSpace, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array): { picked: number[]; minUsed: number; mode: RadioMode } {
+export function buildRadioAdaptive(space: SimSpace, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array, relax: { steps: number[]; floor: number } = { steps: RELAX_STEPS, floor: RELAX_FLOOR }): { picked: number[]; minUsed: number; mode: RadioMode } {
   const need = Math.min(count, 10)
   let best: number[] = [], used = opts.minScore
-  for (const d of RELAX_STEPS) {
-    const min = Math.max(RELAX_FLOOR, opts.minScore - d)
+  for (const d of relax.steps) {
+    const min = Math.max(relax.floor, opts.minScore - d)
     if (d > 0 && min >= used) break // הגענו לרצפה
     const r = buildRadio(space, seedIdx, cands, history, count, { ...opts, minScore: min }, rand, groupOf)
     if (r.length > best.length) { best = r; used = min }

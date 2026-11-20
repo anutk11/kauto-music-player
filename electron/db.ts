@@ -103,6 +103,11 @@ export function setupDB() {
       id INTEGER NOT NULL,
       PRIMARY KEY (kind, id)
     );
+    CREATE TABLE IF NOT EXISTS rec_skips (  -- דילוג מהיר על שיר שהתור החכם הציע (אות שלילי חלש)
+      track_id INTEGER NOT NULL,
+      ts INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_rec_skips_track ON rec_skips(track_id);
     CREATE TABLE IF NOT EXISTS rec_likes (  -- לייק על שיר
       track_id INTEGER PRIMARY KEY
     );

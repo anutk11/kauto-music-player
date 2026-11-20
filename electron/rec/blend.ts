@@ -73,9 +73,10 @@ export function calibrate(vecs: Float32Array, dims: number, ac: Float32Array, n:
  * כ-270MB ל-40 אלף שירים במחשב, וכ-170MB ל-25 אלף בטלפון.
  * שורה משולבת i = [α·e_i, β·a_i, γ], α=√(1-w), β=√(w·k), γ=√(w·(1-k)).
  */
-export interface SimQuery { e: Float32Array; a: Float32Array | null; c: number }
+export interface SimQuery { e: Float32Array; a: Float32Array | null; c: number; em: number }
 export interface SimSpace {
   n: number
+  centered: boolean
   /** שאילתה מכמה שורות: ממוצע השורות המשולבות, מנורמל (כמו סכום + נרמול על buildCombined) */
   query(rows: number[]): SimQuery
   /** ציון של שורה מול שאילתה = dot(שאילתה, שורה משולבת) */
@@ -83,18 +84,43 @@ export interface SimSpace {
   /** דמיון בין שתי שורות = dot(שורה משולבת i, שורה משולבת j) */
   pair(i: number, j: number): number
 }
-export function createSimSpace(vecs: Float32Array, dims: number, ac: Float32Array | null, n: number, w: number, k: number): SimSpace {
+/** ממוצע הווקטורים בספרייה (למרכוז) */
+export function meanVector(vecs: Float32Array, dims: number, n: number): Float32Array {
+  const m = new Float64Array(dims)
+  for (let i = 0; i < n; i++) { const o = i * dims; for (let d = 0; d < dims; d++) m[d] += vecs[o + d] }
+  const out = new Float32Array(dims); if (n) for (let d = 0; d < dims; d++) out[d] = m[d] / n
+  return out
+}
+/**
+ * מרחב משולב. center = ממוצע הספרייה: כשנותנים אותו, הווקטור "ממורכז" (מפחיתים את המרכיב המשותף לכל השירים ומנרמלים מחדש),
+ * בלי לבנות עותק: x̂ = (x - m) / |x - m|, וכל המכפלות מחושבות אלגברית מ-x·m ומהנורמה של כל שורה.
+ * בלי center: בדיוק כמו קודם (בדיקת זהות ב-test).
+ */
+export function createSimSpace(vecs: Float32Array, dims: number, ac: Float32Array | null, n: number, w: number, k: number, center: Float32Array | null = null): SimSpace {
   const on = !!ac && w > 0 && k > 0 // כמו buildCombined: בלי סגנונות או בלי כיול, הווקטור לבד
   const A = ACT_DIMS_N
   const a2 = on ? 1 - w : 1, b2 = on ? w * k : 0, c2 = on ? w * (1 - k) : 0
+  // מרכוז: x·m ו-|x-m| לכל שורה
+  let md: Float32Array | null = null, nr: Float32Array | null = null, mm = 0
+  if (center) {
+    md = new Float32Array(n); nr = new Float32Array(n)
+    for (let d = 0; d < dims; d++) mm += center[d] * center[d]
+    for (let i = 0; i < n; i++) {
+      let xm = 0, xx = 0; const o = i * dims
+      for (let d = 0; d < dims; d++) { const v = vecs[o + d]; xm += v * center[d]; xx += v * v }
+      md[i] = xm; nr[i] = Math.sqrt(Math.max(1e-12, xx - 2 * xm + mm))
+    }
+  }
   const dotE = (x: Float32Array, i: number) => { let s = 0; const o = i * dims; for (let d = 0; d < dims; d++) s += x[d] * vecs[o + d]; return s }
   const dotA = (x: Float32Array, i: number) => { let s = 0; const o = i * A; for (let d = 0; d < A; d++) s += x[d] * ac![o + d]; return s }
   return {
-    n,
+    n, centered: !!center,
     query(rows) {
       const se = new Float64Array(dims), sa = on ? new Float64Array(A) : null
       for (const i of rows) {
-        const o = i * dims; for (let d = 0; d < dims; d++) se[d] += vecs[o + d]
+        const o = i * dims
+        if (center) { const inv = 1 / nr![i]; for (let d = 0; d < dims; d++) se[d] += (vecs[o + d] - center[d]) * inv }
+        else for (let d = 0; d < dims; d++) se[d] += vecs[o + d]
         if (sa) { const p = i * A; for (let d = 0; d < A; d++) sa[d] += ac![p + d] }
       }
       let ee = 0; for (let d = 0; d < dims; d++) ee += se[d] * se[d]
@@ -104,18 +130,59 @@ export function createSimSpace(vecs: Float32Array, dims: number, ac: Float32Arra
       const e = new Float32Array(dims); for (let d = 0; d < dims; d++) e[d] = (a2 * se[d]) / norm
       let a: Float32Array | null = null
       if (sa) { a = new Float32Array(A); for (let d = 0; d < A; d++) a[d] = (b2 * sa[d]) / norm }
-      return { e, a, c: (c2 * m) / norm }
+      let em = 0; if (center) for (let d = 0; d < dims; d++) em += e[d] * center[d]
+      return { e, a, c: (c2 * m) / norm, em }
     },
-    score(q, i) { return dotE(q.e, i) + (q.a ? dotA(q.a, i) : 0) + q.c },
+    score(q, i) {
+      const es = center ? (dotE(q.e, i) - q.em) / nr![i] : dotE(q.e, i)
+      return es + (q.a ? dotA(q.a, i) : 0) + q.c
+    },
     pair(i, j) {
       let se = 0; const oi = i * dims, oj = j * dims
       for (let d = 0; d < dims; d++) se += vecs[oi + d] * vecs[oj + d]
+      if (center) se = (se - md![i] - md![j] + mm) / (nr![i] * nr![j])
       if (!on) return se
       let sa = 0; const pi = i * A, pj = j * A
       for (let d = 0; d < A; d++) sa += ac![pi + d] * ac![pj + d]
       return a2 * se + b2 * sa + c2
     },
   }
+}
+
+/** ממוצע וסטיית תקן של הדמיון בין זוגות אקראיים: "כמה דומים שני שירים סתם". הבסיס לספים יחסיים */
+export function spaceStats(space: SimSpace, pairs = 4000, seed = 777): { mean: number; std: number } {
+  const n = space.n
+  if (n < 3) return { mean: 0, std: 0 }
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  let s1 = 0, s2 = 0, c = 0
+  for (let t = 0; t < pairs * 3 && c < pairs; t++) {
+    const a = Math.floor(rnd() * n), b = Math.floor(rnd() * n)
+    if (a === b) continue
+    const x = space.pair(a, b); s1 += x; s2 += x * x; c++
+  }
+  const mean = c ? s1 / c : 0
+  return { mean, std: c ? Math.sqrt(Math.max(0, s2 / c - mean * mean)) : 0 }
+}
+
+/** כיול במרחב ממורכז: כמו calibrate, אבל פיזור הווקטור נמדד אחרי המרכוז */
+export function calibrateCentered(vecs: Float32Array, dims: number, ac: Float32Array, n: number, has: Uint8Array, center: Float32Array, pairs = 3000): number {
+  const ok = new Uint8Array(n); let cnt = 0
+  for (let i = 0; i < n; i++) if (has[i]) { ok[i] = 1; cnt++ }
+  if (cnt < 20) return 0
+  const e = createSimSpace(vecs, dims, null, n, 0, 0, center)
+  let seed = 12345
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  let s1 = 0, s2 = 0, c = 0
+  for (let t = 0; t < pairs * 4 && c < pairs; t++) {
+    const a = Math.floor(rnd() * n), b = Math.floor(rnd() * n)
+    if (a === b || !ok[a] || !ok[b]) continue
+    const x = e.pair(a, b); s1 += x; s2 += x * x; c++
+  }
+  if (c < 20) return 0
+  const mu = s1 / c, se = Math.sqrt(Math.max(0, s2 / c - mu * mu))
+  const sa = pairSpread(ac, ACT_DIMS_N, n, has, pairs)
+  if (!se || !sa) return 0
+  return Math.max(0, Math.min(1, se / sa))
 }
 
 /** הווקטור המשולב: [√(1-w)·וקטור, √(w·k)·סגנונות, √(w·(1-k))]. w=0 מחזיר את הווקטור המקורי כמו שהוא.

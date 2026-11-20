@@ -8,9 +8,9 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
-import { actsMean, prepareActsWith, calibrate, createSimSpace, ACT_DIMS_N, type SimSpace } from './blend'
+import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, DUP, type RadioOpts } from './radio'
+import { buildRadioAdaptive, assignGroups, normalizeRadioOpts, thresholdsFor, personalize, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
 import { kmeansSpherical, chooseK, clusterPenalty } from './cluster'
 import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS } from './core'
@@ -61,7 +61,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   // כל הווקטורים בזיכרון (שירים x 1280 float32). לספרייה של 40 אלף זה כ-200MB - מקובל למעבדה, ייבחן שוב בשלב 4
   let index: { ids: number[]; vecs: Float32Array; excl: Uint8Array; ac: Float32Array; hasAct: Uint8Array; k: number; acMean: Float64Array | null } | null = null
   let labels: string[] | null = null
-  let combined: { key: string; ix: any; space: SimSpace } | null = null
+  let combined: { key: string; ix: any; space: SimSpace; stats: { mean: number; std: number }; legacyStd: number; center: Float32Array | null; kc: number } | null = null
   // בזמן סריקה לא טוענים מחדש את כל הווקטורים אחרי כל שיר (זה חוסם את התהליך הראשי בכל מעבר שיר):
   // משתמשים באינדקס הקיים עד RELOAD_EVERY_MS, וטוענים מחדש בסוף הסריקה
   const RELOAD_EVERY_MS = 10 * 60 * 1000
@@ -82,14 +82,24 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     return (index = { ids, vecs, excl, ac, hasAct, k: calibrate(vecs, EMB_DIMS, ac, n, hasAct), acMean })
   }
   /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
-  function simIndex(): SimSpace {
-    const ix = loadIndex(), w = getActWeight()
-    const key = w.toFixed(3)
-    if (combined && combined.ix === ix && combined.key === key) return combined.space
-    const space = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, ix.ids.length, w, ix.k)
-    combined = { key, ix, space }
-    return space
+  /** מרחב הדמיון: במצב יחסי הווקטור ממורכז (ממוצע הספרייה מופחת) והכיול מחושב מחדש. stats = דמיון של זוג אקראי, לספים יחסיים */
+  function simCtx() {
+    const ix = loadIndex(), w = getActWeight(), mode = getRadioOpts().simMode
+    const key = w.toFixed(3) + mode
+    if (combined && combined.ix === ix && combined.key === key) return combined
+    const n = ix.ids.length
+    const legacy = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, n, w, ix.k)
+    const legacyStd = spaceStats(legacy).std
+    let space = legacy, center: Float32Array | null = null, kc = ix.k
+    if (mode === 'relative') {
+      center = meanVector(ix.vecs, EMB_DIMS, n)
+      kc = calibrateCentered(ix.vecs, EMB_DIMS, ix.ac, n, ix.hasAct, center)
+      space = createSimSpace(ix.vecs, EMB_DIMS, ix.ac, n, w, kc, center)
+    }
+    combined = { key, ix, space, stats: spaceStats(space), legacyStd, center, kc }
+    return combined
   }
+  function simIndex(): SimSpace { return simCtx().space }
   function styleLabels(): string[] {
     if (labels) return labels
     const m = findModel()
@@ -215,6 +225,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       clusterCos: cl ? cl.cos : null,
       // ההגדרות שהמחשב משתמש בהן בפועל (כולל משקל הסגנונות שנלמד ממשוב), כדי שהתור בטלפון יתנהג אותו דבר
       radio: { ...getRadioOpts(), actWeight: getActWeight() }, weights: getWeights(),
+      // מרחב הדמיון של המחשב (מרכז, כיול, פיזור), כדי שהטלפון ישתמש בדיוק באותם ערכים
+      space: (() => { const c = simCtx(); return c.center ? { center: Array.from(c.center, (v) => Math.round(v * 1e7) / 1e7), kc: c.kc, mean: c.stats.mean, std: c.stats.std, legacyStd: c.legacyStd } : null })(),
     }
     await fs.promises.mkdir(dir, { recursive: true })
     await fs.promises.writeFile(path.join(dir, 'vectors.bin'), buf)
@@ -225,16 +237,32 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   /* ----------------- תור חכם ----------------- */
-  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight']
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty']
   const getRadioOpts = (): RadioOpts => {
-    const o: any = { ...RADIO_DEFAULTS }
+    const o: any = {}
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
-    return o
+    const mode = getSetting('radio_simMode', ''); if (mode) o.simMode = mode
+    return normalizeRadioOpts(o)
   }
   const setRadioOpts = (p: Partial<RadioOpts>) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2] }
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
+    if (p.simMode === 'legacy' || p.simMode === 'relative') setSetting('radio_simMode', p.simMode)
     return getRadioOpts()
+  }
+  /** לחלון ההגדרות ולמעבדה: כמה דומים שני שירים אקראיים בספרייה, ומה הסף בפועל */
+  function radioStats() {
+    const ix = loadIndex()
+    if (!ix.ids.length) return null
+    const c = simCtx(), o = getRadioOpts(), th = thresholdsFor(o, c.stats, c.legacyStd)
+    return { mode: o.simMode, mean: c.stats.mean, std: c.stats.std, minScore: th.minScore, floor: th.relax.floor, n: ix.ids.length, skips: (db.prepare('SELECT COUNT(*) n FROM rec_skips').get() as any).n }
+  }
+  /** דילוג מהיר על שיר שהתור החכם הציע: נשמר כאות שלילי חלש (רק אם השיר באמת הוצע), 60 הימים האחרונים */
+  function recordSkip(trackId: number) {
+    if (!db.prepare('SELECT 1 FROM rec_picks WHERE track_id = ?').get(trackId)) return false
+    db.prepare('INSERT INTO rec_skips (track_id, ts) VALUES (?, ?)').run(trackId, Date.now())
+    db.prepare('DELETE FROM rec_skips WHERE ts < ?').run(Date.now() - 60 * 86400e3)
+    return true
   }
   /* ----------------- סגנונות שהתגלו אוטומטית (אשכולות) ----------------- */
   let clusterCache: { ofTrack: Map<number, number>; cos: number[][] } | null = null
@@ -356,9 +384,11 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const seedIdx = usable.map((id) => idxOf.get(id)!)
     if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
     seedIds = usable
-    const opts = getRadioOpts(), w = getWeights()
+    const opts = getRadioOpts(), w0 = getWeights()
     // וקטור המקור: ממוצע שירי המקור, מנורמל (בווקטורים המשולבים עם הסגנונות)
-    const space = simIndex()
+    const ctx = simCtx(), space = ctx.space
+    const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
+    const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
     const q = space.query(seedIdx)
 
     const skip = new Set<number>([...excludeIds, ...historyIds])
@@ -388,14 +418,24 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
 
     const cands = top.map(({ i, s }) => {
       const id = ix.ids[i], a = artistOf.get(id) ?? null
-      const cp = cl && seedCl >= 0 ? clusterPenalty(cl.cos, seedCl, cl.ofTrack.get(id) ?? -1, opts.clusterPenalty) : 0
+      const cp = cl && seedCl >= 0 ? clusterPenalty(cl.cos, seedCl, cl.ofTrack.get(id) ?? -1, opts.clusterPenalty * ps) : 0
       const score = s - cp - (a != null && seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(id) ? w.dislikeTrack : 0) - (a != null && disA.has(a) ? w.dislikeArtist : 0)
       return { idx: i, artistId: a, score }
     })
+    // טעם אישי ודילוגים (במצב היחסי בלבד, כדי שהמצב הישן יישאר בדיוק כמו קודם)
+    let taste = false
+    if (th.relative) {
+      const likeIdx: number[] = [], disIdx: number[] = []
+      for (const r of db.prepare('SELECT track_id FROM rec_likes').all() as any[]) { const i = idxOf.get(r.track_id); if (i !== undefined) likeIdx.push(i) }
+      for (const id of disT) { const i = idxOf.get(id); if (i !== undefined) disIdx.push(i) }
+      const skipCnt = new Map<number, number>()
+      for (const r of db.prepare('SELECT track_id, COUNT(*) n FROM rec_skips GROUP BY track_id').all() as any[]) skipCnt.set(r.track_id, r.n)
+      taste = personalize(cands, space, likeIdx, disIdx, (i) => skipCnt.get(ix.ids[i]) || 0, opts, th.unit).taste
+    }
     const hist = historyIds.map((id) => artistOf.get(id) ?? null)
-    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix).groupOf)
+    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax)
     recordPicks(ix, seedIdx, top.map((t) => t.i), picked, getActWeight())
-    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null }
+    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
   }
 
   function neighbors(trackId: number, k = 5) {
@@ -412,7 +452,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const w = getWeights()
     const qTrack = trackRow(trackId)
     const info = db.prepare('SELECT artist_id FROM tracks WHERE id = ?')
-    const cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1, cPen = getRadioOpts().clusterPenalty
+    const cx = simCtx(), cl = getClusters(), qCl = cl?.ofTrack.get(trackId) ?? -1, cPen = getRadioOpts().clusterPenalty * thresholdsFor(getRadioOpts(), cx.stats, cx.legacyStd).penaltyScale
     const head = scored.slice(0, 150)
     const duplicateCount = head.filter((x) => x.dup).length // עותקים זהים של אותו שיר בספרייה: לא מוצגים כהתאמה
     const pool = head.filter((x) => !x.dup).map(({ i, s }) => {
@@ -628,7 +668,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, toggleDislike, toggleLike, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

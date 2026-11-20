@@ -5,8 +5,8 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
-import { createSimSpace, prepareActsWith, actsMean, calibrate, type SimSpace } from '../../electron/rec/blend'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
@@ -48,7 +48,7 @@ interface State {
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]; likes?: number[]   // "פחות אהוב" ולייק
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
-  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight">
+  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight" | "simMode" | "minZ" | "tasteWeight" | "skipPenalty">
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
   weights?: { sameArtist: number; dislikeTrack: number; dislikeArtist: number }  // קנסות הניקוד, מיובאים מהמחשב
   stylesLocal?: boolean                      // סומנה קבוצת סגנון בטלפון אחרי הייבוא: מחשבים קבוצות כאן במקום להשתמש בקבוצות של המחשב
@@ -60,12 +60,14 @@ interface State {
   localSkip?: Record<string, 'l' | 's' | 'e'>
   localErr?: Record<string, string>         // הודעת השגיאה האחרונה לשיר (לתצוגה), עד 200
   pcAnalysis?: { maxSeconds: number; patches: number; actsMean: number[] | null } // מהייצוא של המחשב: אותם כללים בדיוק
+  pcSpace?: { center: number[]; kc: number; mean: number; std: number; legacyStd: number } | null // מרחב הדמיון של המחשב (מרכז, כיול, פיזור)
+  skips?: Record<number, number[]>          // דילוגים מהירים על שירים שהתור הציע (זמנים), 60 יום
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
   nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
-  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight }, vec: null,
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight, simMode: RADIO_DEFAULTS.simMode, minZ: RADIO_DEFAULTS.minZ, tasteWeight: RADIO_DEFAULTS.tasteWeight, skipPenalty: RADIO_DEFAULTS.skipPenalty }, vec: null,
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
@@ -434,14 +436,37 @@ async function analysisOf(trackId: number) {
 }
 
 let lastPickedUri: string | null = null
-let combined: { ix: Index; key: string; space: SimSpace } | null = null
-/** מרחב הדמיון: משולב עם סגנונות דיסקוגס לפי המשקל (אם יובא acts.bin), אחרת הווקטור לבד. אותו חישוב כמו במחשב, בלי עותק בזיכרון */
-function simIndex(ix: Index, w: number): SimSpace {
-  const key = w.toFixed(3)
-  if (combined && combined.ix === ix && combined.key === key) return combined.space
-  const space = createSimSpace(ix.vecs, DIMS, ix.ac, ix.ids.length, w, ix.k)
-  combined = { ix, key, space }
-  return space
+let combined: { ix: Index; key: string; space: SimSpace; stats: { mean: number; std: number }; legacyStd: number } | null = null
+/**
+ * מרחב הדמיון: משולב עם סגנונות דיסקוגס לפי המשקל, בלי עותק בזיכרון. במצב יחסי הווקטור ממורכז.
+ * כשיש ייבוא מהמחשב משתמשים במרכז, בכיול ובפיזור של המחשב, כדי ששני המכשירים יבחרו אותו דבר; בלי ייבוא - מחשבים כאן.
+ */
+function simCtx(ix: Index, w: number) {
+  const mode = normalizeRadioOpts(st.radio).simMode
+  const key = w.toFixed(3) + mode
+  if (combined && combined.ix === ix && combined.key === key) return combined
+  const n = ix.ids.length, pcs = ix.nPc > 0 ? st.pcSpace : null
+  const legacy = createSimSpace(ix.vecs, DIMS, ix.ac, n, w, ix.k)
+  const legacyStd = pcs?.legacyStd ?? spaceStats(legacy).std
+  let space = legacy, stats = spaceStats(legacy)
+  if (mode === 'relative') {
+    const center = pcs?.center?.length === DIMS ? Float32Array.from(pcs.center) : meanVector(ix.vecs, DIMS, n)
+    let kc = pcs?.kc ?? 0
+    if (!pcs && ix.ac) { const has = new Uint8Array(n); for (let i = 0; i < n; i++) for (let d = 0; d < ACTS; d++) if (ix.ac[i * ACTS + d] !== 0) { has[i] = 1; break } kc = calibrateCentered(ix.vecs, DIMS, ix.ac, n, has, center) }
+    space = createSimSpace(ix.vecs, DIMS, ix.ac, n, w, kc, center)
+    stats = pcs && pcs.std > 0 ? { mean: pcs.mean, std: pcs.std } : spaceStats(space)
+  }
+  combined = { ix, key, space, stats, legacyStd }
+  return combined
+}
+function simIndex(ix: Index, w: number): SimSpace { return simCtx(ix, w).space }
+/** דילוג מהיר על שיר שהתור הציע: אות שלילי חלש (כמו במחשב), נשמר 60 יום */
+function recordSkip(trackId: number) {
+  if (!st.picks?.[trackId]) return false
+  const now = Date.now(), sk = (st.skips ||= {})
+  sk[trackId] = [...(sk[trackId] || []).filter((t) => now - t < 60 * 86400e3), now]
+  for (const [k, v] of Object.entries(sk)) { const f = v.filter((t) => now - t < 60 * 86400e3); if (f.length) sk[Number(k)] = f; else delete sk[Number(k)] }
+  save(); return true
 }
 
 async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m: string) => void, actsFile?: File) {
@@ -506,7 +531,12 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     grp: hasGrp ? Int16Array.from(mt.map((t: any) => (t.group ? gIdx.get(t.group)! : -1))) : null, grpNames,
   })
   // הגדרות התור של המחשב (כולל משקל הסגנונות שנלמד שם): הטלפון מתנהג אותו דבר. ייבוא חוזר מעדכן אותן
-  if (man.radio) { st.radio = { ...defaults().radio, ...st.radio }; for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) st.radio[k] = v } }
+  if (man.radio) {
+    st.radio = { ...defaults().radio, ...st.radio }
+    for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) (st.radio as any)[k] = v }
+    if (man.radio.simMode === 'legacy' || man.radio.simMode === 'relative') st.radio.simMode = man.radio.simMode
+  }
+  st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
   if (man.weights) st.weights = { ...W, ...man.weights }
   st.stylesLocal = false
   // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
@@ -609,16 +639,18 @@ function groupsFor(ix: Index): Int16Array {
   groupCache = { key, ix, g }
   return g
 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null }> {
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null; taste?: boolean }> {
   const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [], reason: 'noIndex' }
   // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
   const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
   const seedIdx = usable.map((id) => ix.rowOfId.get(id)!)
   if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
   seedIds = usable
-  const opts: RadioOpts = { ...RADIO_DEFAULTS, ...st.radio }
+  const opts: RadioOpts = normalizeRadioOpts(st.radio)
   const actW = effectiveActWeight()
-  const space = simIndex(ix, actW), w = weights()
+  const ctx = simCtx(ix, actW), space = ctx.space, w0 = weights()
+  const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
+  const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
   const q = space.query(seedIdx)
   const skip = new Set<number>([...excludeIds, ...historyIds])
   const sims: { i: number; s: number }[] = []
@@ -632,13 +664,20 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   { const cnt = new Map<number, number>(); for (const si of seedIdx) { const c = ix.cluster[si]; if (c >= 0) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
   const cands: RadioCandidate[] = sims.slice(0, 600).map(({ i, s }) => {
     const t = byId.get(ix.ids[i])!, a = artistKey(ix, t.id)
-    const cp = cos && seedCl >= 0 ? clusterPenalty(cos, seedCl, ix.cluster[i], opts.clusterPenalty) : 0
+    const cp = cos && seedCl >= 0 ? clusterPenalty(cos, seedCl, ix.cluster[i], opts.clusterPenalty * ps) : 0
     return { idx: i, artistId: a, score: s - cp - (seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(t.id) ? w.dislikeTrack : 0) - (disA.has(t.artist_id) ? w.dislikeArtist : 0) }
   })
+  // טעם אישי ודילוגים, כמו במחשב (רק במצב היחסי)
+  let taste = false
+  if (th.relative) {
+    const likeIdx = (st.likes || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+    const disIdx = st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+    taste = personalize(cands, space, likeIdx, disIdx, (i) => st.skips?.[ix.ids[i]]?.length || 0, opts, th.unit).taste
+  }
   const hist = historyIds.map((id) => artistKey(ix, id))
-  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, opts, Math.random, groupsFor(ix))
+  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax)
   try { recordPicks(ix, seedIdx, cands.map((c) => c.idx), picked, actW) } catch { /* הלמידה לא קריטית לניגון */ }
-  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null }
+  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
 }
 
 const stylesList = () => {
@@ -801,12 +840,20 @@ const api: Record<string, any> = {
   recGetStyles: async () => stylesList(),
   recSetArtistStyle: async (artistId: number, name: string | null) => { const n = (name || '').trim(); if (n) st.styles[artistId] = n; else delete st.styles[artistId]; st.stylesLocal = true; groupCache = null; save(); return stylesList() },
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
-  recGetRadioOpts: async () => ({ ...st.radio }),
+  recGetRadioOpts: async () => normalizeRadioOpts(st.radio),
   recSetRadioOpts: async (o: any) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2] }
+    st.radio = normalizeRadioOpts(st.radio)
     for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
-    save(); return { ...st.radio }
+    if (o?.simMode === 'legacy' || o?.simMode === 'relative') st.radio.simMode = o.simMode
+    save(); return normalizeRadioOpts(st.radio)
   },
+  recRadioStats: async () => {
+    const ix = await getIndex(); if (!ix) return null
+    const o = normalizeRadioOpts(st.radio), c = simCtx(ix, effectiveActWeight()), th = thresholdsFor(o, c.stats, c.legacyStd)
+    return { mode: o.simMode, mean: c.stats.mean, std: c.stats.std, minScore: th.minScore, floor: th.relax.floor, n: ix.ids.length, skips: Object.values(st.skips || {}).reduce((a, v) => a + v.length, 0) }
+  },
+  recSkip: async (trackId: number) => recordSkip(trackId),
   recSummary: async () => null, recStart: async () => null, recStop: async () => null, recScanOne: async () => null, recSkippedLong: async () => [], recErrors: async () => [],
   recSetMaxSeconds: async () => null, recNeighbors: async () => ({ error: 'לא זמין בטלפון' }), recFind: async () => [], recDiagnose: async () => ({ error: 'לא זמין בטלפון' }), recSetWeights: async () => null, recSmoke: async () => null, recExport: async () => null,
 }
