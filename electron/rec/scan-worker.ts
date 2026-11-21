@@ -10,6 +10,7 @@ import {
   SAMPLE_RATE, BANDS, PATCH, EMB_DIMS, ACT_DIMS,
   createMel, frameCount, patchStarts, buildPatch, finalizeEmbedding, harmonyProfile,
 } from './core'
+import { liveFeatures } from './live'
 
 const port = (process as any).parentPort as { on: (e: 'message', cb: (m: { data: any }) => void) => void; postMessage: (m: any) => void }
 const BATCH = 8
@@ -66,7 +67,7 @@ async function embed(batches: Float32Array[]) {
   return { vector: finalizeEmbedding(embSum, count), activations: Float32Array.from(actSum, (v) => v / count), count }
 }
 
-async function handleJob(job: { trackId: number; filePath: string; limitSec: number; rejectLonger: boolean; hintSec: number; patches: number; harmonyOnly?: boolean }) {
+async function handleJob(job: { trackId: number; filePath: string; limitSec: number; rejectLonger: boolean; hintSec: number; patches: number; extras?: { harmony: boolean; live: boolean } }) {
   const t0 = Date.now()
   try {
     const samples = await decode(job.filePath, job.limitSec + (job.rejectLonger ? 1 : 0), job.hintSec)
@@ -79,9 +80,11 @@ async function handleJob(job: { trackId: number; filePath: string; limitSec: num
     const starts = patchStarts(frameCount(samples.length), job.patches)
     if (!starts.length) return port.postMessage({ type: 'result', trackId: job.trackId, status: 'skipped_short', durationSec: seconds, decodeMs })
     // פרופיל הרמוני מאותם קטעים (זול: בלי המודל). השלמה לשירים שכבר נותחו = רק זה
-    let harmony: Float32Array | null = null
-    try { harmony = harmonyProfile(samples, starts) } catch { /* לא קריטי */ }
-    if (job.harmonyOnly) return port.postMessage({ type: 'result', trackId: job.trackId, status: 'harmony', harmony, durationSec: seconds, decodeMs })
+    // ומאפייני הופעה חיה (רעש קהל בקצוות וכו'). השלמה לשירים שכבר נותחו = רק מה שחסר, בלי המודל
+    let harmony: Float32Array | null | undefined, live: Float32Array | null | undefined
+    if (!job.extras || job.extras.harmony) { harmony = null; try { harmony = harmonyProfile(samples, starts) } catch { /* לא קריטי */ } }
+    if (!job.extras || job.extras.live) { live = null; try { live = liveFeatures(samples) } catch { /* לא קריטי */ } }
+    if (job.extras) return port.postMessage({ type: 'result', trackId: job.trackId, status: 'extras', harmony, live, durationSec: seconds, decodeMs })
     const t1 = Date.now()
     const patches = starts.map((s) => buildPatch(samples, s, mel))
     const melMs = Date.now() - t1
@@ -89,7 +92,7 @@ async function handleJob(job: { trackId: number; filePath: string; limitSec: num
     const { vector, activations, count } = await embed(patches)
     port.postMessage({
       type: 'result', trackId: job.trackId, status: 'done', durationSec: seconds, patches: count,
-      vector, activations, harmony, decodeMs, melMs, inferMs: Date.now() - t2,
+      vector, activations, harmony, live, decodeMs, melMs, inferMs: Date.now() - t2,
     })
   } catch (e: any) {
     port.postMessage({ type: 'result', trackId: job.trackId, status: 'error', error: String(e?.message || e).slice(0, 300) })

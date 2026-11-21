@@ -31,13 +31,16 @@ export interface RadioOpts {
   tasteWeight: number     // משקל הטעם האישי (קרוב למה שאהבת, רחוק ממה שלא), בסטיות תקן. 0 = כבוי
   skipPenalty: number     // קנס על שיר שדילגת עליו מהר כשהתור הציע אותו (לכל דילוג, עד 2), בסטיות תקן. 0 = כבוי
   harmonyWeight: number   // משקל ההתאמה ההרמונית (סוג סולם/מקאם, כולל רבעי טונים), בסטיות תקן. 0 = כבוי
+  liveFilter: boolean     // לא להציע הופעות חיות, אלא אם השיר שהתחלת ממנו הוא הופעה
+  liveThr: number         // סף הזיהוי האוטומטי של הופעה (הסתברות). נמוך = מסנן יותר
 }
-export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06, actWeight: 0.2, simMode: 'relative', minZ: 2, tasteWeight: 0.6, skipPenalty: 0.5, harmonyWeight: 0.35 }
+export const RADIO_DEFAULTS: RadioOpts = { minScore: 0.85, maxPerArtist: 2, windowSize: 30, recentWeight: 0.3, topN: 15, clusterPenalty: 0.06, actWeight: 0.2, simMode: 'relative', minZ: 2, tasteWeight: 0.6, skipPenalty: 0.5, harmonyWeight: 0.35, liveFilter: true, liveThr: 0.5 }
 /** הגדרות שמורות ישנות (בלי השדות החדשים) מקבלות את ברירות המחדל */
 export function normalizeRadioOpts(o: Partial<RadioOpts> | null | undefined): RadioOpts {
   const r = { ...RADIO_DEFAULTS, ...(o || {}) } as RadioOpts
   if (r.simMode !== 'legacy' && r.simMode !== 'relative') r.simMode = 'relative'
-  for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'recentWeight', 'topN', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight'] as const) if (!Number.isFinite(Number(r[k]))) (r as any)[k] = RADIO_DEFAULTS[k]
+  r.liveFilter = (r.liveFilter as any) !== false && (r.liveFilter as any) !== 0 && (r.liveFilter as any) !== '0'
+  for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'recentWeight', 'topN', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight', 'liveThr'] as const) if (!Number.isFinite(Number(r[k]))) (r as any)[k] = RADIO_DEFAULTS[k]
   return r
 }
 

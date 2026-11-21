@@ -5,7 +5,7 @@
  * השיר מזוהה בין המכשירים לפי טביעת אצבע, אחר כך שם קובץ + גודל, ולבסוף כותרת + אמן + משך.
  */
 
-export type MarkKind = 'like' | 'dt' | 'da' // לייק לשיר | פחות אהוב לשיר | פחות אהוב לאמן
+export type MarkKind = 'like' | 'dt' | 'da' | 'lv' | 'nl' // לייק לשיר | פחות אהוב לשיר | פחות אהוב לאמן | הופעה | לא הופעה (ידני)
 
 export interface TrackRef { fp: string | null; file: string | null; title: string; artist: string; dur: number | null }
 export interface MarkItem { k: MarkKind; on: boolean; ts: number; t?: TrackRef; a?: string }

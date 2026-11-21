@@ -8,6 +8,7 @@ import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
@@ -53,7 +54,8 @@ interface State {
   playlists: { id: number; name: string; artist_ids: number[]; created: number }[]; nextPl: number
   disT: number[]; disA: number[]; likes?: number[]   // "פחות אהוב" ולייק
   styles: Record<number, string>             // קבוצת סגנון לכל אמן (מזהה אמן -> שם קבוצה)
-  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight" | "simMode" | "minZ" | "tasteWeight" | "skipPenalty" | "harmonyWeight">
+  radio: Pick<RadioOpts, "minScore" | "maxPerArtist" | "windowSize" | "clusterPenalty" | "actWeight" | "simMode" | "minZ" | "tasteWeight" | "skipPenalty" | "harmonyWeight" | "liveFilter" | "liveThr">
+  liveMarks?: Record<number, boolean>       // סימון ידני: true = הופעה, false = לא הופעה (גובר על הזיהוי האוטומטי)
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
   weights?: { sameArtist: number; dislikeTrack: number; dislikeArtist: number }  // קנסות הניקוד, מיובאים מהמחשב
   stylesLocal?: boolean                      // סומנה קבוצת סגנון בטלפון אחרי הייבוא: מחשבים קבוצות כאן במקום להשתמש בקבוצות של המחשב
@@ -76,7 +78,7 @@ const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
 const defaults = (): State => ({
   nextArtistId: 1, artistIds: {}, names: {}, merge: {}, trackArtist: {}, excluded: [], playlists: [], nextPl: 1, disT: [], disA: [], styles: {},
-  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight, simMode: RADIO_DEFAULTS.simMode, minZ: RADIO_DEFAULTS.minZ, tasteWeight: RADIO_DEFAULTS.tasteWeight, skipPenalty: RADIO_DEFAULTS.skipPenalty, harmonyWeight: RADIO_DEFAULTS.harmonyWeight }, vec: null,
+  radio: { minScore: RADIO_DEFAULTS.minScore, maxPerArtist: RADIO_DEFAULTS.maxPerArtist, windowSize: RADIO_DEFAULTS.windowSize, clusterPenalty: RADIO_DEFAULTS.clusterPenalty, actWeight: RADIO_DEFAULTS.actWeight, simMode: RADIO_DEFAULTS.simMode, minZ: RADIO_DEFAULTS.minZ, tasteWeight: RADIO_DEFAULTS.tasteWeight, skipPenalty: RADIO_DEFAULTS.skipPenalty, harmonyWeight: RADIO_DEFAULTS.harmonyWeight, liveFilter: RADIO_DEFAULTS.liveFilter, liveThr: RADIO_DEFAULTS.liveThr }, vec: null,
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
@@ -218,13 +220,16 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
   nPc: number                   // השורות 0..nPc-1 מהמחשב, השאר נותחו בטלפון
   harm: Float32Array | null; hasHarm: Uint8Array | null  // פרופיל הרמוני (24 רבעי טון) לכל שיר
   clusterCos: number[][] | null
+  named: Uint8Array                // השם מעיד על הופעה
+  liveP: Float32Array | null       // הסתברות הופעה (מהמחשב, או מהמודל של המחשב/הטלפון); null = עוד לא חושב
+  liveF: Float32Array; hasLF: Uint8Array // מאפייני השמע (לשירים שנותחו בטלפון)
 }
 
 /* ----------------------------- ניתוח בטלפון: אחסון ----------------------------- */
 // כל שיר שנותח בטלפון נשמר ב-IndexedDB בגושים של 512 שירים (וקטור f32 + סגנונות גולמיים), לפי מפתח "גודל|נתיב".
 // כך אין צורך לכתוב מחדש את כל הנתונים אחרי כל שיר, ושיר שעבר מספר ב-MediaStore עדיין מזוהה.
 const CHUNK = 512
-interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array }
+interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array; lf?: ArrayBuffer; lh?: Uint8Array }
 let localIdx: Map<string, { c: number; r: number }> | null = null
 let localChunkCount = 0
 let lastChunk: { c: number; data: LocalChunk } | null = null
@@ -279,6 +284,9 @@ async function storeResults(lines: string[]) {
     if (!ch.harm || !ch.hh) { ch.harm = new ArrayBuffer(CHUNK * HARM * 4); ch.hh = new Uint8Array(CHUNK) } // גוש ישן, מלפני ההרמוניה
     const hv = r.harm ? b64ToF32(r.harm) : null
     if (hv && hv.length === HARM) { new Float32Array(ch.harm, pos.r * HARM * 4, HARM).set(hv); ch.hh[pos.r] = 1 } else ch.hh[pos.r] = 0
+    if (!ch.lf || !ch.lh) { ch.lf = new ArrayBuffer(CHUNK * LIVE_DIMS * 4); ch.lh = new Uint8Array(CHUNK) } // גוש ישן, מלפני זיהוי ההופעות
+    const lv = r.live ? b64ToF32(r.live) : null
+    if (lv && lv.length === LIVE_DIMS) { new Float32Array(ch.lf, pos.r * LIVE_DIMS * 4, LIVE_DIMS).set(lv); ch.lh[pos.r] = 1 } else ch.lh[pos.r] = 0
     dirty.set(pos.c, ch)
     stored++
   }
@@ -302,7 +310,7 @@ function invalidateIndex(force = false) {
 async function getIndex(): Promise<Index | null> {
   if (index && indexDirty && Date.now() - indexBuiltAt > RELOAD_EVERY_MS) invalidateIndex(true)
   if (index) return index
-  if (!indexLoading) indexLoading = buildIndex().then((ix) => { index = ix; indexBuiltAt = Date.now(); indexLoading = null; return ix })
+  if (!indexLoading) indexLoading = buildIndex().then((ix) => { index = ix; indexBuiltAt = Date.now(); indexLoading = null; if (ix && !ix.liveP) void liveTrainPhone(ix); return ix })
   return indexLoading
 }
 async function buildIndex(): Promise<Index | null> {
@@ -334,6 +342,11 @@ async function buildIndex(): Promise<Index | null> {
   const hrec = rec ? await idbGet('harmony').catch(() => null) : null
   const harm = new Float32Array(n * HARM), hasHarm = new Uint8Array(n)
   const hsrc = hrec ? new Float32Array(hrec.buf) : null
+  // הופעות: הסתברות מהמחשב לשורות שלו; לשורות הטלפון - מאפייני השמע, והמודל יחשב
+  const lrec = rec ? await idbGet('live').catch(() => null) : null
+  const lsrc: Float32Array | null = lrec?.prob ? new Float32Array(lrec.prob) : null
+  const liveF = new Float32Array(n * LIVE_DIMS), hasLF = new Uint8Array(n)
+  const liveP = new Float32Array(n)
   let anyAct = !!arec
   pcRows.forEach((row, i) => {
     const o = i * DIMS, s0 = row * DIMS
@@ -343,6 +356,7 @@ async function buildIndex(): Promise<Index | null> {
     if (pcArtist) pcArtist[i] = rec.pcArtist[row]
     if (grp) grp[i] = rec.grp[row]
     if (hsrc && hrec.has[row]) { harm.set(hsrc.subarray(row * HARM, (row + 1) * HARM), i * HARM); hasHarm[i] = 1 }
+    if (lsrc) liveP[i] = lsrc[row] ?? 0
   })
   // גושי הטלפון: טוענים אחד אחד ומעתיקים
   const byChunk = new Map<number, number[]>()
@@ -356,6 +370,7 @@ async function buildIndex(): Promise<Index | null> {
       vecs.set(cv.subarray(r * DIMS, (r + 1) * DIMS), i * DIMS)
       if (ch.has[r]) { rawLocAct.set(ca.subarray(r * ACTS, (r + 1) * ACTS), j * ACTS); hasLoc[j] = 1; anyAct = true }
       if (ch.harm && ch.hh?.[r]) { harm.set(new Float32Array(ch.harm, r * HARM * 4, HARM), i * HARM); hasHarm[i] = 1 }
+      if (ch.lf && ch.lh?.[r]) { liveF.set(new Float32Array(ch.lf, r * LIVE_DIMS * 4, LIVE_DIMS), i * LIVE_DIMS); hasLF[i] = 1 }
       excl[i] = looksLikeMix(byId.get(loc[j].id)?.title || '') ? 1 : 0
     }
   }
@@ -376,8 +391,39 @@ async function buildIndex(): Promise<Index | null> {
       if (lc?.assign) { clusterCos = lc.cos; const rawById = new Map(raw.map((x) => [x.id, x])); for (let j = 0; j < loc.length; j++) { const raw0 = rawById.get(loc[j].id); const a = raw0 ? lc.assign[localKey(raw0)] : undefined; if (a !== undefined) cluster[nPc + j] = a } }
     }
   }
-  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm }
+  const named = new Uint8Array(n)
+  for (let i = 0; i < n; i++) { const t = byId.get(ids[i]); if (t && nameLooksLive(t.title, t.album, t.file_path)) named[i] = 1 }
+  // שורות הטלפון: עם המודל של המחשב (אם יובא). בלי ייבוא בכלל - הטלפון לומד לבד אחרי הבנייה (liveTrainPhone)
+  const pcModel: LiveModel | null = lrec?.model || null
+  liveFromPc = !!(lsrc || pcModel)
+  let ready = !!lsrc || !loc.length
+  if (pcModel && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = liveProb(pcModel, vecs, i * DIMS, liveF, i * LIVE_DIMS, !!hasLF[i]); ready = true }
+  else if (lrec?.heuristic && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = hasLF[i] ? heuristicLive(liveF, i * LIVE_DIMS) : 0; ready = true }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF }
 }
+
+/* ----------------------------- הופעות ----------------------------- */
+/** בלי מודל מהמחשב: לומדים בטלפון מהשירים שהשם או הסימון הידני מעידים שהם הופעה (ברקע, בהפסקות) */
+let liveTraining: Index | null = null, liveAgain = false, liveFromPc = false
+let liveRetrainT: ReturnType<typeof setTimeout> | null = null
+async function liveTrainPhone(ix: Index, force = false) {
+  if (!force && ix.liveP) return
+  if (liveTraining === ix) { liveAgain = true; return }
+  liveTraining = ix
+  try {
+   do {
+    liveAgain = false
+    const n = ix.ids.length, labels = new Int8Array(n)
+    for (let i = 0; i < n; i++) { const m = st.liveMarks?.[ix.ids[i]]; labels[i] = m === true ? 1 : m === false ? -1 : ix.named[i] ? 1 : 0 }
+    const tick = () => new Promise<void>((r) => setTimeout(r, 0))
+    const model = await trainLive(n, ix.vecs, DIMS, ix.liveF, ix.hasLF, labels, tick, 4)
+    const p = new Float32Array(n)
+    for (let i = 0; i < n; i++) p[i] = model ? liveProb(model, ix.vecs, i * DIMS, ix.liveF, i * LIVE_DIMS, !!ix.hasLF[i]) : ix.hasLF[i] ? heuristicLive(ix.liveF, i * LIVE_DIMS) : 0
+    ix.liveP = p
+   } while (liveAgain)
+  } catch { /* בלי מודל: רק שם וסימון ידני */ } finally { if (liveTraining === ix) liveTraining = null }
+}
+const liveAt = (ix: Index, i: number, thr: number) => isLiveDecision(st.liveMarks?.[ix.ids[i]], !!ix.named[i], ix.liveP ? ix.liveP[i] : null, thr)
 /** הקצאה לאשכול: argmax_c (x·c - mean·c) במרחב המרוכז, כמו ב-cluster.ts. המרכזים מחושבים משירי המחשב לפי ההקצאה שלו */
 function assignToPcClusters(vecs: Float32Array, nPc: number, n: number, cluster: Int16Array, K: number) {
   const mean = new Float64Array(DIMS)
@@ -502,6 +548,17 @@ async function phoneCompare() {
   return phoneStatus()
 }
 /** מצב הניתוח של שיר, לתפריט השיר */
+/** לתפריט השיר: האם זוהה כהופעה ולמה */
+async function liveOfTrack(trackId: number) {
+  const manual = st.liveMarks?.[trackId] ?? null
+  const t = byId.get(trackId)
+  const named = t ? nameLooksLive(t.title, t.album, t.file_path) : false
+  const ix = await getIndex().catch(() => null)
+  const i = ix?.rowOfId.get(trackId)
+  const prob = ix?.liveP && i !== undefined ? ix.liveP[i] : null
+  const thr = normalizeRadioOpts(st.radio).liveThr
+  return { manual, named, prob, auto: named || (prob != null && prob >= thr), live: isLiveDecision(manual, named, prob, thr) }
+}
 async function analysisOf(trackId: number) {
   const r = raw.find((x) => x.id === trackId); if (!r) return { status: 'none', mix: false }
   const t = byId.get(trackId), mix = looksLikeMix(t?.title || '')
@@ -550,11 +607,20 @@ function recordSkip(trackId: number) {
 
 /* ------------------------- סימונים: מצב וסנכרון עם המחשב ------------------------- */
 const markArr = (k: MarkKind) => (k === 'like' ? (st.likes ||= []) : k === 'dt' ? st.disT : st.disA)
-const markOn = (k: MarkKind, id: number) => markArr(k).includes(id)
+const markOn = (k: MarkKind, id: number) => (k === 'lv' ? st.liveMarks?.[id] === true : k === 'nl' ? st.liveMarks?.[id] === false : markArr(k).includes(id))
 const noteMark = (k: MarkKind, id: number, ts: number) => { (st.markTs ||= {})[k + ':' + id] = ts }
 /** קובע מצב סימון, עם אותם כללים כמו במחשב: לייק מבטל "פחות אהוב" לאותו שיר ולהפך. לא שומר (save) */
 function setMark(k: MarkKind, id: number, on: boolean, ts = Date.now()): boolean {
   if (markOn(k, id) === on) return false
+  if (k === 'lv' || k === 'nl') {
+    const m = (st.liveMarks ||= {})
+    const other: MarkKind = k === 'lv' ? 'nl' : 'lv'
+    if (on) { if (markOn(other, id)) noteMark(other, id, ts); m[id] = k === 'lv' } else delete m[id]
+    noteMark(k, id, ts)
+    // כשהמודל נלמד בטלפון (בלי ייבוא מהמחשב): לומדים מחדש כמה שניות אחרי הסימון האחרון
+    if (index && !liveFromPc) { if (liveRetrainT) clearTimeout(liveRetrainT); const ix = index; liveRetrainT = setTimeout(() => { liveRetrainT = null; void liveTrainPhone(ix, true) }, 3000) }
+    return true
+  }
   const a = markArr(k)
   if (on) a.push(id); else a.splice(a.indexOf(id), 1)
   noteMark(k, id, ts)
@@ -569,6 +635,7 @@ async function marksPayload(): Promise<MarksPayload> {
   const ts = st.markTs || {}
   const all: { k: MarkKind; id: number; on: boolean }[] = []
   for (const k of ['like', 'dt', 'da'] as MarkKind[]) for (const id of markArr(k)) all.push({ k, id, on: true })
+  for (const [id, v] of Object.entries(st.liveMarks || {})) all.push({ k: v ? 'lv' : 'nl', id: Number(id), on: true })
   const yearAgo = Date.now() - 365 * 86400e3
   for (const [key, t] of Object.entries(ts)) { const [k, id] = key.split(':'); if (t > yearAgo && !markOn(k as MarkKind, Number(id))) all.push({ k: k as MarkKind, id: Number(id), on: false }) }
   const ids = [...new Set(all.filter((m) => m.k !== 'da').map((m) => m.id))].filter((id) => byId.has(id))
@@ -604,7 +671,7 @@ async function applyMarks(p: MarksPayload) {
   }
   // לייק ו"פחות אהוב" לשיר סותרים זה את זה: שינוי מקומי באחד מהם נחשב שינוי של השיר
   const tsOf = (k: MarkKind, id: number) => st.markTs?.[k + ':' + id] ?? 0
-  const localTs = (k: MarkKind, id: number) => (k === 'da' ? tsOf(k, id) : Math.max(tsOf('like', id), tsOf('dt', id)))
+  const localTs = (k: MarkKind, id: number) => (k === 'da' ? tsOf(k, id) : k === 'lv' || k === 'nl' ? Math.max(tsOf('lv', id), tsOf('nl', id)) : Math.max(tsOf('like', id), tsOf('dt', id)))
   const artistByName = new Map(artists.map((a) => [a.name.trim().toLowerCase(), a.id]))
   let applied = 0, unmatched = 0, styles = 0
   for (const it of [...p.items].sort((x, y) => x.ts - y.ts)) {
@@ -682,7 +749,8 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   // הגדרות התור של המחשב (כולל משקל הסגנונות שנלמד שם): הטלפון מתנהג אותו דבר. ייבוא חוזר מעדכן אותן
   if (man.radio) {
     st.radio = { ...defaults().radio, ...st.radio }
-    for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) (st.radio as any)[k] = v }
+    for (const k of ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight', 'liveThr'] as const) { const v = Number(man.radio[k]); if (Number.isFinite(v)) (st.radio as any)[k] = v }
+    if (typeof man.radio.liveFilter === 'boolean') st.radio.liveFilter = man.radio.liveFilter
     if (man.radio.simMode === 'legacy' || man.radio.simMode === 'relative') st.radio.simMode = man.radio.simMode
   }
   st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
@@ -693,6 +761,12 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
     const has = Uint8Array.from(atob(man.harmony.has || ''), (c) => c.charCodeAt(0))
     await idbSet('harmony', { buf: hf.buffer, has })
   } else await idbSet('harmony', null)
+  // זיהוי הופעות מהמחשב: הסתברות לכל שורה + המודל (לשירים שהטלפון ניתח לבד)
+  if (man.live?.prob) {
+    const lb = Uint8Array.from(atob(man.live.prob), (c) => c.charCodeAt(0)), l16 = new Uint16Array(lb.buffer), L3 = lut()
+    const lf = new Float32Array(man.count); for (let i = 0; i < lf.length && i < l16.length; i++) lf[i] = L3[l16[i]]
+    await idbSet('live', { prob: lf.buffer, model: man.live.model || null, heuristic: !!man.live.heuristic })
+  } else await idbSet('live', null)
   if (man.weights) st.weights = { ...W, ...man.weights }
   st.stylesLocal = false
   // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
@@ -812,7 +886,9 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   const q = space.query(seedIdx)
   const skip = new Set<number>([...excludeIds, ...historyIds])
   const sims: { i: number; s: number }[] = []
-  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i])) continue; sims.push({ i, s: space.score(q, i) }) }
+  // הופעות: לא מציעים, אלא אם אחד משירי המקור הוא הופעה
+  const liveBlock = opts.liveFilter && !seedIdx.some((i) => liveAt(ix, i, opts.liveThr))
+  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr))) continue; sims.push({ i, s: space.score(q, i) }) }
   sims.sort((a, b) => b.s - a.s)
   const disT = new Set(st.disT), disA = new Set(st.disA)
   const seedArtists = new Set(seedIds.map((id) => artistKey(ix, id)))
@@ -973,7 +1049,8 @@ const api: Record<string, any> = {
   // הסרת תיקייה (גם תת-תיקייה): תיקייה שנבחרה מהסייר יוצאת מרשימת הנבחרות, כל תיקייה אחרת נוספת לרשימת ההחרגות. הקבצים לא נמחקים
   removeRoot: async (p: string) => { if (st.included?.some((d) => np(d) === np(p))) st.included = st.included.filter((d) => np(d) !== np(p)); else if (!st.excluded.some((d) => np(d) === np(p))) st.excluded.push(p); rebuild(); return true },
 
-  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId), analysis: await analysisOf(trackId) }),
+  recGetPrefs: async (trackId: number, artistId: number | null) => ({ track: st.disT.includes(trackId), artist: artistId != null && st.disA.includes(artistId), liked: (st.likes || []).includes(trackId), analysis: await analysisOf(trackId), live: await liveOfTrack(trackId) }),
+  recSetLive: async (trackId: number, v: boolean | null) => { if (v === null) { setMark('lv', trackId, false); setMark('nl', trackId, false) } else setMark(v ? 'lv' : 'nl', trackId, true); save(); return liveOfTrack(trackId) },
   // ניתוח בטלפון
   recPhoneStatus: async () => phoneStatus(),
   recPhoneStart: async () => phoneStart(),
@@ -995,8 +1072,9 @@ const api: Record<string, any> = {
   recArtistStyle: async (artistId: number) => st.styles[artistId] ?? null,
   recGetRadioOpts: async () => normalizeRadioOpts(st.radio),
   recSetRadioOpts: async (o: any) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5], liveThr: [0.2, 0.95] }
     st.radio = normalizeRadioOpts(st.radio)
+    if (typeof o?.liveFilter === 'boolean') st.radio.liveFilter = o.liveFilter
     for (const [k, v] of Object.entries(o || {})) if (k in lim) (st.radio as any)[k] = Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))
     if (o?.simMode === 'legacy' || o?.simMode === 'relative') st.radio.simMode = o.simMode
     save(); return normalizeRadioOpts(st.radio)
