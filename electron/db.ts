@@ -110,6 +110,17 @@ export function setupDB() {
     );
     CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_harmony AFTER DELETE ON tracks
       BEGIN DELETE FROM track_harmony WHERE track_id = OLD.id; END;
+    CREATE TABLE IF NOT EXISTS track_live (  -- מאפייני "הופעה חיה" מהשמע (רעש קהל, מחיאות כפיים וכו'), 16 מספרים; NULL = נבדק ואין
+      track_id INTEGER PRIMARY KEY,
+      version INTEGER NOT NULL,
+      feats BLOB
+    );
+    CREATE TABLE IF NOT EXISTS rec_live (  -- סימון ידני: 1 = הופעה, 0 = לא הופעה (גובר על הזיהוי האוטומטי)
+      track_id INTEGER PRIMARY KEY,
+      live INTEGER NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_live AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_live WHERE track_id = OLD.id; DELETE FROM rec_live WHERE track_id = OLD.id; END;
     CREATE TABLE IF NOT EXISTS rec_skips (  -- דילוג מהיר על שיר שהתור החכם הציע (אות שלילי חלש)
       track_id INTEGER NOT NULL,
       ts INTEGER NOT NULL

@@ -350,6 +350,10 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-get-radio-opts', () => scanner.getRadioOpts())
   ipcMain.handle('rec-set-radio-opts', (_e, o: any) => scanner.setRadioOpts(o || {}))
   ipcMain.handle('rec-radio-stats', () => scanner.radioStats())
+  // זיהוי הופעות: סימון ידני לשיר (true/false/null = אוטומטי), סיכום למעבדה, ובדיקת הופעות בסריקה לשירים שכבר נותחו
+  ipcMain.handle('rec-set-live', (_e, trackId: number, v: boolean | null) => scanner.setLive(trackId, v))
+  ipcMain.handle('rec-live-summary', () => scanner.liveSummary())
+  ipcMain.handle('rec-set-live-scan', (_e, on: boolean) => scanner.setLiveScan(!!on))
   ipcMain.handle('rec-skip', (_e, trackId: number) => scanner.recordSkip(trackId))
   ipcMain.handle('rec-export', async (_e, half: boolean) => {
     if (!win) return null

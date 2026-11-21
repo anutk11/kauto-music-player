@@ -197,6 +197,8 @@ public class AnalysisService extends Service {
             for (int i = 0; i < starts.length; i++) AudioCore.buildPatch(d.samples, d.n, starts[i], mel, melBuf, i * AudioCore.PATCH * AudioCore.BANDS);
             // פרופיל הרמוני (רבעי טונים) מאותם קטעים, זהה ל-core.ts
             try { float[] h = AudioCore.harmonyProfile(d.samples, d.n, starts); if (h != null) r.put("harm", b64(h)); } catch (Throwable ignored) { }
+            // מאפייני הופעה חיה (רעש קהל בקצוות וכו'), זהה ל-live.ts
+            try { float[] lv = AudioCore.liveFeatures(d.samples, d.n); if (lv != null) r.put("live", b64(lv)); } catch (Throwable ignored) { }
             d = null; // משחררים את השמע לפני הרצת המודל
             float[][] out = embed(env, session, melBuf, starts.length);
             r.put("status", "done");

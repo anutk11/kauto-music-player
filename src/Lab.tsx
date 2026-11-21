@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 
 // מסך מעבדה (ניסיוני): סריקת שירים למנוע ההמלצות. שלב 1 - בקרות סריקה, התקדמות, שירים ארוכים ושגיאות.
 type Prog = { running: boolean; done: number; skipped: number; errors: number; total: number; perMinute: number; etaMinutes: number | null; current: string | null; message: string | null };
-type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number; harmony?: number }; autoScan: boolean; progress: Prog };
+type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number; harmony?: number; live?: number }; autoScan: boolean; liveScan?: boolean; progress: Prog };
 type Row = { id: number; title: string; duration: number; error?: string; artist_name?: string };
 
 const api = () => (window as any).electronAPI;
@@ -21,6 +21,8 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
   const [nb, setNb] = useState<any>(null);
   const [exp, setExp] = useState<any>(null);
   const [marksMsg, setMarksMsg] = useState('');
+  const [live, setLive] = useState<any>(null);
+  const [liveBusy, setLiveBusy] = useState(false);
   const [clu, setClu] = useState<any>(null);
   const [cluBusy, setCluBusy] = useState(false);
   useEffect(() => { api().recClusterSummary().then(setClu).catch(() => {}); }, []);
@@ -62,7 +64,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
 
       {sum?.pending && (
         <div className="bg-[#181818] rounded-lg px-4 py-3 mb-3 text-sm flex flex-wrap items-center gap-x-5 gap-y-2">
-          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated}{sum.pending.harmony ? ` · השלמת פרופיל הרמוני ${sum.pending.harmony}` : ''})</span></span>
+          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated}{sum.pending.harmony ? ` · השלמת פרופיל הרמוני ${sum.pending.harmony}` : ''}{sum.pending.live ? ` · בדיקת הופעות ${sum.pending.live}` : ''})</span></span>
           <label className="flex items-center gap-2 cursor-pointer text-xs text-[#b3b3b3]"><input type="checkbox" checked={!!sum.autoScan} onChange={async (e) => { await api().recSetAutoScan(e.target.checked); setSum(await api().recSummary()); }} className="accent-[#1ed760]" /> סרוק אוטומטית שירים חדשים אחרי הוספה או ריענון</label>
         </div>
       )}
@@ -83,6 +85,12 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             ? <button disabled={!sum?.modelFound} onClick={() => api().recStart(limit)} className="bg-[#1ed760] text-black font-bold rounded-full px-5 py-1.5 text-sm disabled:opacity-40">התחל סריקה</button>
             : <button onClick={() => api().recStop()} className="bg-white text-black font-bold rounded-full px-5 py-1.5 text-sm">עצור</button>}
         </div>
+        {sum && (
+          <label className="flex items-start gap-2 cursor-pointer text-xs text-[#b3b3b3] mb-3">
+            <input type="checkbox" disabled={running} checked={!!sum.liveScan} onChange={async (e) => { setSum(await api().recSetLiveScan(e.target.checked)); }} className="accent-[#1ed760] mt-0.5" />
+            <span>בדיקת הופעות גם בשירים שכבר נותחו (רעש קהל, מחיאות כפיים). פענוח בלבד, בערך שנייה לשיר. שירים חדשים נבדקים תמיד, בלי זמן נוסף. בלי הבדיקה, הזיהוי נעשה לפי השם וצליל השיר שכבר נותח</span>
+          </label>
+        )}
         {p && p.total > 0 && (
           <>
             <div className="h-1.5 bg-[#333] rounded overflow-hidden mb-2"><div className="h-full bg-[#1ed760]" style={{ width: `${(finished / p.total) * 100}%` }} /></div>
@@ -236,6 +244,34 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             {exp.fingerprintsComputed > 0 && <> חושבה טביעת אצבע ל-{exp.fingerprintsComputed} שירים.</>}
             {exp.withoutFingerprint > 0 && <span className="text-[#ffb35c]"> {exp.withoutFingerprint} שירים בלי טביעה (קובץ חסר).</span>}
           </div>
+        )}
+      </div>
+
+      <h2 className="font-bold mb-2">זיהוי הופעות</h2>
+      <div className="bg-[#181818] rounded-lg p-4 mb-6 text-sm">
+        {!live ? <button onClick={async () => { setLiveBusy(true); try { setLive(await api().recLiveSummary()); } finally { setLiveBusy(false); } }} disabled={liveBusy} className="bg-[#2a2a2a] hover:bg-[#333] rounded-full px-4 py-1.5 disabled:opacity-50">{liveBusy ? 'בודק…' : 'הצג מה זוהה'}</button> : (
+          <>
+            <div className="mb-2">מזוהות כהופעה: <b>{live.total}</b> מתוך {live.analyzed} · לפי השם {live.named} · סימנת {live.manualLive} · המודל זיהה {live.byModel}{live.manualNot ? ` · סימנת "לא הופעה" ${live.manualNot}` : ''}</div>
+            <div className="text-xs text-[#b3b3b3] mb-3">
+              {live.model ? `המודל למד מ-${live.model.nPos} הופעות מסומנות; מאפייני קהל נבדקו ב-${live.withFeats} שירים.` : live.heuristic ? 'אין מספיק הופעות מסומנות ללימוד (צריך 12), הזיהוי לפי רעש קהל בלבד.' : 'אין מספיק הופעות מסומנות ללימוד (צריך 12). סמן כמה הופעות בתפריט השיר, או הפעל בדיקת הופעות בסריקה.'}
+              {' '}סף: {live.thr} (נקבע ב"הגדרות תור חכם", ברגישות)
+            </div>
+            {live.found.length > 0 && (
+              <>
+                <div className="text-xs text-[#b3b3b3] mb-1">מה שהמודל זיהה (בלי שם שמעיד על הופעה), מהבטוח לפחות בטוח. מה שטעה - לחץ "לא הופעה", והמודל ילמד מזה:</div>
+                <div className="max-h-72 overflow-y-auto -mx-1">
+                  {live.found.map((t: any) => (
+                    <div key={t.id} className="flex items-center gap-2 px-1 py-1 hover:bg-white/5 rounded">
+                      <span className="w-10 text-xs text-[#b3b3b3]" dir="ltr">{Math.round(t.prob * 100)}%</span>
+                      <span className="flex-1 truncate">{t.title} <span className="text-[#b3b3b3]">· {t.artist_name}</span></span>
+                      <button onClick={async () => { await api().recSetLive(t.id, false); setLive({ ...live, found: live.found.filter((x: any) => x.id !== t.id) }); }} className="text-xs bg-[#2a2a2a] hover:bg-[#333] rounded-full px-3 py-0.5">לא הופעה</button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            <button onClick={async () => { setLiveBusy(true); try { setLive(await api().recLiveSummary()); } finally { setLiveBusy(false); } }} className="mt-3 text-xs underline text-[#b3b3b3]">{liveBusy ? 'מחשב…' : 'רענן'}</button>
+          </>
         )}
       </div>
 

@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import { LIVE_DIMS, LIVE_VERSION, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from './live'
 import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
 import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
@@ -119,6 +120,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         index = next; indexLoadedAt = Date.now(); indexDirty = dirtyGen !== gen
         await tick()
         try { simCtx() } catch { /* יחושב בשימוש */ }
+        try { liveBase(next) } catch { /* יחושב בשימוש */ }
       } finally { rebuilding = null }
     })()
     return rebuilding
@@ -205,12 +207,22 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
   // תיעוד זמן השינוי של כל סימון (לסנכרון). נרשם רק כשהמצב באמת משתנה
   const isLiked = (id: number) => !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(id)
-  const markOn = (k: MarkKind, id: number) => (k === 'like' ? isLiked(id) : isDisliked(k === 'dt' ? 'track' : 'artist', id))
+  const liveMarkOf = (id: number): boolean | null => { const r = db.prepare('SELECT live FROM rec_live WHERE track_id = ?').get(id) as any; return r ? !!r.live : null }
+  const markOn = (k: MarkKind, id: number) => (k === 'lv' ? liveMarkOf(id) === true : k === 'nl' ? liveMarkOf(id) === false : k === 'like' ? isLiked(id) : isDisliked(k === 'dt' ? 'track' : 'artist', id))
   const noteMark = (k: MarkKind, id: number, on: boolean, ts = Date.now()) =>
     db.prepare('INSERT INTO rec_mark_state (kind, id, on_, ts) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET on_ = excluded.on_, ts = excluded.ts').run(k, id, on ? 1 : 0, ts)
   /** קובע מצב סימון (כולל הכללים: לייק מבטל פחות אהוב לאותו שיר ולהפך). מחזיר האם השתנה */
   function setMark(k: MarkKind, id: number, on: boolean, ts = Date.now()): boolean {
     if (markOn(k, id) === on) return false
+    if (k === 'lv' || k === 'nl') {
+      // "הופעה" ו"לא הופעה" סותרים זה את זה; ביטול מחזיר לזיהוי האוטומטי
+      const other: MarkKind = k === 'lv' ? 'nl' : 'lv'
+      if (on) { if (markOn(other, id)) noteMark(other, id, false, ts); db.prepare('INSERT INTO rec_live (track_id, live) VALUES (?, ?) ON CONFLICT(track_id) DO UPDATE SET live = excluded.live').run(id, k === 'lv' ? 1 : 0) }
+      else db.prepare('DELETE FROM rec_live WHERE track_id = ?').run(id)
+      noteMark(k, id, on, ts)
+      liveManualChanged(id)
+      return true
+    }
     if (k === 'da') { if (on) db.prepare("INSERT OR IGNORE INTO rec_dislikes (kind, id) VALUES ('artist', ?)").run(id); else db.prepare("DELETE FROM rec_dislikes WHERE kind = 'artist' AND id = ?").run(id); noteMark(k, id, on, ts); return true }
     if (k === 'like') {
       if (!on) { db.prepare('DELETE FROM rec_likes WHERE track_id = ?').run(id); setFeedback(id, null) }
@@ -253,6 +265,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const raw: { k: MarkKind; id: number; on: boolean }[] = []
     for (const r of db.prepare('SELECT track_id FROM rec_likes').all() as any[]) raw.push({ k: 'like', id: r.track_id, on: true })
     for (const r of db.prepare('SELECT kind, id FROM rec_dislikes').all() as any[]) raw.push({ k: r.kind === 'track' ? 'dt' : 'da', id: r.id, on: true })
+    for (const r of db.prepare('SELECT track_id, live FROM rec_live').all() as any[]) raw.push({ k: r.live ? 'lv' : 'nl', id: r.track_id, on: true })
     const yearAgo = Date.now() - 365 * 86400e3
     for (const [key, v] of state) if (!v.on && v.ts > yearAgo) { const [k, id] = key.split(':'); raw.push({ k: k as MarkKind, id: Number(id), on: false }) }
     const refs = await trackRefs([...new Set(raw.filter((m) => m.k !== 'da').map((m) => m.id))])
@@ -293,7 +306,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     for (const r of db.prepare('SELECT id, name FROM artists').all() as any[]) artistByName.set(String(r.name).trim().toLowerCase(), r.id)
     // לייק ו"פחות אהוב" לשיר סותרים זה את זה: שינוי מקומי באחד מהם נחשב שינוי של השיר
     const tsOf = (k: MarkKind, id: number) => ((db.prepare('SELECT ts FROM rec_mark_state WHERE kind = ? AND id = ?').get(k, id) as any)?.ts ?? 0) as number
-    const local = (k: MarkKind, id: number) => ({ on: markOn(k, id), ts: k === 'da' ? tsOf(k, id) : Math.max(tsOf('like', id), tsOf('dt', id)) })
+    const local = (k: MarkKind, id: number) => ({ on: markOn(k, id), ts: k === 'da' ? tsOf(k, id) : k === 'lv' || k === 'nl' ? Math.max(tsOf('lv', id), tsOf('nl', id)) : Math.max(tsOf('like', id), tsOf('dt', id)) })
     let applied = 0, unmatched = 0, styles = 0
     // לפי סדר זמנים, כדי שכללי "לייק מבטל פחות אהוב" יתנהגו כמו במכשיר שבו נעשו
     for (const it of [...p.items].sort((x, y) => x.ts - y.ts)) {
@@ -334,6 +347,96 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   function maybeAutoScan(added: number) { if (added > 0 && !running && getSetting('auto_scan_new', '0') === '1') start(0).catch(() => {}) }
   const setActAuto = (on: boolean) => { setSetting('act_weight_auto', on ? '1' : '0'); return feedbackSummary() }
   const resetFeedback = () => { db.prepare('DELETE FROM rec_feedback').run(); db.prepare('DELETE FROM rec_picks').run(); return feedbackSummary() }
+  /* ----------------------------- זיהוי הופעות ----------------------------- */
+  // לכל אינדקס: מה מעיד השם, מאפייני השמע (אם נבדקו), הסימונים הידניים, ומודל שלומד מהם (ברקע, בלי לתקוע)
+  type LiveCtx = { ix: any; named: Uint8Array; feats: Float32Array; hasF: Uint8Array; prob: Float32Array | null; model: LiveModel | null; manual: Map<number, boolean>; training: boolean; again: boolean }
+  let liveC: LiveCtx | null = null
+  let liveRetrainT: ReturnType<typeof setTimeout> | null = null
+  function liveBase(ix: any): LiveCtx {
+    if (liveC && liveC.ix === ix) return liveC
+    const n = ix.ids.length, pos = new Map<number, number>(ix.ids.map((id: number, i: number) => [id, i]))
+    const named = new Uint8Array(n), feats = new Float32Array(n * LIVE_DIMS), hasF = new Uint8Array(n)
+    for (const r of db.prepare('SELECT id, title, album, file_path FROM tracks').all() as any[]) { const i = pos.get(r.id); if (i !== undefined && nameLooksLive(r.title, r.album, r.file_path)) named[i] = 1 }
+    for (const r of db.prepare('SELECT track_id, feats FROM track_live WHERE version = ? AND feats IS NOT NULL').all(LIVE_VERSION) as any[]) {
+      const i = pos.get(r.track_id); if (i === undefined || r.feats.byteLength !== LIVE_DIMS * 4) continue
+      feats.set(bytesToF32(new Uint8Array(r.feats.buffer, r.feats.byteOffset, r.feats.byteLength)), i * LIVE_DIMS); hasF[i] = 1
+    }
+    const manual = new Map<number, boolean>((db.prepare('SELECT track_id, live FROM rec_live').all() as any[]).map((r) => [r.track_id, !!r.live]))
+    liveC = { ix, named, feats, hasF, prob: null, model: null, manual, training: false, again: false }
+    void trainLiveCtx(liveC)
+    return liveC
+  }
+  async function trainLiveCtx(c: LiveCtx) {
+    if (c.training) { c.again = true; return }
+    c.training = true
+    try {
+      do {
+        c.again = false
+        const ix = c.ix, n = ix.ids.length
+        const labels = new Int8Array(n)
+        for (let i = 0; i < n; i++) { const m = c.manual.get(ix.ids[i]); labels[i] = m === true ? 1 : m === false ? -1 : c.named[i] ? 1 : 0 }
+        const model = await trainLive(n, ix.vecs, EMB_DIMS, c.feats, c.hasF, labels, tick)
+        const prob = new Float32Array(n)
+        for (let i = 0; i < n; i++) {
+          prob[i] = model ? liveProb(model, ix.vecs, i * EMB_DIMS, c.feats, i * LIVE_DIMS, !!c.hasF[i]) : c.hasF[i] ? heuristicLive(c.feats, i * LIVE_DIMS) : 0
+          if (i % 3000 === 2999) await tick()
+        }
+        c.model = model; c.prob = prob
+      } while (c.again)
+    } catch { /* בלי מודל: רק שם וסימון ידני */ } finally { c.training = false }
+  }
+  const liveAt = (c: LiveCtx, i: number, thr: number) => isLiveDecision(c.manual.get(c.ix.ids[i]), !!c.named[i], c.prob ? c.prob[i] : null, thr)
+  /** אחרי סימון ידני: מעדכנים מיד, ולומדים מחדש אחרי 3 שניות (כמה סימונים ברצף = לימוד אחד) */
+  function liveManualChanged(id: number) {
+    if (!liveC) return
+    const m = liveMarkOf(id)
+    if (m === null) liveC.manual.delete(id); else liveC.manual.set(id, m)
+    if (liveRetrainT) clearTimeout(liveRetrainT)
+    const c = liveC
+    liveRetrainT = setTimeout(() => { liveRetrainT = null; void trainLiveCtx(c) }, 3000)
+  }
+  /** לתפריט השיר: { auto: האם זוהה אוטומטית, why: name|model, prob, manual: true/false/null } */
+  function liveOfTrack(trackId: number) {
+    const manual = liveMarkOf(trackId)
+    const ix = index, c = ix ? liveBase(ix) : null
+    const i = ix ? ix.ids.indexOf(trackId) : -1
+    const t = db.prepare('SELECT title, album, file_path FROM tracks WHERE id = ?').get(trackId) as any
+    const named = t ? nameLooksLive(t.title, t.album, t.file_path) : false
+    const prob = c && c.prob && i >= 0 ? c.prob[i] : null
+    const thr = getRadioOpts().liveThr
+    return { manual, named, prob, auto: named || (prob != null && prob >= thr), live: isLiveDecision(manual, named, prob, thr) }
+  }
+  const setLive = (trackId: number, v: boolean | null) => {
+    if (v === null) { setMark('lv', trackId, false); setMark('nl', trackId, false) }
+    else setMark(v ? 'lv' : 'nl', trackId, true)
+    return liveOfTrack(trackId)
+  }
+  const setLiveScan = (on: boolean) => { setSetting('live_scan', on ? '1' : '0'); return summary() }
+  /** למעבדה: כמה זוהו ובאיזו דרך, מצב המודל, והשירים שהמודל זיהה (לבדיקה ותיקון) */
+  async function liveSummary() {
+    const ix = await freshIndex(), c = liveBase(ix)
+    for (let k = 0; k < 200 && c.training; k++) await new Promise((r) => setTimeout(r, 50))
+    const thr = getRadioOpts().liveThr, n = ix.ids.length
+    let named = 0, manualLive = 0, manualNot = 0, byModel = 0, total = 0, withFeats = 0
+    const found: { id: number; prob: number }[] = []
+    for (let i = 0; i < n; i++) {
+      const m = c.manual.get(ix.ids[i])
+      if (c.hasF[i]) withFeats++
+      if (m === true) manualLive++; else if (m === false) manualNot++
+      else if (c.named[i]) named++
+      else if (c.prob && c.prob[i] >= thr) { byModel++; found.push({ id: ix.ids[i], prob: c.prob[i] }) }
+      if (liveAt(c, i, thr)) total++
+    }
+    found.sort((a, b) => b.prob - a.prob)
+    const rowOf = db.prepare('SELECT t.id, t.title, ar.name AS artist_name FROM tracks t LEFT JOIN artists ar ON ar.id = t.artist_id WHERE t.id = ?')
+    return {
+      analyzed: n, total, named, manualLive, manualNot, byModel, withFeats, thr,
+      model: c.model ? { nPos: c.model.nPos, withFeats: c.model.withFeats, trainedAt: c.model.trainedAt } : null,
+      heuristic: !c.model && !!c.prob, liveScan: getSetting('live_scan', '0') === '1',
+      found: found.slice(0, 60).map((f) => ({ ...(rowOf.get(f.id) as any), prob: f.prob })),
+    }
+  }
+
   /** מצב הניתוח של שיר (לתפריט השיר): done | long | short | error | old (נותח בגרסה קודמת) | none, ו-mix = לא נכנס לתור החכם */
   const analysisOf = (trackId: number) => {
     const a = db.prepare('SELECT status, algo_version, exclude_radio FROM track_analysis WHERE track_id = ?').get(trackId) as any
@@ -341,7 +444,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const status = a.status === 'done' ? (a.algo_version === ALGO_VERSION ? 'done' : 'old') : a.status === 'skipped_long' ? 'long' : a.status === 'skipped_short' ? 'short' : a.status === 'error' ? 'error' : 'none'
     return { status, mix: !!a.exclude_radio, where: 'pc' }
   }
-  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId), liked: !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId), analysis: analysisOf(trackId) })
+  const getPrefs = (trackId: number, artistId: number | null) => ({ track: isDisliked('track', trackId), artist: isDisliked('artist', artistId), liked: !!db.prepare('SELECT 1 FROM rec_likes WHERE track_id = ?').get(trackId), analysis: analysisOf(trackId), live: liveOfTrack(trackId) })
 
   /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
   // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
@@ -390,6 +493,15 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         return { dims: HARM_DIMS, version: HARMONY_VERSION, dtype: 'f16', b64: hb.toString('base64'), has: Buffer.from(Uint8Array.from(has)).toString('base64') }
       })(),
       marks: await marksPayload(),
+      // זיהוי הופעות: ההסתברות לכל שורה (לשירים מהמחשב), והמודל עצמו (כדי שהטלפון יזהה גם שירים שהוא ניתח לבד)
+      live: await (async () => {
+        const c = liveBase(ixa)
+        for (let k = 0; k < 300 && (c.training || !c.prob); k++) await new Promise((r) => setTimeout(r, 50))
+        if (!c.prob) return null
+        const pb = new Float32Array(rows.length)
+        rows.forEach((r, ri) => { const i = posA.get(r.track_id); pb[ri] = i !== undefined ? c.prob![i] : 0 })
+        return { version: LIVE_VERSION, dtype: 'f16', prob: Buffer.from(f32ToF16Bytes(pb)).toString('base64'), model: c.model, heuristic: !c.model }
+      })(),
       space: (() => { const c = simCtx(); return c.center ? { center: Array.from(c.center, (v) => Math.round(v * 1e7) / 1e7), kc: c.kc, mean: c.stats.mean, std: c.stats.std, legacyStd: c.legacyStd } : null })(),
     }
     await fs.promises.mkdir(dir, { recursive: true })
@@ -401,15 +513,17 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   /* ----------------- תור חכם ----------------- */
-  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight']
+  const RADIO_KEYS: (keyof RadioOpts)[] = ['minScore', 'maxPerArtist', 'windowSize', 'clusterPenalty', 'actWeight', 'minZ', 'tasteWeight', 'skipPenalty', 'harmonyWeight', 'liveThr']
   const getRadioOpts = (): RadioOpts => {
     const o: any = {}
     for (const k of RADIO_KEYS) { const raw = getSetting('radio_' + k, ''); const v = Number(raw); if (raw !== '' && Number.isFinite(v)) o[k] = v }
     const mode = getSetting('radio_simMode', ''); if (mode) o.simMode = mode
+    const lf = getSetting('radio_liveFilter', ''); if (lf) o.liveFilter = lf === '1'
     return normalizeRadioOpts(o)
   }
   const setRadioOpts = (p: Partial<RadioOpts>) => {
-    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5] }
+    const lim: Record<string, [number, number]> = { minScore: [0.5, 0.99], maxPerArtist: [1, 30], windowSize: [5, 100], clusterPenalty: [0, 0.2], actWeight: [0, 0.8], minZ: [0.5, 4], tasteWeight: [0, 2], skipPenalty: [0, 2], harmonyWeight: [0, 1.5], liveThr: [0.2, 0.95] }
+    if (typeof p.liveFilter === 'boolean') setSetting('radio_liveFilter', p.liveFilter ? '1' : '0')
     for (const [k, v] of Object.entries(p)) if (k in lim) setSetting('radio_' + k, String(Math.max(lim[k][0], Math.min(lim[k][1], Number(v)))))
     if (p.simMode === 'legacy' || p.simMode === 'relative') setSetting('radio_simMode', p.simMode)
     return getRadioOpts()
@@ -556,9 +670,12 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const q = space.query(seedIdx)
 
     const skip = new Set<number>([...excludeIds, ...historyIds])
+    // הופעות: לא מציעים, אלא אם אחד משירי המקור הוא הופעה
+    const lc = opts.liveFilter ? liveBase(ix) : null
+    const liveBlock = !!lc && !seedIdx.some((i) => liveAt(lc, i, opts.liveThr))
     const raw: { i: number; s: number }[] = []
     for (let i = 0; i < ix.ids.length; i++) {
-      if (ix.excl[i] || skip.has(ix.ids[i])) continue
+      if (ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(lc!, i, opts.liveThr))) continue
       raw.push({ i, s: space.score(q, i) })
     }
     raw.sort((a, b) => b.s - a.s)
@@ -724,9 +841,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   function saveHarmony(trackId: number, h: Float32Array | null | undefined) {
     upsertHarm.run(trackId, HARMONY_VERSION, h && h.length === HARM_DIMS ? Buffer.from(f32ToBytes(h)) : null)
   }
+  const upsertLive = db.prepare('INSERT INTO track_live (track_id, version, feats) VALUES (?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET version = excluded.version, feats = excluded.feats')
+  function saveLive(trackId: number, f: Float32Array | null | undefined) {
+    upsertLive.run(trackId, LIVE_VERSION, f && f.length === LIVE_DIMS ? Buffer.from(f32ToBytes(f)) : null)
+  }
   function save(t: any, r: any) {
-    if (r.status === 'harmony') { saveHarmony(t.id, r.harmony); return } // השלמה הרמונית לשיר שכבר נותח
+    if (r.status === 'extras') { if (r.harmony !== undefined) saveHarmony(t.id, r.harmony); if (r.live !== undefined) saveLive(t.id, r.live); return } // השלמה לשיר שכבר נותח
     if (r.harmony !== undefined) saveHarmony(t.id, r.harmony)
+    if (r.live !== undefined) saveLive(t.id, r.live)
     const done = r.status === 'done'
     upsert.run({
       track_id: t.id, status: r.status, algo_version: ALGO_VERSION,
@@ -749,14 +871,19 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       LEFT JOIN track_analysis a ON a.track_id = t.id
       WHERE a.track_id IS NULL OR a.status = 'error' OR (a.status = 'done' AND a.algo_version != ?)
       ORDER BY RANDOM() ${limit > 0 ? 'LIMIT ' + Math.floor(limit) : ''}`).all(ALGO_VERSION)
-    // השלמה הרמונית: שירים שכבר נותחו (באותה גרסה) אבל בלי פרופיל הרמוני. רק פענוח, בלי המודל, ובסוף התור
+    // השלמות לשירים שכבר נותחו (באותה גרסה): פרופיל הרמוני, ומאפייני הופעה אם בחרת "בדיקת הופעות". רק פענוח, בלי המודל, ובסוף התור
+    const liveScan = getSetting('live_scan', '0') === '1'
     const harmRows: any[] = limit > 0 ? [] : db.prepare(`
-      SELECT t.id, t.title, t.file_path, t.duration FROM tracks t
+      SELECT t.id, t.title, t.file_path, t.duration,
+        (h.track_id IS NULL OR h.version != ?) AS needHarm,
+        (? = 1 AND (l.track_id IS NULL OR l.version != ?)) AS needLive
+      FROM tracks t
       JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' AND a.algo_version = ?
       LEFT JOIN track_harmony h ON h.track_id = t.id
-      WHERE h.track_id IS NULL OR h.version != ?
-      ORDER BY RANDOM()`).all(ALGO_VERSION, HARMONY_VERSION)
-    for (const r of harmRows) r.harmonyOnly = true
+      LEFT JOIN track_live l ON l.track_id = t.id
+      WHERE (h.track_id IS NULL OR h.version != ?) OR (? = 1 AND (l.track_id IS NULL OR l.version != ?))
+      ORDER BY RANDOM()`).all(HARMONY_VERSION, liveScan ? 1 : 0, LIVE_VERSION, ALGO_VERSION, HARMONY_VERSION, liveScan ? 1 : 0, LIVE_VERSION)
+    for (const r of harmRows) r.extras = { harmony: !!r.needHarm, live: !!r.needLive }
     rows.push(...harmRows)
     if (!fs.existsSync(ffmpegBin())) {
       stats.message = 'ffmpeg.exe לא נמצא. הרץ בתיקיית הפרויקט: node node_modules\\ffmpeg-static\\install.js'
@@ -771,12 +898,13 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         const limitSec = maxSeconds()
         for (const t of rows) {
           if (stopRequested) break
-          stats.current = (t.harmonyOnly ? 'השלמת הרמוניה: ' : '') + t.title
+          stats.current = (t.extras ? (t.extras.live && !t.extras.harmony ? 'בדיקת הופעה: ' : 'השלמת הרמוניה: ') : '') + t.title
           let r: any
-          if (t.harmonyOnly) {
-            r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES, harmonyOnly: true })
+          if (t.extras) {
+            r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES, extras: t.extras })
             if (r.status === 'error' && /ENOENT|EACCES|נעצר באמצע/.test(r.error || '')) { stats.message = 'הסריקה נעצרה: ' + r.error; break }
-            if (r.status === 'harmony') { save(t, r); stats.done++; invalidateIndex() } else { saveHarmony(t.id, null); stats.skipped++ } // שגיאה/ארוך: מסמנים כדי לא לנסות שוב בכל סריקה
+            if (r.status === 'extras') { save(t, r); stats.done++; invalidateIndex() }
+            else { if (t.extras.harmony) saveHarmony(t.id, null); if (t.extras.live) saveLive(t.id, null); stats.skipped++ } // שגיאה/ארוך: מסמנים כדי לא לנסות שוב בכל סריקה
             emit(); continue
           }
           if (isTooLong(t.duration, limitSec)) r = { status: 'skipped_long', durationSec: t.duration } // תגית אומרת שארוך: לא מפענחים בכלל
@@ -789,6 +917,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
               r = { status: 'done', vector: bytesToF32(new Uint8Array(same.vector.buffer, same.vector.byteOffset, same.vector.byteLength)), activations: bytesToF32(new Uint8Array(same.activations.buffer, same.activations.byteOffset, same.activations.byteLength)), patches: same.patches, durationSec: same.duration_sec, decodeMs: 0, inferMs: 0 }
               const sh = db.prepare('SELECT profile FROM track_harmony WHERE track_id = ? AND version = ?').get(same.track_id, HARMONY_VERSION) as any
               if (sh?.profile) r.harmony = bytesToF32(new Uint8Array(sh.profile.buffer, sh.profile.byteOffset, sh.profile.byteLength))
+              const sl = db.prepare('SELECT feats FROM track_live WHERE track_id = ? AND version = ?').get(same.track_id, LIVE_VERSION) as any
+              if (sl?.feats) r.live = bytesToF32(new Uint8Array(sl.feats.buffer, sl.feats.byteOffset, sl.feats.byteLength))
             } else {
               r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES })
             }
@@ -836,7 +966,10 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         outdated: db.prepare("SELECT COUNT(*) n FROM track_analysis WHERE status = 'done' AND algo_version != ?").get(ALGO_VERSION).n,
         // שירים שנותחו אבל עוד בלי פרופיל הרמוני: הסריקה הבאה משלימה אותם (רק פענוח, בלי המודל)
         harmony: db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_harmony h ON h.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (h.track_id IS NULL OR h.version != ?)").get(ALGO_VERSION, HARMONY_VERSION).n,
+        // בדיקת הופעות לשירים שכבר נותחו (רק אם האפשרות פעילה)
+        live: getSetting('live_scan', '0') === '1' ? db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_live l ON l.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (l.track_id IS NULL OR l.version != ?)").get(ALGO_VERSION, LIVE_VERSION).n : 0,
       },
+      liveScan: getSetting('live_scan', '0') === '1',
       autoScan: getSetting('auto_scan_new', '0') === '1',
       excludedFromRadio: db.prepare('SELECT COUNT(*) n FROM track_analysis WHERE exclude_radio = 1').get().n,
       progress: progress(),
@@ -858,7 +991,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useLayoutEffect } from 'react';
 import Lab from './Lab';
 import {
-  Play, Pause, SkipForward, SkipBack, Volume2, Volume1, VolumeX, Home, Search, Library, Plus, Loader2,
+  Play, Pause, Mic, SkipForward, SkipBack, Volume2, Volume1, VolumeX, Home, Search, Library, Plus, Loader2,
   ArrowRight, ListMusic, ImageDown, Shuffle, Repeat, Repeat1, X, Trash2, GripVertical, RefreshCw, Upload,
   Pencil, Sparkles, Download, Clock, Check, Music, Folder, FolderPlus, Users, ChevronLeft, ChevronDown, Settings, ThumbsDown, Heart, MoreVertical,
 } from 'lucide-react';
@@ -576,7 +576,7 @@ export default function App() {
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
   const [smartOpen, setSmartOpen] = useState(false);
-  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number; simMode?: "relative" | "legacy"; minZ?: number; tasteWeight?: number; skipPenalty?: number; harmonyWeight?: number } | null>(null);
+  const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number; simMode?: "relative" | "legacy"; minZ?: number; tasteWeight?: number; skipPenalty?: number; harmonyWeight?: number; liveFilter?: boolean; liveThr?: number } | null>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recGetRadioOpts().then(setSmartOpts).catch(() => {}); }, [smartOpen]);
   const [smartStats, setSmartStats] = useState<any>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recRadioStats?.().then(setSmartStats).catch(() => {}); }, [smartOpen, smartOpts?.simMode, smartOpts?.minZ, smartOpts?.actWeight]);
@@ -587,7 +587,7 @@ export default function App() {
 
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; track: Track; uid?: number } | null>(null);
   const [curLiked, setCurLiked] = useState(false); // לב בנגן: האם השיר המתנגן סומן "אהבתי"
-  const [ctxPrefs, setCtxPrefs] = useState<{ track: boolean; artist: boolean; liked?: boolean; analysis?: { status: string; where?: string; mix?: boolean; error?: string } }>({ track: false, artist: false }); // 'פחות אהוב' - למנוע ההמלצות
+  const [ctxPrefs, setCtxPrefs] = useState<{ track: boolean; artist: boolean; liked?: boolean; analysis?: { status: string; where?: string; mix?: boolean; error?: string }; live?: { manual: boolean | null; named: boolean; prob: number | null; auto: boolean; live: boolean } }>({ track: false, artist: false }); // 'פחות אהוב' - למנוע ההמלצות
   useEffect(() => {
     if (!contextMenu) return;
     (window as any).electronAPI.recGetPrefs(contextMenu.track.id, contextMenu.track.artist_id ?? null).then(setCtxPrefs).catch(() => {});
@@ -2132,7 +2132,10 @@ export default function App() {
       {contextMenu && (
         <FloatingMenu x={contextMenu.x} y={contextMenu.y}>
           <div className="px-3 pt-2 text-[#b3b3b3] truncate">{contextMenu.track.title}</div>
-          <div className="px-3 pb-2 text-xs border-b border-white/10 mb-1" title={ctxPrefs.analysis?.error || ''}>{analysisLabel(ctxPrefs.analysis)}</div>
+          <div className="px-3 pb-2 text-xs border-b border-white/10 mb-1" title={ctxPrefs.analysis?.error || ''}>
+            {analysisLabel(ctxPrefs.analysis)}
+            {ctxPrefs.live?.live && <span className="text-[#b3b3b3]"> · הופעה{ctxPrefs.live.manual === true ? ' (סימנת)' : ctxPrefs.live.named ? ' (לפי השם)' : ' (זוהתה)'}</span>}
+          </div>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playFrom(contextMenu.track, [contextMenu.track]); setContextMenu(null); }}><Play size={14} /> נגן עכשיו</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { startRadio(contextMenu.track); setContextMenu(null); }}><Shuffle size={14} /> רדיו מהשיר</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { playNext(contextMenu.track); setContextMenu(null); }}><SkipForward size={14} /> נגן אחרי השיר הנוכחי</button>
@@ -2146,6 +2149,15 @@ export default function App() {
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { markDislike('track', contextMenu.track); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.track ? 'בטל "פחות אהוב" לשיר' : 'פחות אהוב: השיר'}</button>
           {contextMenu.track.artist_id != null && (
             <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { markDislike('artist', contextMenu.track); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.artist ? 'בטל "פחות אהוב" לאמן' : 'פחות אהוב: האמן'}</button>
+          )}
+          {ctxPrefs.live && (
+            <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => {
+              const t = contextMenu.track, l = ctxPrefs.live!;
+              // ידני שתואם לאוטומטי - חוזרים לאוטומטי; אחרת - הפוך ממה שמוצג
+              const v = l.manual !== null && l.manual !== l.auto ? null : !l.live;
+              (window as any).electronAPI.recSetLive?.(t.id, v).then((r: any) => showToast(r?.live ? 'סומן כהופעה: לא יוצע בתור החכם' : 'סומן כלא הופעה')).catch(() => {});
+              setContextMenu(null);
+            }}><Mic size={14} /> {ctxPrefs.live.live ? 'זה לא הופעה' : 'זו הופעה'}</button>
           )}
         </FloatingMenu>
       )}
@@ -2391,6 +2403,19 @@ export default function App() {
                     <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים שקרובים למה שאהבת ורחוקים ממה שסימנת "פחות אהוב" (מ-5 סימונים). דילוג מהיר על שיר שהוצע מוריד אותו קצת. 0 = כבוי</div>
                   </label>
                 )}
+                <div>
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span>לא להציע הופעות</span>
+                    <input type="checkbox" checked={smartOpts.liveFilter ?? true} onChange={(e) => saveSmart({ liveFilter: e.target.checked })} className="accent-[#1ed760] w-4 h-4" />
+                  </label>
+                  {(smartOpts.liveFilter ?? true) && (
+                    <label className="block mt-2">
+                      <div className="flex justify-between mb-1"><span className="text-[#b3b3b3]">רגישות הזיהוי האוטומטי</span><b dir="ltr">{Math.round((1 - (smartOpts.liveThr ?? 0.5)) * 100)}%</b></div>
+                      <input type="range" min={0.05} max={0.8} step={0.05} value={1 - (smartOpts.liveThr ?? 0.5)} onChange={(e) => saveSmart({ liveThr: Math.round((1 - Number(e.target.value)) * 100) / 100 })} className="w-full accent-[#1ed760]" />
+                    </label>
+                  )}
+                  <div className="text-xs text-[#b3b3b3] mt-1">הופעות מזוהות לפי השם ("Live", "הופעה"...), ומודל שלומד מהן גם הופעות בלי שם. אם התחלת מהופעה, יוצעו גם הופעות. רגישות גבוהה = מסנן יותר. אפשר לתקן שיר בתפריט שלו</div>
+                </div>
                 {(smartOpts.simMode ?? 'relative') === 'relative' && (
                   <label className="block">
                     <div className="flex justify-between mb-1"><span>התאמה הרמונית</span><b dir="ltr">{(smartOpts.harmonyWeight ?? 0.35).toFixed(2)}</b></div>

@@ -342,4 +342,112 @@ public final class AudioCore {
         for (int i = 0; i < 24; i++) out[i] = (float) (out[i] / nrm);
         return out;
     }
+
+    /* ------------------------ מאפייני הופעה חיה (זהה ל-live.ts) ------------------------ */
+    public static final int LIVE_DIMS = 16;
+    private static final int LFN = 1024, LFH = 512;
+    private static double[] lWin, lCos, lSin; private static int[] lRev;
+    private static final int LK0 = (int) Math.ceil((1000.0 * LFN) / SAMPLE_RATE), LK1 = (int) Math.floor((7000.0 * LFN) / SAMPLE_RATE);
+
+    private static synchronized void liveTables() {
+        if (lWin != null) return;
+        double[] win = new double[LFN], cos = new double[LFN / 2], sin = new double[LFN / 2]; int[] rev = new int[LFN];
+        for (int i = 0; i < LFN; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (LFN - 1));
+        for (int i = 0; i < LFN / 2; i++) { cos[i] = Math.cos((2 * Math.PI * i) / LFN); sin[i] = -Math.sin((2 * Math.PI * i) / LFN); }
+        int bits = Integer.numberOfTrailingZeros(LFN);
+        for (int i = 0; i < LFN; i++) { int r = 0; for (int b = 0; b < bits; b++) if ((i & (1 << b)) != 0) r |= 1 << (bits - 1 - b); rev[i] = r; }
+        lCos = cos; lSin = sin; lRev = rev; lWin = win;
+    }
+
+    private static double pct(double[] a, int len, double q) {
+        if (len == 0) return 0;
+        double[] s = java.util.Arrays.copyOf(a, len);
+        java.util.Arrays.sort(s);
+        return s[(int) Math.floor(q * (len - 1))];
+    }
+
+    /** null לשיר קצר מ-4 שניות */
+    public static float[] liveFeatures(float[] samples, int n) {
+        int T = n >= LFN ? (n - LFN) / LFH + 1 : 0;
+        if (T < 125) return null;
+        liveTables();
+        double[] re = new double[LFN], im = new double[LFN];
+        double[] db = new double[T], flat = new double[T], high = new double[T], flux = new double[T];
+        int introEnd = Math.min(T / 3, (int) Math.round((20.0 * SAMPLE_RATE) / LFH));
+        int outroStart = T - Math.min(T / 3, (int) Math.round((25.0 * SAMPLE_RATE) / LFH));
+        boolean[] has = new boolean[T];
+        double[] prev = new double[LK1 + 1], cur = new double[LK1 + 1];
+        int prevT = -2;
+        int nb = LK1 - LK0 + 1;
+        for (int t = 0; t < T; t++) {
+            if (!(t < introEnd || t >= outroStart || (t - introEnd) % 8 < 2)) continue;
+            has[t] = true;
+            int o = t * LFH;
+            for (int i = 0; i < LFN; i++) { int r = lRev[i]; re[r] = samples[o + i] * lWin[i]; im[r] = 0; }
+            for (int size = 2; size <= LFN; size <<= 1) {
+                int half = size >> 1, stride = LFN / size;
+                for (int st = 0; st < LFN; st += size) for (int k = 0; k < half; k++) {
+                    double c = lCos[k * stride], sn = lSin[k * stride]; int x = st + k, y = x + half;
+                    double tr = re[y] * c - im[y] * sn, ti = re[y] * sn + im[y] * c;
+                    re[y] = re[x] - tr; im[y] = im[x] - ti; re[x] += tr; im[x] += ti;
+                }
+            }
+            double e = 0, eb = 0, lg = 0, sm = 0, fl = 0;
+            for (int k = 2; k < LFN / 2; k++) {
+                double p = re[k] * re[k] + im[k] * im[k];
+                e += p;
+                if (k >= LK0 && k <= LK1) {
+                    eb += p; lg += Math.log(p + 1e-12);
+                    double m = Math.sqrt(p); cur[k] = m; sm += m;
+                    double d = m - prev[k]; if (d > 0) fl += d;
+                }
+            }
+            db[t] = 10 * Math.log10(e / ((double) LFN * LFN) + 1e-12);
+            flat[t] = Math.exp(lg / nb) / (eb / nb + 1e-12);
+            high[t] = eb / (e + 1e-12);
+            flux[t] = prevT == t - 1 ? fl / (sm + 1e-9) : -1;
+            prevT = t;
+            double[] sw = prev; prev = cur; cur = sw;
+        }
+        double[] tmp = new double[T]; int c0 = 0;
+        for (int t = 0; t < T; t++) if (has[t]) tmp[c0++] = db[t];
+        double peak = pct(tmp, c0, 0.95);
+        double[][] R = { region(0, introEnd, has, db, flat, high, flux, peak), region(outroStart, T, has, db, flat, high, flux, peak),
+            outroStart > introEnd ? region(introEnd, outroStart, has, db, flat, high, flux, peak) : region(0, T, has, db, flat, high, flux, peak) };
+        int edge = (int) Math.round((3.0 * SAMPLE_RATE) / LFH);
+        double edgeFloor = Math.min(relPct(0, Math.min(edge, T), has, db, peak), relPct(Math.max(0, T - edge), T, has, db, peak));
+        double bodyFloor = relPct(introEnd, Math.max(introEnd + 1, outroStart), has, db, peak);
+        float[] out = new float[LIVE_DIMS];
+        double[] I = R[0], O = R[1], B = R[2];
+        out[0] = (float) I[0]; out[1] = (float) O[0]; out[2] = (float) I[1]; out[3] = (float) O[1]; out[4] = (float) B[1];
+        out[5] = (float) (I[1] - B[1]); out[6] = (float) (O[1] - B[1]);
+        out[7] = (float) clipF(edgeFloor); out[8] = (float) clipF(bodyFloor);
+        out[9] = (float) I[2]; out[10] = (float) O[2]; out[11] = (float) B[2];
+        out[12] = (float) I[3]; out[13] = (float) O[3]; out[14] = (float) B[3];
+        out[15] = (float) (Math.min(n / (double) SAMPLE_RATE, 600) / 600);
+        return out;
+    }
+
+    private static double clipF(double v) { return Math.max(-1.5, Math.min(0, v / 60)); }
+
+    private static double relPct(int a, int b, boolean[] has, double[] db, double peak) {
+        double[] r = new double[Math.max(0, b - a)]; int c = 0;
+        for (int t = a; t < b; t++) if (has[t]) r[c++] = db[t] - peak;
+        return pct(r, c, 0.05);
+    }
+
+    /** {noise, flat, high, flux} */
+    private static double[] region(int a, int b, boolean[] has, double[] db, double[] flat, double[] high, double[] flux, double peak) {
+        double noise = 0, cnt = 0, f = 0, h = 0, x = 0, xc = 0, act = 0;
+        for (int t = a; t < b; t++) {
+            if (!has[t]) continue;
+            cnt++;
+            double rel = db[t] - peak;
+            if (rel <= -60) continue;
+            act++; f += flat[t]; h += high[t];
+            if (flux[t] >= 0) { x += flux[t]; xc++; }
+            if (flat[t] > 0.3 && rel > -40) noise++;
+        }
+        return new double[] { cnt > 0 ? noise / cnt : 0, act > 0 ? f / act : 0, act > 0 ? h / act : 0, xc > 0 ? x / xc : 0 };
+    }
 }
