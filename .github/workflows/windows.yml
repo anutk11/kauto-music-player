@@ -22,7 +22,7 @@ jobs:
           npx tsc
           npx vite build
       - name: Package (קובץ התקנה + גרסה ניידת)
-        run: npx electron-builder --win nsis portable --x64 --publish never -c.directories.output=release
+        run: npx electron-builder --win nsis portable --x64 --publish never --config.directories.output=release
       - name: Collect files
         shell: bash
         run: |
