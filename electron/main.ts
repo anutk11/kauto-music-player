@@ -384,6 +384,25 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-open-path', async (_e, p: string) => { try { return (await shell.openPath(p)) === '' } catch { return false } })
   // תפריט השיר: פתיחת התיקייה בסייר (עם הקובץ מסומן), ו"פתח באמצעות" (בחלונות: חלון הבחירה של המערכת; אחרת: האפליקציה שמוגדרת לקובץ)
   ipcMain.handle('show-in-folder', async (_e, p: string) => { try { await fs.access(p); shell.showItemInFolder(p); return true } catch { return false } })
+  // מחיקת שיר מהמחשב: הקובץ עובר לסל המיחזור (אפשר לשחזר משם), והשיר יוצא מהספרייה
+  ipcMain.handle('delete-track', async (_e, trackId: number) => {
+    const t = db.prepare('SELECT id, file_path, artist_id FROM tracks WHERE id = ?').get(trackId) as any
+    if (!t) return { deleted: false }
+    try { await shell.trashItem(t.file_path) }
+    catch (e: any) { try { await fs.access(t.file_path); return { deleted: false, error: String(e?.message || e) } } catch { /* הקובץ כבר לא קיים: רק מוציאים מהספרייה */ } }
+    db.prepare('DELETE FROM tracks WHERE id = ?').run(trackId)
+    if (t.artist_id != null && !(db.prepare('SELECT 1 FROM tracks WHERE artist_id = ? LIMIT 1').get(t.artist_id))) {
+      const a = db.prepare('SELECT image_path FROM artists WHERE id = ?').get(t.artist_id) as any
+      await removeOldImage(a?.image_path ?? null)
+      db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(t.artist_id)
+      db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(t.artist_id, t.artist_id)
+      db.prepare('DELETE FROM artists WHERE id = ?').run(t.artist_id)
+      scanner.forgetArtist(t.artist_id)
+    }
+    dirIdx = null
+    scanner.trackRemoved()
+    return { deleted: true }
+  })
   ipcMain.handle('open-with', async (_e, p: string) => {
     try {
       await fs.access(p)

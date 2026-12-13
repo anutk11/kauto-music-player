@@ -62,6 +62,9 @@ public class AnalysisService extends Service {
     static File modelFile(Context c) { return new File(c.getFilesDir(), "effnet.onnx"); }
     static File jobFile(Context c) { return new File(c.getFilesDir(), "analysis-job.json"); }
     static File resultsFile(Context c) { return new File(c.getFilesDir(), "analysis-results.jsonl"); }
+    /** עותק קבוע של כל התוצאות (לא מתרוקן): אם האחסון של הממשק נמחק (למשל בעדכון), הממשק משחזר ממנו את כל הניתוח שנעשה בטלפון */
+    static File archiveFile(Context c) { File d = new File(c.getFilesDir(), "backup"); //noinspection ResultOfMethodCallIgnored
+        d.mkdirs(); return new File(d, "analysis-archive.jsonl"); }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -369,9 +372,14 @@ public class AnalysisService extends Service {
 
     static void appendResult(Context c, JSONObject r) {
         synchronized (LOCK) {
+            byte[] line = (r.toString() + "\n").getBytes(StandardCharsets.UTF_8);
             try (FileOutputStream o = new FileOutputStream(resultsFile(c), true)) {
-                o.write((r.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                o.write(line);
             } catch (Exception ignored) { }
+            // בדיקת התאמה למחשב ("cmp:") לא נשמרת בעותק הקבוע
+            if (!r.optString("key").startsWith("cmp:")) {
+                try (FileOutputStream o = new FileOutputStream(archiveFile(c), true)) { o.write(line); } catch (Exception ignored) { }
+            }
         }
     }
 

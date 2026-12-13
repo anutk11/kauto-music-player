@@ -625,6 +625,8 @@ export default function App() {
     window.addEventListener('kauto-artists', on);
     return () => window.removeEventListener('kauto-artists', on);
   }, []);
+  // בטלפון: אם האחסון נמחק (למשל בעדכון) והנתונים שוחזרו מהגיבוי - מודיעים
+  useEffect(() => { if (!isAndroid) return; const t = window.setTimeout(() => { const m = K?.restoredInfo?.(); if (m) showToastRef.current(`שוחזר מהגיבוי: ${m}`); }, 1500); return () => window.clearTimeout(t); }, []);
   // בטלפון: שמירת הנתונים נכשלה (למשל אין מקום). מציגים אזהרה, לכל היותר פעם בדקה
   const showToastRef = useRef(showToast); showToastRef.current = showToast;
   useEffect(() => {
@@ -1511,6 +1513,32 @@ export default function App() {
       const ok = share ? await (api as any).shareTrack?.(t.file_path, t.id) : await (api as any).openWith?.(t.file_path, t.id);
       if (!ok) showToast('לא הצלחתי לפתוח את הקובץ');
     } catch (e: any) { showToast(String(e?.message || e)); }
+  };
+  /** מחיקת שיר מהמכשיר: במחשב לסל המיחזור, בטלפון לצמיתות (אחרי אישור של אנדרואיד). אחר כך השיר יוצא מכל מקום בנגן */
+  const deleteTrackFromDevice = async (t: Track) => {
+    const msg = isAndroid ? `למחוק את "${t.title}" מהטלפון?\nהקובץ יימחק לצמיתות.` : `למחוק את "${t.title}" מהמחשב?\nהקובץ יועבר לסל המיחזור.`;
+    if (!window.confirm(msg)) return;
+    let r: any;
+    try { r = await (api as any).deleteTrack(t.id); } catch (e: any) { showToast(`המחיקה נכשלה: ${String(e?.message || e)}`); return; }
+    if (!r?.deleted) { if (!r?.cancelled) showToast(`המחיקה נכשלה${r?.error ? `: ${r.error}` : ''}`); return; }
+    const gone = (x: Track) => x.id !== t.id;
+    // התור: השיר יוצא; אם הוא מתנגן עכשיו - עוברים לבא אחריו
+    const before = queue.slice(0, idx).filter((q) => q.track.id === t.id).length;
+    const curGone = queue[idx]?.track.id === t.id;
+    const nq = queue.filter((q) => q.track.id !== t.id);
+    if (curGone) { const a = audioRef.current; if (a) { a.pause(); a.removeAttribute('src'); } }
+    setQueue(nq);
+    if (!nq.length) { setIdx(0); setIsPlaying(false); }
+    else if (curGone && idx - before >= nq.length) { setIdx(nq.length - 1); setIsPlaying(false); }
+    else setIdx(idx - before);
+    setViewTracks((v) => v.filter(gone));
+    setPlaylistTracks((v) => v.filter(gone));
+    setHistory((v) => v.filter(gone));
+    setSearchRes((r0) => ({ ...r0, tracks: r0.tracks.filter(gone) }));
+    setLibResults((r0) => ({ ...r0, tracks: r0.tracks.filter(gone) }));
+    setFolderCache((c) => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v.tracks.some((x) => x.id === t.id) ? { ...v, tracks: v.tracks.filter(gone), total_tracks: Math.max(0, v.total_tracks - 1) } : v])));
+    loadArtists();
+    showToast(isAndroid ? 'השיר נמחק מהטלפון' : 'השיר הועבר לסל המיחזור');
   };
   const analyzeTrack = async (t: Track) => {
     const a = (window as any).electronAPI;
@@ -2440,6 +2468,7 @@ export default function App() {
           {ctxPrefs.analysis && ctxPrefs.analysis.status !== 'done' && (
             <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { const t = contextMenu.track; setContextMenu(null); analyzeTrack(t); }}><ScanLine size={14} /> {ctxPrefs.analysis.status === 'long' ? 'נתח את השיר בכל זאת' : 'נתח את השיר'}</button>
           )}
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2 text-[#f3727f]" onClick={() => { const t = contextMenu.track; setContextMenu(null); deleteTrackFromDevice(t); }}><Trash2 size={14} /> מחק מהמכשיר…</button>
           <div className="border-t border-white/10 my-1" />
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { toggleLike(contextMenu.track); setContextMenu(null); }}><Heart size={14} className={ctxPrefs.liked ? 'text-[#1ed760]' : ''} fill={ctxPrefs.liked ? 'currentColor' : 'none'} /> {ctxPrefs.liked ? 'בטל "אהבתי"' : 'אהבתי'}</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { markDislike('track', contextMenu.track); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.track ? 'בטל "פחות אהוב" לשיר' : 'פחות אהוב: השיר'}</button>

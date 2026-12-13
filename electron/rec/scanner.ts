@@ -761,7 +761,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const keyOf = (i: number) => info.get(ix.ids[i])?.key || null
     const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax, keyOf)
     recordPicks(ix, seedIdx, top.map((t) => t.idx), picked, getActWeight())
-    return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
+    return { tracks: picked.map((i) => trackRow(ix.ids[i])).filter(Boolean), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
   }
 
   function neighbors(trackId: number, k = 5) {
@@ -1035,7 +1035,9 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, artistsChanged, mergeArtistPrefs, forgetArtist, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, artistsChanged, mergeArtistPrefs, forgetArtist,
+    /** שיר נמחק: האינדקס של התור החכם נבנה מחדש (ברקע) */
+    trackRemoved: () => invalidateIndex(), getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

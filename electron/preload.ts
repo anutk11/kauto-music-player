@@ -59,6 +59,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   recOpenPath: (p: string) => ipcRenderer.invoke('rec-open-path', p),
   showInFolder: (p: string) => ipcRenderer.invoke('show-in-folder', p),
   openWith: (p: string) => ipcRenderer.invoke('open-with', p),
+  deleteTrack: (trackId: number) => ipcRenderer.invoke('delete-track', trackId),
   recToggleLike: (trackId: number) => ipcRenderer.invoke('rec-toggle-like', trackId),
   recFeedbackSummary: () => ipcRenderer.invoke('rec-feedback-summary'),
   recSetActAuto: (on: boolean) => ipcRenderer.invoke('rec-set-act-auto', on),

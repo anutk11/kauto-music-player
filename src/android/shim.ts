@@ -13,6 +13,7 @@ import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '..
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
 import { attach, detach, keysOf, isTrackMarkTs, type IdData, type KeyedData } from './keyed'
+import { pack, unpack, writeBytes, readBytes, readLines, bytesToB64, type BackupIO } from './backup'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
 interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
@@ -38,6 +39,10 @@ interface MediaLibraryPlugin {
   ensureImagePermission(): Promise<{ granted: boolean }>
   setAutoAnalyze(o: { on: boolean; tracks?: { id: number; key: string; path: string; title: string }[]; maxSeconds?: number; patches?: number }): Promise<{ on: boolean }>
   openWith(o: { id?: number; path?: string; share?: boolean }): Promise<{ ok: boolean }>
+  backupWrite(o: { name: string; data: string; append?: boolean }): Promise<{ size: number }>
+  backupRead(o: { name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
+  backupDelete(o: { name: string }): Promise<void>
+  deleteTrack(o: { id?: number; path?: string }): Promise<{ deleted: boolean; cancelled?: boolean }>
   openFolder(o: { path: string }): Promise<{ ok: boolean; error?: string }>
 }
 interface NativeAnalysis { auto?: boolean; running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
@@ -76,6 +81,7 @@ interface State {
   artImgPerm?: boolean                       // האם החיפוש נעשה עם הרשאה לתמונות (folder.jpg וכו'); undefined = עוד לא ביקשנו
   showImg?: boolean                          // הצגת תמונות אמנים (ברירת מחדל: כן)
   markTs?: Record<string, number>           // זמן השינוי האחרון של כל סימון ("like:12", "dt:12", "da:3"), לסנכרון עם המחשב
+  archiveSeeded?: boolean                    // הניתוח שנעשה בטלפון לפני שהיה קובץ גיבוי קבוע כבר נכתב אליו
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
@@ -127,6 +133,7 @@ async function persist() {
     await idbSet(BIG, { v: 2, keyed, artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {} })
     localStorage.setItem(KEY, JSON.stringify(smallState()))
     scheduleFps()
+    scheduleStateBackup()
   } catch (e) { saveError(e) }
 }
 /** בפתיחה: הנתונים הגדולים מ-IndexedDB (אם כבר הומרו), אחרת מצב "ישן" עד הסריקה הראשונה */
@@ -159,6 +166,98 @@ async function fillFps() {
 
 const normKey = (s: string) => (s || '').normalize('NFKC').toLowerCase().replace(/[֑-ׇ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 const collator = new Intl.Collator('he', { numeric: true, sensitivity: 'base' })
+
+/* ----------------------------- גיבוי באחסון של האפליקציה ----------------------------- */
+// האחסון של הדפדפן הפנימי יכול להימחק במערכת (למשל בעדכון), ואז היה נמחק כל הניתוח. לכן נשמר עותק בתיקייה הפרטית של האפליקציה
+// (נשמרת בעדכונים, נמחקת רק בהסרת האפליקציה), ומשוחזר ממנו אוטומטית בפתיחה:
+//  - הניתוח שיובא מהמחשב: רשומות ה-IndexedDB שלו (idb-*.bin), נכתבות בסוף כל ייבוא
+//  - הניתוח שנעשה בטלפון: השירות כותב כל תוצאה גם לקובץ קבוע (analysis-archive.jsonl)
+//  - ההגדרות, הסימונים וההתאמה לניתוח מהמחשב: state.bin, רבע דקה אחרי כל שינוי וכשהאפליקציה יוצאת לרקע
+const io: BackupIO = {
+  write: (name, data, append) => Native.backupWrite({ name, data, append }),
+  read: (name, offset, length) => Native.backupRead({ name, offset, length }),
+}
+const hasBackup = () => typeof (Native as any).backupRead === 'function'
+const PC_KEYS = ['vectors', 'acts', 'harmony', 'live']
+const ARCHIVE = 'analysis-archive.jsonl'
+let restoredMsg = ''
+const exists = async (name: string) => { try { return (await Native.backupRead({ name, offset: 0, length: 0 })).exists } catch { return false } }
+/** שלב א (לפני טעינת המצב): הגדרות וסימונים, והניתוח מהמחשב */
+async function restoreStateAndPc() {
+  if (!hasBackup()) return
+  const parts: string[] = []
+  try {
+    const big = await idbGet(BIG).catch(() => null)
+    if (!localStorage.getItem(KEY) && !big) {
+      const b = await readBytes(io, 'state.bin'), o = b && unpack(b)
+      if (o?.small && o?.big) { localStorage.setItem(KEY, JSON.stringify(o.small)); await idbSet(BIG, o.big); loadState(); parts.push('הסימונים וההגדרות') }
+    }
+    let pc = false
+    for (const k of PC_KEYS) {
+      if (await idbGet(k).catch(() => null)) continue
+      const b = await readBytes(io, `idb-${k}.bin`), o = b && unpack(b)
+      if (o && 'v' in o) { await idbSet(k, o.v); if (o.v) pc = true }
+    }
+    if (pc) parts.push('הניתוח שיובא מהמחשב')
+  } catch { /* בלי גיבוי */ }
+  restoredMsg = parts.join(', ')
+}
+/** שלב ב (אחרי סריקת הספרייה): הניתוח שנעשה בטלפון, אם הוא נמחק */
+async function restorePhoneAnalysis() {
+  if (!hasBackup()) return
+  try {
+    const meta = await idbGet('local-meta').catch(() => null)
+    if (meta?.chunks) return
+    let n = 0
+    await readLines(io, ARCHIVE, async (lines) => { n += await storeResults(lines) })
+    if (n) restoredMsg = [restoredMsg, `הניתוח שנעשה בטלפון (${n} שירים)`].filter(Boolean).join(', ')
+  } catch { /* בלי גיבוי */ }
+}
+/** גיבוי הניתוח מהמחשב (אחרי ייבוא, או בפעם הראשונה לניתוח שיובא לפני שהיה גיבוי) */
+async function backupPc(onlyMissing = false) {
+  if (!hasBackup()) return
+  for (const k of PC_KEYS) {
+    if (onlyMissing && await exists(`idb-${k}.bin`)) continue
+    const v = await idbGet(k).catch(() => null)
+    if (onlyMissing && v == null) continue
+    await writeBytes(io, `idb-${k}.bin`, pack({ v: v ?? null }))
+  }
+}
+/** פעם אחת: הניתוח שנעשה בטלפון לפני שהיה קובץ קבוע נכתב אליו */
+async function seedArchive() {
+  if (!hasBackup() || st.archiveSeeded) return
+  const lm = await ensureLocal()
+  if (lm.size) {
+    let batch: string[] = []
+    const flush = async () => { if (!batch.length) return; await Native.backupWrite({ name: ARCHIVE, data: bytesToB64(new TextEncoder().encode(batch.join('\n') + '\n')), append: true }); batch = []; await new Promise((r) => setTimeout(r, 0)) }
+    const f32 = (buf: ArrayBuffer, r: number, n: number) => bytesToB64(new Uint8Array(buf, r * n * 4, n * 4))
+    for (let c = 0; c < localChunkCount; c++) {
+      const ch: LocalChunk | undefined = lastChunk?.c === c ? lastChunk.data : await idbGet('local-' + c)
+      if (!ch) continue
+      for (let r = 0; r < ch.n; r++) {
+        if (!ch.keys[r]) continue
+        const o: any = { key: ch.keys[r], status: 'done', fp: ch.fps[r] ?? null, vec: f32(ch.vec, r, DIMS) }
+        if (ch.has[r]) o.act = f32(ch.act, r, ACTS)
+        if (ch.harm && ch.hh?.[r]) o.harm = f32(ch.harm, r, HARM)
+        if (ch.lf && ch.lh?.[r]) o.live = f32(ch.lf, r, LIVE_DIMS)
+        batch.push(JSON.stringify(o))
+        if (batch.length >= 250) await flush()
+      }
+    }
+    await flush()
+  }
+  st.archiveSeeded = true; save()
+}
+let stateT: number | undefined
+const scheduleStateBackup = () => { window.clearTimeout(stateT); stateT = window.setTimeout(() => { void backupState() }, 15000) }
+async function backupState() {
+  window.clearTimeout(stateT)
+  if (!hasBackup() || legacyIds) return
+  try {
+    const big = { v: 2, keyed: pendingKeyed ?? currentKeyed(raw), artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {} }
+    await writeBytes(io, 'state.bin', pack({ small: smallState(), big }))
+  } catch (e) { saveError(e) }
+}
 
 /* --------------------------------- ספרייה --------------------------------- */
 let raw: RawTrack[] = []
@@ -898,6 +997,8 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   st.pcAnalysis = { maxSeconds: Number(man.maxSeconds) || DEFAULT_MAX_SECONDS, patches: Number(man.patches) || DEFAULT_PATCHES, actsMean: Array.isArray(man.acts?.mean) && man.acts.mean.length === ACTS ? man.acts.mean : null }
   invalidateIndex(true)
   save()
+  onStep('שומר גיבוי…')
+  try { await backupPc() } catch { /* הגיבוי לא קריטי לייבוא עצמו */ }
   await getIndex()
   let marks: Awaited<ReturnType<typeof applyMarks>> | null = null
   if (man.marks) { onStep('מסנכרן סימונים...'); try { marks = await applyMarks(man.marks) } catch { marks = null } }
@@ -1189,6 +1290,13 @@ const api: Record<string, any> = {
   openWith: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path })).ok },
   shareTrack: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path, share: true })).ok },
   showInFolder: async (path: string) => { try { return (await Native.openFolder({ path: path.slice(0, path.lastIndexOf('/')) })).ok } catch { return false } },
+  // מחיקת שיר מהטלפון (אנדרואיד מבקש אישור). אחרי מחיקה השיר יוצא מהספרייה
+  deleteTrack: async (trackId: number) => {
+    const t = byId.get(trackId); if (!t) return { deleted: false }
+    const r = await Native.deleteTrack({ id: trackId, path: t.file_path })
+    if (r.deleted) { raw = raw.filter((x) => x.id !== trackId); rebuild(); invalidateIndex(true); save() }
+    return r
+  },
   // ניתוח של שיר אחד מהתפריט שלו (גם שיר שדולג קודם כי היה ארוך או נכשל)
   recAnalyzeOne: async (trackId: number) => analyzeOnePhone(trackId),
   recPhoneRetryErrors: async () => { for (const [k, v] of Object.entries(st.localSkip || {})) if (v === 'e') delete st.localSkip![k]; st.localErr = {}; save(); return phoneStatus() },
@@ -1224,12 +1332,16 @@ const api: Record<string, any> = {
 
 export async function installAndroidApi() {
   loadState()
+  await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
   await loadBig()
+  try { void (navigator as any).storage?.persist?.() } catch { /* ignore */ } // מבקשים מהמערכת לא למחוק את האחסון
+  document.addEventListener('visibilitychange', () => { if (document.hidden) void backupState() })
   ;(window as any).electronAPI = api
   ;(window as any).__kauto = {
     isAndroid: true,
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
+    restoredInfo: () => { const m = restoredMsg; restoredMsg = ''; return m },
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
     setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string, extra?: { art?: string | null; duration?: number; position?: number }) => Native.setPlaying({ on, playing, title, artist, ...(extra || {}) }).catch(() => {}),
     setVolumeSkip: (on: boolean) => Native.setVolumeSkip({ on }).then((r) => r.on).catch(() => false),
@@ -1240,6 +1352,9 @@ export async function installAndroidApi() {
   Native.addListener?.('analysis', (e) => { onNativeAnalysis(e) })
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
+  await restorePhoneAnalysis()
+  // ברקע: גיבוי ראשון לנתונים שנוצרו לפני שהיה גיבוי
+  window.setTimeout(() => { void (async () => { try { await backupPc(true); await seedArchive(); await backupState() } catch { /* ננסה בפתיחה הבאה */ } })() }, 8000)
   // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)
   try { nativeState = await Native.analysisStatus(); await drainNow(); await pushAutoTodo(true) } catch { /* בלי ניתוח בטלפון */ }
 }

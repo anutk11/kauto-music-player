@@ -12,6 +12,9 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 
 import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -60,7 +63,17 @@ import java.util.concurrent.TimeUnit;
 public class MediaLibraryPlugin extends Plugin {
     private static MediaLibraryPlugin instance;
 
-    @Override public void load() { instance = this; }
+    private ActivityResultLauncher<IntentSenderRequest> deleteLauncher;
+    private PluginCall deleteCall;
+    private Uri deleteUri;
+
+    @Override public void load() {
+        instance = this;
+        // אישור המערכת למחיקת קובץ (אנדרואיד 10 ומעלה): נרשם כאן, כשהמסך נוצר
+        try {
+            deleteLauncher = getActivity().registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), (ActivityResult res) -> onDeleteConfirmed(res.getResultCode() == Activity.RESULT_OK));
+        } catch (Exception ignored) { deleteLauncher = null; }
+    }
 
     /** כפתור מדיה (אוזניות / מסך נעילה) -> הממשק */
     static void emit(String action) {
@@ -663,6 +676,125 @@ public class MediaLibraryPlugin extends Plugin {
             r.put("error", String.valueOf(e.getMessage()));
         }
         call.resolve(r);
+    }
+
+    /* ------------------- גיבוי באחסון של האפליקציה ------------------- */
+    // קבצים בתיקייה פרטית של האפליקציה (נשמרת בעדכונים, נמחקת רק בהסרת האפליקציה). הממשק שומר כאן עותק של הניתוח והסימונים,
+    // ומשחזר מכאן אם האחסון של הדפדפן הפנימי נמחק. העברה בגושים (base64), כי קבצי הניתוח גדולים
+    private File backupFile(String name) throws Exception {
+        if (name == null || !name.matches("[a-zA-Z0-9._-]+")) throw new IllegalArgumentException("שם קובץ לא תקין");
+        File d = new File(getContext().getFilesDir(), "backup");
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        return new File(d, name);
+    }
+
+    @PluginMethod
+    public void backupWrite(PluginCall call) {
+        final String name = call.getString("name"), data = call.getString("data", "");
+        final boolean append = Boolean.TRUE.equals(call.getBoolean("append", false));
+        new Thread(() -> {
+            try {
+                File f = backupFile(name);
+                byte[] bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+                synchronized (AnalysisService.LOCK) {
+                    try (FileOutputStream o = new FileOutputStream(f, append)) { o.write(bytes); }
+                }
+                JSObject r = new JSObject(); r.put("size", f.length()); call.resolve(r);
+            } catch (Exception e) { call.reject("backupWrite: " + e.getMessage()); }
+        }).start();
+    }
+
+    @PluginMethod
+    public void backupRead(PluginCall call) {
+        final String name = call.getString("name");
+        final long offset = call.getData().optLong("offset", 0L);
+        final int length = call.getInt("length", 3 * 1024 * 1024);
+        new Thread(() -> {
+            try {
+                File f = backupFile(name);
+                JSObject r = new JSObject();
+                if (!f.exists()) { r.put("exists", false); r.put("size", 0); r.put("data", ""); call.resolve(r); return; }
+                long size = f.length();
+                int n = (int) Math.max(0, Math.min(length, size - offset));
+                byte[] buf = new byte[n];
+                synchronized (AnalysisService.LOCK) {
+                    try (RandomAccessFile raf = new RandomAccessFile(f, "r")) { raf.seek(offset); raf.readFully(buf); }
+                }
+                r.put("exists", true); r.put("size", size);
+                r.put("data", android.util.Base64.encodeToString(buf, android.util.Base64.NO_WRAP));
+                call.resolve(r);
+            } catch (Exception e) { call.reject("backupRead: " + e.getMessage()); }
+        }).start();
+    }
+
+    @PluginMethod
+    public void backupDelete(PluginCall call) {
+        try {
+            File f = backupFile(call.getString("name"));
+            synchronized (AnalysisService.LOCK) { //noinspection ResultOfMethodCallIgnored
+                f.delete(); }
+            call.resolve();
+        } catch (Exception e) { call.reject("backupDelete: " + e.getMessage()); }
+    }
+
+    /* ------------------- מחיקת שיר מהמכשיר ------------------- */
+    // אנדרואיד 11 ומעלה: חלון האישור של המערכת. אנדרואיד 10: בקשת הרשאה מהמערכת ואז מחיקה. 9 ומטה: הרשאת כתיבה ומחיקה רגילה
+    @PluginMethod
+    public void deleteTrack(PluginCall call) {
+        try {
+            Uri uri = trackUri(call);
+            if (uri == null) { call.reject("השיר לא נמצא במכשיר"); return; }
+            if (Build.VERSION.SDK_INT >= 30) {
+                if (deleteLauncher == null) { call.reject("לא ניתן לבקש אישור מחיקה"); return; }
+                android.app.PendingIntent pi = MediaStore.createDeleteRequest(getContext().getContentResolver(), java.util.Collections.singletonList(uri));
+                deleteCall = call; deleteUri = null;
+                deleteLauncher.launch(new IntentSenderRequest.Builder(pi.getIntentSender()).build());
+                return;
+            }
+            if (Build.VERSION.SDK_INT < 29 && getPermissionState("write") != PermissionState.GRANTED) {
+                requestPermissionForAlias("write", call, "deleteTrackPerm");
+                return;
+            }
+            deleteNow(call, uri);
+        } catch (Exception e) {
+            call.reject("המחיקה נכשלה: " + e.getMessage());
+        }
+    }
+
+    @PermissionCallback
+    private void deleteTrackPerm(PluginCall call) {
+        if (getPermissionState("write") != PermissionState.GRANTED) { call.reject("צריך הרשאה כדי למחוק קבצים"); return; }
+        Uri uri = trackUri(call);
+        if (uri == null) { call.reject("השיר לא נמצא במכשיר"); return; }
+        deleteNow(call, uri);
+    }
+
+    private void deleteNow(PluginCall call, Uri uri) {
+        String path = call.getString("path");
+        try {
+            int n = getContext().getContentResolver().delete(uri, null, null);
+            if (path != null) { File f = new File(path); if (f.exists()) //noinspection ResultOfMethodCallIgnored
+                f.delete(); }
+            JSObject r = new JSObject(); r.put("deleted", n > 0 || (path != null && !new File(path).exists())); call.resolve(r);
+        } catch (SecurityException se) {
+            // אנדרואיד 10: קובץ של אפליקציה אחרת. המערכת מבקשת אישור מהמשתמש, ואחריו מוחקים שוב
+            if (Build.VERSION.SDK_INT >= 29 && se instanceof android.app.RecoverableSecurityException && deleteLauncher != null) {
+                deleteCall = call; deleteUri = uri;
+                deleteLauncher.launch(new IntentSenderRequest.Builder(((android.app.RecoverableSecurityException) se).getUserAction().getActionIntent().getIntentSender()).build());
+            } else call.reject("אין הרשאה למחוק את הקובץ");
+        } catch (Exception e) {
+            call.reject("המחיקה נכשלה: " + e.getMessage());
+        }
+    }
+
+    private void onDeleteConfirmed(boolean ok) {
+        PluginCall c = deleteCall; Uri again = deleteUri;
+        deleteCall = null; deleteUri = null;
+        if (c == null) return;
+        if (!ok) { JSObject r = new JSObject(); r.put("deleted", false); r.put("cancelled", true); c.resolve(r); return; }
+        if (again != null) { deleteNow(c, again); return; } // אנדרואיד 10: אחרי האישור מוחקים
+        JSObject r = new JSObject(); r.put("deleted", true); c.resolve(r); // אנדרואיד 11+: המערכת כבר מחקה
     }
 
     /** שירות קדמי שמשאיר את התהליך חי כשהנגינה ברקע. */
