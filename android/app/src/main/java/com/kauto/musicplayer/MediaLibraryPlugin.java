@@ -678,6 +678,68 @@ public class MediaLibraryPlugin extends Plugin {
         call.resolve(r);
     }
 
+    /* ------------------- קובץ שנפתח מבחוץ ("פתח באמצעות") ------------------- */
+    /**
+     * מזהה את הקובץ: מספר ב-MediaStore, נתיב בכרטיס, או שם וגודל. אם אי אפשר לדעת איפה הוא (למשל קובץ מוואטסאפ),
+     * מעתיקים אותו לתיקייה זמנית של האפליקציה ומנגנים משם. הממשק מקבל אירוע openFile (נשמר עד שהממשק מוכן לקבל אותו).
+     */
+    static void openRequest(android.content.Context c, Uri uri) {
+        new Thread(() -> {
+            JSObject o = resolveOpen(c.getApplicationContext(), uri);
+            if (instance != null) instance.notifyListeners("openFile", o, true);
+        }).start();
+    }
+
+    private static JSObject resolveOpen(android.content.Context c, Uri uri) {
+        JSObject o = new JSObject();
+        o.put("uri", uri.toString());
+        String path = null, name = null;
+        long size = -1, mediaId = -1;
+        ContentResolver cr = c.getContentResolver();
+        try {
+            if ("file".equals(uri.getScheme())) path = uri.getPath();
+            else {
+                String auth = uri.getAuthority();
+                if ("media".equals(auth)) { try { mediaId = android.content.ContentUris.parseId(uri); } catch (Exception ignored) { } }
+                else if (DocumentsContract.isDocumentUri(c, uri)) {
+                    String doc = DocumentsContract.getDocumentId(uri);
+                    if ("com.android.externalstorage.documents".equals(auth)) path = pathFromDocId(doc);
+                    else if ("com.android.providers.media.documents".equals(auth) && doc.startsWith("audio:")) { try { mediaId = Long.parseLong(doc.substring(6)); } catch (Exception ignored) { } }
+                }
+                try (Cursor cur = cr.query(uri, null, null, null, null)) {
+                    if (cur != null && cur.moveToFirst()) {
+                        int i = cur.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (i >= 0) name = cur.getString(i);
+                        i = cur.getColumnIndex(android.provider.OpenableColumns.SIZE); if (i >= 0 && !cur.isNull(i)) size = cur.getLong(i);
+                        i = cur.getColumnIndex(MediaStore.MediaColumns.DATA); if (path == null && i >= 0) path = cur.getString(i);
+                    }
+                } catch (Exception ignored) { }
+            }
+            if (path != null && !new File(path).canRead()) path = null;
+            if (path != null) { File f = new File(path); if (name == null) name = f.getName(); if (size < 0) size = f.length(); }
+            // לא ידוע איפה הקובץ: עותק זמני (העותקים הקודמים נמחקים)
+            if (path == null) {
+                File dir = new File(c.getCacheDir(), "opened");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                File[] old = dir.listFiles(); if (old != null) for (File f : old) //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                String safe = (name == null ? "audio" : name).replaceAll("[\\\\/:*?\"<>|]", "_");
+                File out = new File(dir, safe);
+                try (InputStream in = cr.openInputStream(uri); OutputStream os = new FileOutputStream(out)) {
+                    if (in == null) throw new IllegalStateException("no stream");
+                    byte[] buf = new byte[1 << 16]; int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                o.put("cachePath", out.getAbsolutePath());
+                if (size < 0) size = out.length();
+            }
+        } catch (Exception e) {
+            o.put("error", String.valueOf(e.getMessage()));
+        }
+        o.put("path", path); o.put("name", name); o.put("size", size); o.put("mediaId", mediaId);
+        return o;
+    }
+
     /* ------------------- גיבוי באחסון של האפליקציה ------------------- */
     // קבצים בתיקייה פרטית של האפליקציה (נשמרת בעדכונים, נמחקת רק בהסרת האפליקציה). הממשק שומר כאן עותק של הניתוח והסימונים,
     // ומשחזר מכאן אם האחסון של הדפדפן הפנימי נמחק. העברה בגושים (base64), כי קבצי הניתוח גדולים

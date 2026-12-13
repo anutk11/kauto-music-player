@@ -23,6 +23,24 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- "פתח באמצעות": הנגן מופיע ברשימה כשפותחים קובץ שמע (מסייר הקבצים, מוואטסאפ, מהורדות וכו') -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="file" android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="application/ogg" />
+                <data android:scheme="content" android:mimeType="application/x-flac" />
+            </intent-filter>
+
         </activity>
 
         <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />

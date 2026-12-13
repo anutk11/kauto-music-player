@@ -626,6 +626,20 @@ export default function App() {
     window.addEventListener('kauto-artists', on);
     return () => window.removeEventListener('kauto-artists', on);
   }, []);
+  // בטלפון: קובץ שמע שנפתח מבחוץ ("פתח באמצעות" מסייר הקבצים, וואטסאפ וכו') מתנגן מיד, עם מסך הנגינה
+  const playOpenedRef = useRef<(t: Track) => void>(() => {});
+  playOpenedRef.current = (t: Track) => { closeOverlays(); setPage(null); playList([t], 0); setShowNow(true); };
+  useEffect(() => {
+    if (!isAndroid) return;
+    const take = (e?: any) => {
+      const t = K?.takeOpened?.();
+      if (t) playOpenedRef.current(t);
+      else if (e?.detail) showToastRef.current(`לא ניתן לפתוח את הקובץ: ${e.detail}`);
+    };
+    take();
+    window.addEventListener('kauto-open', take);
+    return () => window.removeEventListener('kauto-open', take);
+  }, []);
   // בטלפון: אם האחסון נמחק (למשל בעדכון) והנתונים שוחזרו מהגיבוי - מודיעים
   useEffect(() => { if (!isAndroid) return; const t = window.setTimeout(() => { const m = K?.restoredInfo?.(); if (m) showToastRef.current(`שוחזר מהגיבוי: ${m}`); }, 1500); return () => window.clearTimeout(t); }, []);
   // בטלפון: שמירת הנתונים נכשלה (למשל אין מקום). מציגים אזהרה, לכל היותר פעם בדקה

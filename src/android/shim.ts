@@ -27,6 +27,7 @@ interface MediaLibraryPlugin {
   setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string; art?: string | null; duration?: number; position?: number }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
   addListener(name: 'analysis', cb: (e: NativeAnalysis) => void): Promise<unknown>
+  addListener(name: 'openFile', cb: (e: OpenedFile) => void): Promise<unknown>
   // ניתוח בטלפון (AnalysisService)
   analysisStatus(): Promise<NativeAnalysis>
   startAnalysis(o: { tracks: { id: number; key: string; path: string; title: string }[]; maxSeconds: number; patches: number; threads?: number }): Promise<NativeAnalysis>
@@ -46,6 +47,8 @@ interface MediaLibraryPlugin {
   deleteTrack(o: { id?: number; path?: string }): Promise<{ deleted: boolean; cancelled?: boolean }>
   openFolder(o: { path: string }): Promise<{ ok: boolean; error?: string }>
 }
+/** קובץ שנפתח מבחוץ ("פתח באמצעות"): מספר ב-MediaStore, נתיב, או עותק זמני */
+interface OpenedFile { uri: string; path: string | null; cachePath?: string; name: string | null; size: number; mediaId: number; error?: string }
 interface NativeAnalysis { auto?: boolean; running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
 // __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
 const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || registerPlugin<MediaLibraryPlugin>('MediaLibrary')
@@ -730,6 +733,27 @@ async function phoneStart() {
   emitAnalysis()
   return phoneStatus()
 }
+/* ----------------------------- "פתח באמצעות" ----------------------------- */
+// הקובץ שנפתח מתורגם לשיר: מהספרייה אם הוא שם (כך עובדים התור החכם, האמן והתמונה), אחרת שיר זמני שמתנגן מהקובץ עצמו
+let openedPending: Track | null = null
+function trackForOpened(o: OpenedFile): Track | null {
+  const base = (p: string) => p.slice(p.lastIndexOf('/') + 1).toLowerCase()
+  let t = o.mediaId >= 0 ? byId.get(o.mediaId) : undefined
+  if (!t && o.path) { const k = np(o.path); t = tracks.find((x) => np(x.file_path) === k) }
+  if (!t && o.name) { const n = o.name.toLowerCase(), sz = new Map(raw.map((r) => [r.id, r.size])); t = tracks.find((x) => base(x.file_path) === n && (o.size < 0 || sz.get(x.id) === o.size)) }
+  if (t) return t
+  // קובץ במכשיר שלא בספרייה (תיקייה שלא נבחרה), או קובץ שהועתק זמנית
+  const r = (o.mediaId >= 0 ? raw.find((x) => x.id === o.mediaId) : undefined) || (o.path ? raw.find((x) => np(x.path) === np(o.path!)) : undefined)
+  const file = r?.path || o.path || o.cachePath
+  if (!file) return null
+  const name = o.name || file.slice(file.lastIndexOf('/') + 1)
+  return { id: r?.id ?? -Date.now(), title: (r?.title || '').trim() || name.replace(/\.[^.]+$/, ''), artist_id: -1, artist_name: r?.artist || 'קובץ שנפתח', album: r?.album || '', file_path: file, duration: r?.durationSec || 0, replay_gain: null, track_no: null, added_at: Date.now() }
+}
+function onOpenedFile(o: OpenedFile) {
+  openedPending = trackForOpened(o)
+  window.dispatchEvent(new CustomEvent('kauto-open', { detail: openedPending ? null : (o.error || 'לא ניתן לפתוח את הקובץ') }))
+}
+
 /** ניתוח של שיר אחד מהתפריט שלו. שיר ארוך מהסף מנותח בכל זאת (עד 20 דקות, כדי לא למלא את הזיכרון) */
 async function analyzeOnePhone(trackId: number): Promise<{ ok: boolean; message: string }> {
   const r = raw.find((x) => x.id === trackId), t = byId.get(trackId)
@@ -1303,6 +1327,7 @@ export async function installAndroidApi() {
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
     restoredInfo: () => { const m = restoredMsg; restoredMsg = ''; return m },
+    takeOpened: () => { const t = openedPending; openedPending = null; return t },
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
     setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string, extra?: { art?: string | null; duration?: number; position?: number }) => Native.setPlaying({ on, playing, title, artist, ...(extra || {}) }).catch(() => {}),
     setVolumeSkip: (on: boolean) => Native.setVolumeSkip({ on }).then((r) => r.on).catch(() => false),
@@ -1311,6 +1336,7 @@ export async function installAndroidApi() {
   }
   Native.addListener?.('media', (e) => window.dispatchEvent(new CustomEvent('kauto-media', { detail: e.action })))
   Native.addListener?.('analysis', (e) => { onNativeAnalysis(e) })
+  Native.addListener?.('openFile', (e) => { onOpenedFile(e) })
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
   await restorePhoneAnalysis()
