@@ -47,3 +47,8 @@ body {
   50% { transform: scaleY(1); }
 }
 .eq-bar { width: 3px; height: 14px; background: #1ed760; border-radius: 1px; transform-origin: bottom; animation: eq 0.9s ease-in-out infinite; }
+
+/* טלפון: הסרגל התחתון תמיד גלוי. חלונות, התור ומסך הנגינה נגמרים מעליו (הגובה שלו ב---navh) */
+@media (max-width: 767px) {
+  .above-nav { bottom: var(--navh, 0px) !important; }
+}

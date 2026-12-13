@@ -6,8 +6,8 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
-import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, scoreBySession, dropCopies, RECENT_SEEDS, SESSION_MAX, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
 import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
@@ -37,6 +37,8 @@ interface MediaLibraryPlugin {
   artistImages(o: { items: { key: string; name: string; paths: string[] }[] }): Promise<{ img: Record<string, string> }>
   ensureImagePermission(): Promise<{ granted: boolean }>
   setAutoAnalyze(o: { on: boolean; tracks?: { id: number; key: string; path: string; title: string }[]; maxSeconds?: number; patches?: number }): Promise<{ on: boolean }>
+  openWith(o: { id?: number; path?: string; share?: boolean }): Promise<{ ok: boolean }>
+  openFolder(o: { path: string }): Promise<{ ok: boolean; error?: string }>
 }
 interface NativeAnalysis { auto?: boolean; running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
 // __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
@@ -628,6 +630,25 @@ async function phoneStart() {
   emitAnalysis()
   return phoneStatus()
 }
+/** ניתוח של שיר אחד מהתפריט שלו. שיר ארוך מהסף מנותח בכל זאת (עד 20 דקות, כדי לא למלא את הזיכרון) */
+async function analyzeOnePhone(trackId: number): Promise<{ ok: boolean; message: string }> {
+  const r = raw.find((x) => x.id === trackId), t = byId.get(trackId)
+  if (!r || !t) return { ok: false, message: 'השיר לא נמצא' }
+  if (st.vec?.rowOf?.[trackId] !== undefined) return { ok: true, message: 'השיר כבר נותח במחשב' }
+  const lm = await ensureLocal(), key = localKey(r)
+  if (lm.has(key)) return { ok: true, message: 'השיר כבר נותח' }
+  try { nativeState = await Native.analysisStatus() } catch { /* ignore */ }
+  if (!nativeState.model) return { ok: false, message: 'קודם צריך לבחור את קובץ המודל (בהגדרות, ניתוח שירים)' }
+  if (nativeState.running && nativeState.state !== 'auto') return { ok: false, message: 'ניתוח אחר רץ עכשיו. נסה שוב כשהוא יסתיים' }
+  if (st.localSkip) delete st.localSkip[key]
+  if (st.localErr) delete st.localErr[key]
+  save()
+  const maxSec = Math.max(st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS, 1200)
+  nativeState = await Native.startAnalysis({ tracks: [{ id: r.id, key, path: r.path, title: t.title }], maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
+  emitAnalysis()
+  return { ok: true, message: 'מנתח את השיר… הוא יסומן כמנותח בסיום' }
+}
+
 /** בדיקת התאמה: מנתח בטלפון עד 12 שירים שכבר יובאו מהמחשב ומשווה את הווקטורים (1.0 = זהה) */
 async function phoneCompare() {
   const ix = await getIndex()
@@ -963,25 +984,33 @@ function groupsFor(ix: Index): Int16Array {
   groupCache = { key, ix, g }
   return g
 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null; taste?: boolean }> {
+/** כמו scanner.radio במחשב: seedIds = כל מה שהושמע בתור הזה (מהישן לחדש), anchors = שירי ההתחלה של הרדיו */
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number, ropts?: { anchors?: number[] }): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null; taste?: boolean }> {
   const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [], reason: 'noIndex' }
-  // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
-  const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
-  const seedIdx = usable.map((id) => ix.rowOfId.get(id)!)
-  if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
+  // שירים שלא נותחו מדולגים; שיר שהושמע פעמיים נספר במקום האחרון שלו
+  const seen = new Set<number>(), sess: number[] = []
+  for (let k = seedIds.length - 1; k >= 0 && sess.length < SESSION_MAX; k--) { const id = seedIds[k]; if (ix.rowOfId.has(id) && !seen.has(id)) { seen.add(id); sess.unshift(id) } }
+  if (!sess.length) return { tracks: [], seeds: [], reason: 'noSeed' }
+  const sessIdx = sess.map((id) => ix.rowOfId.get(id)!)
+  const usable = sess.slice(-RECENT_SEEDS)
+  const seedIdx = sessIdx.slice(-RECENT_SEEDS)
   seedIds = usable
+  const anchors = new Set<number>((ropts?.anchors || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined))
   const opts: RadioOpts = normalizeRadioOpts(st.radio)
   const actW = effectiveActWeight()
   const ctx = simCtx(ix, actW), space = ctx.space, w0 = weights()
   const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
   const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
-  const q = space.query(seedIdx)
   const skip = new Set<number>([...excludeIds, ...historyIds])
-  const sims: { i: number; s: number }[] = []
-  // הופעות: לא מציעים, אלא אם אחד משירי המקור הוא הופעה
+  // הופעות: לא מציעים, אלא אם אחד משירי המקור האחרונים הוא הופעה
   const liveBlock = opts.liveFilter && !seedIdx.some((i) => liveAt(ix, i, opts.liveThr))
-  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr))) continue; sims.push({ i, s: space.score(q, i) }) }
-  sims.sort((a, b) => b.s - a.s)
+  const scored = scoreBySession(space, sessIdx, anchors, ctx.stats, (i) => !!ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr)))
+  scored.sort((a, b) => b.s - a.s)
+  // אותו שיר בשם (קובץ אחר) או עותק זהה של משהו שכבר בתור / הושמע: לא יחזור
+  const keyOfId = (id: number) => { const t = byId.get(id); return t ? songKey(t.title, t.artist_name) : '' }
+  const usedKeys = new Set<string>([...excludeIds, ...historyIds, ...sess].map(keyOfId).filter(Boolean))
+  const recentInIx = [...excludeIds, ...historyIds].map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+  const sims = dropCopies(space, scored.slice(0, 800).filter((x) => { const k = keyOfId(ix.ids[x.i]); return !k || !usedKeys.has(k) }).map((x) => ({ idx: x.i, i: x.i, s: x.s })), recentInIx)
   const disT = new Set(st.disT), disA = new Set(st.disA)
   const seedArtists = new Set(seedIds.map((id) => artistKey(ix, id)))
   // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
@@ -1002,7 +1031,7 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
     harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
   }
   const hist = historyIds.map((id) => artistKey(ix, id))
-  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax)
+  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax, (i) => keyOfId(ix.ids[i]) || null)
   try { recordPicks(ix, seedIdx, cands.map((c) => c.idx), picked, actW) } catch { /* הלמידה לא קריטית לניגון */ }
   return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
 }
@@ -1156,6 +1185,12 @@ const api: Record<string, any> = {
   recPhoneStop: async () => { nativeState = await Native.stopAnalysis(); emitAnalysis(); return phoneStatus() },
   recPhoneCompare: async () => phoneCompare(),
   recPhonePickModel: async () => { const r = await Native.pickModel(); emitAnalysis(); return r },
+  // תפריט השיר: פתח באמצעות / שתף / התיקייה בסייר הקבצים (ok=false: אין סייר שפותח תיקייה ישירות, והממשק פותח אותה בנגן)
+  openWith: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path })).ok },
+  shareTrack: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path, share: true })).ok },
+  showInFolder: async (path: string) => { try { return (await Native.openFolder({ path: path.slice(0, path.lastIndexOf('/')) })).ok } catch { return false } },
+  // ניתוח של שיר אחד מהתפריט שלו (גם שיר שדולג קודם כי היה ארוך או נכשל)
+  recAnalyzeOne: async (trackId: number) => analyzeOnePhone(trackId),
   recPhoneRetryErrors: async () => { for (const [k, v] of Object.entries(st.localSkip || {})) if (v === 'e') delete st.localSkip![k]; st.localErr = {}; save(); return phoneStatus() },
   recToggleLike: async (trackId: number) => { const on = !markOn('like', trackId); setMark('like', trackId, on); save(); return on },
   recExportMarks: async () => { const p = await marksPayload(); const r = await Native.saveDownload({ name: 'kauto-marks.json', text: JSON.stringify(p) }); return { path: r.path, count: p.items.filter((i) => i.on).length, styles: p.styles.length } },

@@ -589,6 +589,82 @@ public class MediaLibraryPlugin extends Plugin {
         }).start();
     }
 
+    /* ------------------- פתיחת שיר באפליקציה אחרת, שיתוף, ופתיחת התיקייה שלו ------------------- */
+    /** כתובת התוכן של שיר (לפי המספר ב-MediaStore): כך אפליקציות אחרות מקבלות גישה לקריאה בלי הרשאות קבצים */
+    private Uri trackUri(PluginCall call) {
+        long id = call.getData().optLong("id", -1L);
+        if (id >= 0) return android.content.ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
+        String path = call.getString("path");
+        if (path == null) return null;
+        // בלי מספר: מחפשים את השיר ב-MediaStore לפי הנתיב
+        try (Cursor c = getContext().getContentResolver().query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, new String[] { MediaStore.Audio.Media._ID }, MediaStore.Audio.Media.DATA + "=?", new String[] { path }, null)) {
+            if (c != null && c.moveToFirst()) return android.content.ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, c.getLong(0));
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    /** "פתח באמצעות": רשימת האפליקציות שיודעות לנגן את הקובץ. share=true: "שתף" (וואטסאפ, מייל וכו') */
+    @PluginMethod
+    public void openWith(PluginCall call) {
+        try {
+            Uri uri = trackUri(call);
+            if (uri == null) { call.reject("השיר לא נמצא במכשיר"); return; }
+            String mime = null;
+            try { mime = getContext().getContentResolver().getType(uri); } catch (Exception ignored) { }
+            if (mime == null) mime = "audio/*";
+            boolean share = Boolean.TRUE.equals(call.getBoolean("share", false));
+            Intent i;
+            if (share) {
+                i = new Intent(Intent.ACTION_SEND);
+                i.setType(mime);
+                i.putExtra(Intent.EXTRA_STREAM, uri);
+            } else {
+                i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, mime);
+            }
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(i, share ? "שתף" : "פתח באמצעות");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (getActivity() != null) getActivity().startActivity(chooser);
+            else { chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(chooser); }
+            JSObject r = new JSObject(); r.put("ok", true); call.resolve(r);
+        } catch (Exception e) {
+            call.reject("לא הצלחתי לפתוח: " + e.getMessage());
+        }
+    }
+
+    /** פתיחת התיקייה של שיר בסייר הקבצים של המערכת. ok=false אם אין במכשיר סייר שיודע לפתוח תיקייה ישירות (אז הממשק פותח אותה בנגן) */
+    @PluginMethod
+    public void openFolder(PluginCall call) {
+        JSObject r = new JSObject();
+        String path = call.getString("path", "");
+        try {
+            String dir = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
+            String docId = null;
+            String primary = "/storage/emulated/0";
+            if (dir.equals(primary) || dir.startsWith(primary + "/")) docId = "primary:" + dir.substring(Math.min(dir.length(), primary.length() + 1));
+            else if (dir.startsWith("/storage/")) {
+                String rest = dir.substring("/storage/".length());
+                int s = rest.indexOf('/');
+                String vol = s < 0 ? rest : rest.substring(0, s);
+                docId = vol + ":" + (s < 0 ? "" : rest.substring(s + 1));
+            }
+            if (docId == null) { r.put("ok", false); call.resolve(r); return; }
+            Uri doc = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", docId);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(doc, DocumentsContract.Document.MIME_TYPE_DIR);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (Build.VERSION.SDK_INT >= 26) i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, doc);
+            if (getActivity() != null) getActivity().startActivity(i);
+            else { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(i); }
+            r.put("ok", true);
+        } catch (Exception e) {
+            r.put("ok", false);
+            r.put("error", String.valueOf(e.getMessage()));
+        }
+        call.resolve(r);
+    }
+
     /** שירות קדמי שמשאיר את התהליך חי כשהנגינה ברקע. */
     @PluginMethod
     public void setPlaying(PluginCall call) {

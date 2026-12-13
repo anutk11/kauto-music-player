@@ -77,8 +77,8 @@ export interface SimQuery { e: Float32Array; a: Float32Array | null; c: number; 
 export interface SimSpace {
   n: number
   centered: boolean
-  /** שאילתה מכמה שורות: ממוצע השורות המשולבות, מנורמל (כמו סכום + נרמול על buildCombined) */
-  query(rows: number[]): SimQuery
+  /** שאילתה מכמה שורות: ממוצע השורות המשולבות, מנורמל (כמו סכום + נרמול על buildCombined). weights = משקל לכל שורה (ברירת מחדל: 1) */
+  query(rows: number[], weights?: number[]): SimQuery
   /** ציון של שורה מול שאילתה = dot(שאילתה, שורה משולבת) */
   score(q: SimQuery, i: number): number
   /** דמיון בין שתי שורות = dot(שורה משולבת i, שורה משולבת j) */
@@ -118,17 +118,19 @@ export function createSimSpace(vecs: Float32Array, dims: number, ac: Float32Arra
   const dotA = (x: Float32Array, i: number) => { let s = 0; const o = i * A; for (let d = 0; d < A; d++) s += x[d] * ac![o + d]; return s }
   return {
     n, centered: !!center,
-    query(rows) {
+    query(rows, weights) {
       const se = new Float64Array(dims), sa = on ? new Float64Array(A) : null
-      for (const i of rows) {
+      let m = 0
+      rows.forEach((i, k) => {
+        const wt = weights ? weights[k] : 1
+        m += wt
         const o = i * dims
-        if (center) { const inv = 1 / nr![i]; for (let d = 0; d < dims; d++) se[d] += (vecs[o + d] - center[d]) * inv }
-        else for (let d = 0; d < dims; d++) se[d] += vecs[o + d]
-        if (sa) { const p = i * A; for (let d = 0; d < A; d++) sa[d] += ac![p + d] }
-      }
+        if (center) { const inv = wt / nr![i]; for (let d = 0; d < dims; d++) se[d] += (vecs[o + d] - center[d]) * inv }
+        else for (let d = 0; d < dims; d++) se[d] += wt * vecs[o + d]
+        if (sa) { const p = i * A; for (let d = 0; d < A; d++) sa[d] += wt * ac![p + d] }
+      })
       let ee = 0; for (let d = 0; d < dims; d++) ee += se[d] * se[d]
       let aa = 0; if (sa) for (let d = 0; d < A; d++) aa += sa[d] * sa[d]
-      const m = rows.length
       const norm = Math.sqrt(a2 * ee + b2 * aa + c2 * m * m) || 1
       const e = new Float32Array(dims); for (let d = 0; d < dims; d++) e[d] = (a2 * se[d]) / norm
       let a: Float32Array | null = null

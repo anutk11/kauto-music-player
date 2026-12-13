@@ -4,6 +4,7 @@ import {
   Play, Pause, Mic, SkipForward, SkipBack, Volume2, Volume1, VolumeX, Home, Search, Library, Plus, Loader2,
   ArrowRight, ListMusic, ImageDown, Shuffle, Repeat, Repeat1, X, Trash2, GripVertical, RefreshCw, Upload,
   Pencil, Sparkles, Download, Clock, Check, Music, Folder, FolderPlus, Users, ChevronLeft, ChevronDown, Settings, ThumbsDown, Heart, MoreVertical,
+  FolderOpen, ExternalLink, Share2, ScanLine,
 } from 'lucide-react';
 
 /* ------------------------------- טיפוסים ------------------------------- */
@@ -14,7 +15,7 @@ interface DupGroup { artists: { id: number; name: string; track_count: number }[
 interface Playlist { id: number; name: string; artist_ids: number[]; track_count: number; }
 interface FolderEntry { name: string; path: string; track_count: number; }
 interface FolderListing { path: string | null; root: string | null; sep: string; folders: FolderEntry[]; tracks: Track[]; total_tracks: number; }
-type View = 'home' | 'search' | 'artist' | 'mix' | 'improve' | 'playlist' | 'lab';
+type View = 'home' | 'search' | 'artist' | 'mix' | 'improve' | 'playlist' | 'lab' | 'library' | 'settings';
 type RepeatMode = 'off' | 'all' | 'one';
 
 declare global {
@@ -451,7 +452,7 @@ export default function App() {
   // סרגל צד: פלייליסטים ועץ תיקיות
   const [libTab, setLibTab] = useState<'playlists' | 'folders'>('playlists');
   const [plusMenu, setPlusMenu] = useState(false);
-  const [libOpen, setLibOpen] = useState(false); // בטלפון: סרגל הספרייה נפתח כמגירה
+  const libOpen = view === 'library'; // בטלפון: הספרייה היא דף נפרד (במחשב היא תמיד בצד)
   const [importOpen, setImportOpen] = useState(false);
   const [importMsg, setImportMsg] = useState('');
   const [importBusy, setImportBusy] = useState(false);
@@ -821,7 +822,20 @@ export default function App() {
   };
 
   /* --------------------------------- ניווט --------------------------------- */
-  const goTo = (v: View) => { setView(v); setShowNow(false); setLibOpen(false); mainRef.current?.scrollTo(0, 0); };
+  // בטלפון: הסרגל התחתון תמיד גלוי. הגובה שלו נשמר במשתנה CSS (--navh), וחלונות ומסך הנגינה נגמרים מעליו
+  const navRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const el = navRef.current; if (!el) return;
+    const set = () => document.documentElement.style.setProperty('--navh', `${window.innerWidth < 768 ? el.offsetHeight : 0}px`);
+    set();
+    const ro = new ResizeObserver(set); ro.observe(el);
+    window.addEventListener('resize', set);
+    return () => { ro.disconnect(); window.removeEventListener('resize', set); };
+  }, []);
+  const closeOverlays = () => { setShowNow(false); setShowQueue(false); setContextMenu(null); setFolderMenu(null); setArtistMenu(null); setMoveFor(null); setMergeFor(null); setStyleFor(null); setQuickTag(false); };
+  // הגדרות התור החכם והניתוח בטלפון הם חלק מדף ההגדרות (נטענים כשהדף פתוח)
+  useEffect(() => { setSmartOpen(view === 'settings'); setImportOpen(view === 'settings' && isAndroid); }, [view]);
+  const goTo = (v: View) => { setView(v); setShowNow(false); setShowQueue(false); mainRef.current?.scrollTo(0, 0); };
 
   // חזרה: זוכרים מאיפה פתחנו (מסך + מיקום גלילה) כדי לחזור בדיוק לאותו מקום
   const backRef = useRef<() => void>(() => {});
@@ -842,13 +856,10 @@ export default function App() {
   };
   // אנדרואיד: כפתור "חזרה" סוגר קודם חלונות ופאנלים, אחר כך חוזר אחורה, ובסוף ממזער
   backRef.current = () => {
-    if (importOpen) return setImportOpen(false);
     if (styleFor) return setStyleFor(null);
-    if (smartOpen) return setSmartOpen(false);
     if (mergeFor) return setMergeFor(null);
     if (moveFor) return setMoveFor(null);
     if (contextMenu || artistMenu || folderMenu || settingsMenu || plusMenu) { setContextMenu(null); setArtistMenu(null); setFolderMenu(null); setSettingsMenu(false); setPlusMenu(false); return; }
-    if (libOpen) return setLibOpen(false);
     if (showNow) return setShowNow(false);
     if (showQueue) return setShowQueue(false);
     if (view !== 'home') return returnTo.current ? goBack() : goTo('home');
@@ -1084,6 +1095,7 @@ export default function App() {
   const playList = (tracks: Track[], start = 0, shuf = false) => {
     if (!tracks.length) return;
     radioSeeds.current = null;
+    skippedRef.current = new Set();
     const list = shuf ? shuffleArr(tracks) : tracks;
     setQueue(list.map(mk));
     setIdx(shuf ? 0 : start);
@@ -1097,7 +1109,8 @@ export default function App() {
   // רדיו מהשיר: השיר ואחריו שירים דומים לו
   const startRadio = async (t: Track) => {
     let more: Track[] = [];
-    try { more = (await (window as any).electronAPI.recRadio([t.id], [t.id], [t.id], 25)).tracks; } catch { /* ignore */ }
+    try { more = (await (window as any).electronAPI.recRadio([t.id], [t.id], [t.id, ...history.map((h) => h.id)], 25, { anchors: [t.id] })).tracks; } catch { /* ignore */ }
+    for (const x of more) radioIdsRef.current.add(x.id);
     if (!more.length) { showToast('אין התאמות לשיר הזה (עוד לא נותח, או שאין שירים דומים מספיק)'); return; }
     playList([t, ...more], 0);
     radioSeeds.current = [t.id]; // playList מאפס, מחזירים את המקור
@@ -1153,9 +1166,14 @@ export default function App() {
 
   // שירים שהתור החכם הציע: דילוג מהיר (פחות מ-30 שניות) עליהם נרשם כאות שלילי חלש למנוע
   const radioIdsRef = useRef<Set<number>>(new Set());
+  // שירים שדילגת עליהם מהר בתור הזה: לא נחשבים חלק מ"מה ששמעת" כשהתור החכם מחפש המשך
+  const skippedRef = useRef<Set<number>>(new Set());
   const goNext = async (user = false) => {
     const a = audioRef.current;
-    if (user && curItem && a && a.currentTime < 30 && radioIdsRef.current.has(curItem.track.id)) (window as any).electronAPI.recSkip?.(curItem.track.id)?.catch?.(() => {});
+    if (user && curItem && a && a.currentTime < 30) {
+      skippedRef.current.add(curItem.track.id);
+      if (radioIdsRef.current.has(curItem.track.id)) (window as any).electronAPI.recSkip?.(curItem.track.id)?.catch?.(() => {});
+    }
     if (idx < queue.length - 1) { setIdx(idx + 1); return; }
     if (repeat === 'all' && queue.length > 0) {
       if (queue.length === 1 && a) { a.currentTime = 0; a.play().catch(() => undefined); } else setIdx(0);
@@ -1179,10 +1197,14 @@ export default function App() {
     const p = (async () => {
       let more: Track[] = [], radioWhy = '', radioReason = '', nearest = false;
       try {
-        // מקור: השירים שכבר נותחו מבין האחרונים בתור (שירים שלא נותחו מדולגים). ננעל אחרי הצלחה, כדי שהתור לא יסחף
-        const seeds = radioSeeds.current ?? queue.slice(-40).map((q) => q.track.id);
-        const played = queue.slice(Math.max(0, idx - 29), idx + 1).map((q) => q.track.id);
-        const r = await (window as any).electronAPI.recRadio(seeds, played, queue.map((q) => q.track.id), 20);
+        // מקור: כל התור הזה עד עכשיו (מה שהושמע, ומה שבחרת בעצמך להמשך), בלי שירים שדילגת עליהם מהר ובלי הצעות של התור החכם שעוד לא הושמעו
+        // (אחרת התור נסחף אחרי ההצעות של עצמו). המנוע משלב את האחרונים עם הפרופיל של כל התור. שירי ההתחלה של הרדיו נשמרים כעוגן
+        const seeds = queue.filter((q, i) => (i <= idx || !radioIdsRef.current.has(q.track.id)) && !skippedRef.current.has(q.track.id)).map((q) => q.track.id);
+        // חלון האמנים: מה שיתנגן ממש לפני השירים החדשים (סוף התור)
+        const before = queue.slice(-30).map((q) => q.track.id);
+        // לא יחזרו: כל מה שבתור, ומה שהושמע לאחרונה (גם מתורים קודמים)
+        const exclude = [...history.slice().reverse().map((t) => t.id), ...queue.map((q) => q.track.id)];
+        const r = await (window as any).electronAPI.recRadio(seeds, before, exclude, 20, { anchors: radioSeeds.current ?? [] });
         more = r.tracks;
         for (const t of more) radioIdsRef.current.add(t.id);
         if (more.length && !radioSeeds.current) radioSeeds.current = r.seeds;
@@ -1208,6 +1230,18 @@ export default function App() {
     p.finally(() => { if (extendP.current === p) extendP.current = null; });
     return p;
   };
+
+  // התור החכם מתמלא מראש: כשנשארו פחות מ-10 שירים, מוסיפים עוד ברקע (ולא רק כשמגיעים לשיר האחרון)
+  const extendRef = useRef(extendQueue); extendRef.current = extendQueue;
+  const topUpSig = useRef('');
+  useEffect(() => {
+    if (!autoplay || repeat !== 'off' || !queue.length || queue.length - idx - 1 >= 10) return;
+    const sig = `${queue.length}|${idx}`;
+    if (topUpSig.current === sig) return; // כבר ניסינו במצב הזה (למשל לא נמצאה התאמה): מנסים שוב רק כשמשהו משתנה
+    topUpSig.current = sig;
+    const t = window.setTimeout(() => { void extendRef.current(true); }, 1200);
+    return () => window.clearTimeout(t);
+  }, [idx, queue.length, autoplay, repeat]);
 
   const goPrev = () => {
     const a = audioRef.current;
@@ -1242,7 +1276,11 @@ export default function App() {
     a.volume = targetVolRef.current() * fadeMul.current;
   }, [volume, muted, normalize, curItem?.uid]);
 
-  // מעבר רך: נגן "צל" ממשיך את סוף השיר הנוכחי ונחלש, והנגן הראשי עובר לשיר הבא ומתחזק. כך שאר הנגן נשאר עם נגן אחד
+  // מעבר רך: נגן "צל" ממשיך את סוף השיר הנוכחי ונחלש, והנגן הראשי עובר לשיר הבא ומתחזק. כך שאר הנגן נשאר עם נגן אחד.
+  // הקפיצה בתחילת המעבר: הצל התחיל לנגן מהמיקום שהיה לפני שהטעינה שלו הסתיימה (באיחור של עשרות עד מאות מילישניות),
+  // ולרגע שני הנגנים נשמעו יחד. עכשיו הצל מתחיל בשקט כמה שניות קודם, "מדביק" את הנגן הראשי בשינוי קטן של המהירות
+  // (לא נשמע, כי הוא בעוצמה 0), ורק כשהם מסונכרנים (עד 20 מילישניות) הוא מקבל את העוצמה והראשי עובר לשיר הבא, באותו רגע
+  const XF_SYNC_SECS = 3, XF_SYNC_OK = 0.02;
   const xf = useRef<{ uid?: number; prefetched?: number; ghost?: HTMLAudioElement | null; timer?: number }>({});
   const endFade = () => {
     const x = xf.current;
@@ -1252,28 +1290,48 @@ export default function App() {
     fadeMul.current = 1;
     const a = audioRef.current; if (a) a.volume = targetVolRef.current();
   };
-  const startCrossfade = (a: HTMLAudioElement, secs: number) => {
+  /** fadeSecs = אורך המעבר. מתחיל XF_SYNC_SECS לפני כן (סנכרון שקט), והמעבר עצמו מתחיל כשנשארו fadeSecs */
+  const startCrossfade = (a: HTMLAudioElement, fadeSecs: number) => {
     const g = new Audio();
     g.preload = 'auto';
     g.src = a.currentSrc || a.src;
-    const v0 = a.volume;
-    g.volume = v0;
+    g.volume = 0;
     xf.current.ghost = g;
+    const alive = () => xf.current.ghost === g;
+    // שלב 2: הצל מקבל את העוצמה ברגע אחד, הראשי עובר לשיר הבא ומתחזק
+    const handover = () => {
+      if (!alive()) return;
+      if (xf.current.timer) window.clearInterval(xf.current.timer);
+      g.playbackRate = 1;
+      const v0 = a.volume;
+      g.volume = v0; a.volume = 0; fadeMul.current = 0;
+      goNextRef.current(false);
+      const t0 = performance.now(), dur = Math.max(1, fadeSecs) * 1000;
+      xf.current.timer = window.setInterval(() => {
+        const k = Math.min(1, (performance.now() - t0) / dur);
+        // עקומת עוצמה שווה: הסכום נשמע אחיד לאורך המעבר
+        g.volume = Math.max(0, v0 * Math.cos((k * Math.PI) / 2));
+        fadeMul.current = Math.sin((k * Math.PI) / 2);
+        const m = audioRef.current; if (m) m.volume = targetVolRef.current() * fadeMul.current;
+        if (k >= 1 || g.ended) endFade();
+      }, 50);
+    };
+    // שלב 1: סנכרון שקט
     const go = () => {
-      g.currentTime = a.currentTime;
+      if (!alive()) return;
+      g.currentTime = Math.min(a.currentTime + 0.15, Math.max(0, (a.duration || 0) - 0.1));
       g.play().then(() => {
-        if (xf.current.ghost !== g) return;
-        fadeMul.current = 0;
-        goNextRef.current(false);
-        const t0 = performance.now(), dur = Math.max(1, secs) * 1000;
+        if (!alive()) return;
+        const t0 = performance.now();
         xf.current.timer = window.setInterval(() => {
-          const k = Math.min(1, (performance.now() - t0) / dur);
-          // עקומת עוצמה שווה: הסכום נשמע אחיד לאורך המעבר
-          g.volume = Math.max(0, v0 * Math.cos((k * Math.PI) / 2));
-          fadeMul.current = Math.sin((k * Math.PI) / 2);
-          const m = audioRef.current; if (m) m.volume = targetVolRef.current() * fadeMul.current;
-          if (k >= 1 || g.ended) endFade();
-        }, 80);
+          if (!alive()) return;
+          const left = a.duration - a.currentTime;
+          const drift = a.currentTime - g.currentTime; // חיובי: הצל מאחור
+          const synced = Math.abs(drift) < XF_SYNC_OK;
+          g.playbackRate = synced ? 1 : drift > 0 ? Math.min(1.5, 1 + Math.max(0.01, drift * 2)) : Math.max(0.6, 1 - Math.max(0.01, -drift * 2));
+          // מעבירים כשמסונכרנים והגיע הזמן; ואם הסנכרון לא מצליח (מכשיר איטי) - בכל זאת, כדי לא לפספס את סוף השיר
+          if ((synced && left <= fadeSecs + 0.1) || left <= Math.max(0.3, fadeSecs - 0.5) || performance.now() - t0 > (XF_SYNC_SECS + fadeSecs) * 1000) handover();
+        }, 15);
       }).catch(() => endFade());
     };
     if (g.readyState >= 1) go(); else g.addEventListener('loadedmetadata', go, { once: true });
@@ -1288,10 +1346,10 @@ export default function App() {
     const left = d - a.currentTime;
     // התור החכם: מרחיבים מעט לפני הסוף, כדי שיהיה שיר הבא למעבר
     if (left < crossfade + 15 && idx >= queue.length - 1 && autoplay && repeat === 'off' && x.prefetched !== curItem.uid) { x.prefetched = curItem.uid; void extendQueue(true); }
-    if (left > crossfade || x.uid === curItem.uid || x.ghost) return;
+    if (left > crossfade + XF_SYNC_SECS || x.uid === curItem.uid || x.ghost) return;
     if (!(idx < queue.length - 1 || (repeat === 'all' && queue.length > 1))) return;
     x.uid = curItem.uid;
-    startCrossfade(a, Math.min(crossfade, left));
+    startCrossfade(a, Math.min(crossfade, Math.max(1, left - XF_SYNC_SECS)));
   };
   useEffect(() => {
     const a = audioRef.current; if (!a) return;
@@ -1349,7 +1407,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (e.code === 'Escape') { setShowNow(false); setMoveFor(null); setMergeFor(null); setSmartOpen(false); setImportOpen(false); setStyleFor(null); setFolderMenu(null); setArtistMenu(null); }
+      if (e.code === 'Escape') { setShowNow(false); setMoveFor(null); setMergeFor(null); setStyleFor(null); setFolderMenu(null); setArtistMenu(null); }
       if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA') { e.preventDefault(); togglePlayRef.current(); }
     };
     window.addEventListener('keydown', onKey);
@@ -1413,6 +1471,38 @@ export default function App() {
     }
     if (curItemRef.current?.track.id === track.id || (kind === 'artist' && cur && match(cur))) setCurLiked(false);
     showToast(kind === 'track' ? 'השיר הוצא מהתור ויופיע פחות' : 'שירי האמן הוצאו מהתור ויופיעו פחות');
+  };
+
+  /* ---------------- תפריט השיר: התיקייה, פתח באמצעות, ניתוח ---------------- */
+  const dirOf = (p: string) => p.slice(0, Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')));
+  /** התיקייה של השיר בסייר התיקיות של הנגן (בטלפון: בדף הספרייה) */
+  const openTrackFolderInApp = async (t: Track) => {
+    setLibTab('folders');
+    if (isAndroid || window.innerWidth < 768) goTo('library');
+    await revealFolder(dirOf(t.file_path));
+  };
+  /** במחשב: הסייר של חלונות עם הקובץ מסומן. בטלפון: סייר הקבצים של המערכת, ואם אין כזה שיודע לפתוח תיקייה - בנגן */
+  const showTrackInFolder = async (t: Track) => {
+    let ok = false;
+    try { ok = !!(await (api as any).showInFolder?.(t.file_path)); } catch { ok = false; }
+    if (ok) return;
+    if (isAndroid) { showToast('סייר הקבצים לא פתח את התיקייה, פותח אותה בנגן'); await openTrackFolderInApp(t); }
+    else showToast('הקובץ לא נמצא');
+  };
+  const openTrackWith = async (t: Track, share = false) => {
+    try {
+      const ok = share ? await (api as any).shareTrack?.(t.file_path, t.id) : await (api as any).openWith?.(t.file_path, t.id);
+      if (!ok) showToast('לא הצלחתי לפתוח את הקובץ');
+    } catch (e: any) { showToast(String(e?.message || e)); }
+  };
+  const analyzeTrack = async (t: Track) => {
+    const a = (window as any).electronAPI;
+    try {
+      if (isAndroid) { const r = await a.recAnalyzeOne(t.id); showToast(r?.message || ''); return; }
+      showToast('מנתח את השיר…');
+      const r = await a.recScanOne(t.id);
+      showToast(r?.ok ? 'השיר נותח, ועכשיו הוא חלק מהתור החכם' : `הניתוח נכשל${r?.error ? `: ${r.error}` : ''}`);
+    } catch (e: any) { showToast(String(e?.message || e)); }
   };
 
   const openTrackMenu = (e: React.MouseEvent, track: Track) => {
@@ -1506,8 +1596,7 @@ export default function App() {
 
       <div className="flex-1 flex gap-2 px-2 min-h-0 relative">
         {/* ---------- סרגל ספרייה ---------- */}
-        {libOpen && <div className="md:hidden fixed inset-0 z-30 bg-black/60" onClick={() => setLibOpen(false)} />}
-        <aside className={`${libOpen ? 'flex' : 'hidden md:flex'} fixed md:static inset-y-2 right-2 z-40 w-[88vw] max-w-[340px] md:w-[300px] shrink-0 bg-[#121212] rounded-lg flex-col min-h-0`}>
+        <aside className={`${libOpen ? 'flex flex-1 w-full' : 'hidden'} md:flex md:flex-none md:w-[300px] shrink-0 bg-[#121212] rounded-lg flex-col min-h-0`}>
           <div className="flex items-center justify-between px-4 pt-4 pb-2 relative">
             <div className="flex items-center gap-3 text-[#b3b3b3] font-bold"><Library size={24} /> הספרייה שלך</div>
             <div className="flex items-center gap-1">
@@ -1629,75 +1718,7 @@ export default function App() {
           </div>
 
           <div className="border-t border-white/10 p-2 relative">
-            {settingsMenu && (
-              <div onClick={(e) => e.stopPropagation()} className="absolute bottom-14 right-2 left-2 z-30 bg-[#282828] rounded-md shadow-2xl py-1 text-sm">
-                <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); goTo('improve'); }}>
-                  <Sparkles size={16} className="text-[#b3b3b3]" /> שיפור זיהוי אמנים
-                  {dupGroups.length > 0 && <span className="bg-[#1ed760] text-black rounded-full px-1.5 text-[10px] font-bold">{dupGroups.length}</span>}
-                </button>
-                {artists.length > 0 && !isAndroid && (
-                  <button disabled={isFetchingCovers} className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3 disabled:opacity-50" onClick={() => { setSettingsMenu(false); handleFetchCovers(); }}>
-                    <ImageDown size={16} className="text-[#b3b3b3]" /> הורד תמונות אמנים
-                  </button>
-                )}
-                {isAndroid ? (
-                  <>
-                  <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setImportOpen(true); }}>
-                    <Sparkles size={16} className="text-[#b3b3b3]" /> ניתוח שירים לתור החכם
-                  </button>
-                  <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); showAllDeviceMusic(); }}>
-                    <Library size={16} className="text-[#b3b3b3]" /> הצג את כל המוזיקה במכשיר
-                  </button>
-                  </>
-                ) : (
-                  <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); goTo('lab'); }}>
-                    <Sparkles size={16} className="text-[#b3b3b3]" /> מעבדה (ניסיוני)
-                  </button>
-                )}
-                <div className="border-t border-white/10 my-1" />
-                <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setQuickTag(true); }}>
-                  <Sparkles size={16} className="text-[#b3b3b3]" /> סימון סגנונות לאמנים
-                </button>
-                <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-                  <span>גודל אמנים</span>
-                  <div className="flex gap-1">
-                    {(['normal', 'small', 'tiny'] as const).map((v) => (
-                      <button key={v} onClick={() => setArtistSize(v)} className={`px-2 py-0.5 rounded-full text-xs transition ${artistSize === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 'normal' ? 'רגיל' : v === 'small' ? 'קטן' : 'זעיר'}</button>
-                    ))}
-                  </div>
-                </div>
-                <label className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-white/10 cursor-pointer" title={isAndroid ? 'מתמונה בתיקיית השירים (folder.jpg, cover.jpg, תמונה בשם האמן) או מהתמונה שבתוך קובץ השיר' : undefined}>
-                  <span>הצג תמונות אמנים</span>
-                  <input type="checkbox" checked={showImg} onChange={(e) => setShowImg(e.target.checked)} className="accent-[#1ed760] w-4 h-4 shrink-0" />
-                </label>
-                {isAndroid && (
-                  <label className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-white/10 cursor-pointer" title="לחיצה ארוכה: עוצמה למעלה = השיר הבא, למטה = הקודם. כשהאפליקציה פתוחה על המסך">
-                    <span>לחיצה ארוכה על עוצמה מעבירה שיר</span>
-                    <input type="checkbox" checked={volumeSkip} onChange={async (e) => setVolumeSkip(!!(await K?.setVolumeSkip?.(e.target.checked)))} className="accent-[#1ed760] w-4 h-4 shrink-0" />
-                  </label>
-                )}
-                <label className="flex items-center justify-between px-3 py-2.5 hover:bg-white/10 cursor-pointer" title="מיישר עוצמה בין שירים לפי תגיות ReplayGain">
-                  <span>נרמול עוצמת שמע</span>
-                  <input type="checkbox" checked={normalize} onChange={(e) => setNormalize(e.target.checked)} className="accent-[#1ed760] w-4 h-4" />
-                </label>
-                <label className="flex items-center justify-between px-3 py-2.5 hover:bg-white/10 cursor-pointer">
-                  <span>המשך אוטומטי כשהתור נגמר</span>
-                  <input type="checkbox" checked={autoplay} onChange={(e) => setAutoplay(e.target.checked)} className="accent-[#1ed760] w-4 h-4" />
-                </label>
-                <div className="flex items-center justify-between gap-2 px-3 py-2.5" title="סוף השיר נחלש בזמן שהשיר הבא מתחזק (בשניות)">
-                  <span>מעבר רך (שניות)</span>
-                  <div className="flex gap-1">
-                    {[0, 3, 6, 10].map((v) => (
-                      <button key={v} onClick={() => setCrossfade(v)} className={`px-2 py-0.5 rounded-full text-xs transition ${crossfade === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 0 ? 'כבוי' : v}</button>
-                    ))}
-                  </div>
-                </div>
-                <button className="w-full text-right px-3 py-2.5 hover:bg-white/10 flex items-center gap-3" onClick={() => { setSettingsMenu(false); setSmartOpen(true); }}>
-                  <Sparkles size={16} className="text-[#b3b3b3]" /> הגדרות תור חכם
-                </button>
-              </div>
-            )}
-            <button onClick={(e) => { e.stopPropagation(); setSettingsMenu((v) => !v); }} className={`w-full px-3 py-2 rounded-md flex items-center gap-3 text-sm transition hover:bg-[#1f1f1f] ${settingsMenu || view === 'improve' ? 'text-white' : 'text-[#b3b3b3] hover:text-white'}`}>
+            <button onClick={(e) => { e.stopPropagation(); goTo('settings'); }} className={`w-full px-3 py-2 rounded-md flex items-center gap-3 text-sm transition hover:bg-[#1f1f1f] ${view === 'settings' || view === 'improve' ? 'text-white' : 'text-[#b3b3b3] hover:text-white'}`}>
               <Settings size={18} /> ניהול והגדרות
               {dupGroups.length > 0 && <span className="w-2 h-2 rounded-full bg-[#1ed760]" />}
               {isFetchingCovers && <Loader2 size={14} className="animate-spin mr-auto" />}
@@ -1706,9 +1727,9 @@ export default function App() {
         </aside>
 
         {/* ---------- אזור מרכזי ---------- */}
-        <main ref={mainRef} className="flex-1 min-w-0 bg-[#121212] rounded-lg overflow-y-auto relative">
+        <main ref={mainRef} className={`${libOpen ? 'hidden md:block' : ''} flex-1 min-w-0 bg-[#121212] rounded-lg overflow-y-auto relative`}>
           {/* ----- בית ----- */}
-          {view === 'home' && (
+          {(view === 'home' || view === 'library') && (
             <div className="relative">
               <div className="absolute inset-x-0 top-0 h-[300px] bg-gradient-to-b from-[#2d4a3a] to-[#121212] pointer-events-none" />
               <div className="relative p-3 sm:p-6">
@@ -1956,6 +1977,227 @@ export default function App() {
 
           {/* ----- שיפור זיהוי אמנים ----- */}
           {view === 'lab' && <Lab onPlay={(t) => playList([t], 0)} />}
+          {/* ----- הגדרות (דף נפרד) ----- */}
+          {view === 'settings' && (
+            <div className="p-3 sm:p-6 max-w-[760px] mx-auto space-y-4 pb-10">
+              <h1 className="text-2xl sm:text-3xl font-black">הגדרות</h1>
+              <div className="flex flex-wrap gap-2 text-sm">
+                {[['set-play', 'נגינה'], ['set-view', 'תצוגה'], ['set-manage', 'ניהול'], ['set-smart', 'תור חכם'], ...(isAndroid ? [['set-analysis', 'ניתוח שירים']] : [])].map(([id, l]) => (
+                  <button key={id} onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })} className="px-3 py-1.5 rounded-full bg-[#2a2a2a] hover:bg-[#333]">{l}</button>
+                ))}
+              </div>
+              <section id="set-play" className="bg-[#181818] rounded-xl p-4 text-sm">
+                <div className="font-bold text-base mb-1">נגינה</div>
+                <label className="flex items-center justify-between gap-3 py-2.5 border-b border-white/5 cursor-pointer" title="מיישר עוצמה בין שירים לפי תגיות ReplayGain">
+                  <span>נרמול עוצמת שמע</span>
+                  <input type="checkbox" checked={normalize} onChange={(e) => setNormalize(e.target.checked)} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                </label>
+                <label className="flex items-center justify-between gap-3 py-2.5 border-b border-white/5 cursor-pointer">
+                  <span>המשך אוטומטי כשהתור נגמר (תור חכם)</span>
+                  <input type="checkbox" checked={autoplay} onChange={(e) => setAutoplay(e.target.checked)} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                </label>
+                <div className="flex items-center justify-between gap-3 py-2.5 border-b border-white/5" title="סוף השיר נחלש בזמן שהשיר הבא מתחזק (בשניות)">
+                  <span>מעבר רך (שניות)</span>
+                  <div className="flex gap-1">
+                    {[0, 3, 6, 10].map((v) => (
+                      <button key={v} onClick={() => setCrossfade(v)} className={`px-2.5 py-0.5 rounded-full text-xs transition ${crossfade === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 0 ? 'כבוי' : v}</button>
+                    ))}
+                  </div>
+                </div>
+                {isAndroid && (
+                  <label className="flex items-center justify-between gap-3 py-2.5 cursor-pointer" title="לחיצה ארוכה: עוצמה למעלה = השיר הבא, למטה = הקודם. כשהאפליקציה פתוחה על המסך">
+                    <span>לחיצה ארוכה על עוצמה מעבירה שיר</span>
+                    <input type="checkbox" checked={volumeSkip} onChange={async (e) => setVolumeSkip(!!(await K?.setVolumeSkip?.(e.target.checked)))} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                  </label>
+                )}
+              </section>
+              <section id="set-view" className="bg-[#181818] rounded-xl p-4 text-sm">
+                <div className="font-bold text-base mb-1">תצוגה</div>
+                <div className="flex items-center justify-between gap-3 py-2.5 border-b border-white/5">
+                  <span>גודל אמנים</span>
+                  <div className="flex gap-1">
+                    {(['normal', 'small', 'tiny'] as const).map((v) => (
+                      <button key={v} onClick={() => setArtistSize(v)} className={`px-2.5 py-0.5 rounded-full text-xs transition ${artistSize === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{v === 'normal' ? 'רגיל' : v === 'small' ? 'קטן' : 'זעיר'}</button>
+                    ))}
+                  </div>
+                </div>
+                <label className="flex items-center justify-between gap-3 py-2.5 cursor-pointer" title={isAndroid ? 'מתמונה בתיקיית השירים (folder.jpg, cover.jpg, תמונה בשם האמן) או מהתמונה שבתוך קובץ השיר' : undefined}>
+                  <span>הצג תמונות אמנים</span>
+                  <input type="checkbox" checked={showImg} onChange={(e) => setShowImg(e.target.checked)} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                </label>
+              </section>
+              <section id="set-manage" className="bg-[#181818] rounded-xl p-2 text-sm">
+                <div className="font-bold text-base mb-1 px-2 pt-2">ספרייה וניהול</div>
+                <button className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3" onClick={() => goTo('improve')}>
+                  <Sparkles size={16} className="text-[#b3b3b3]" /> שיפור זיהוי אמנים
+                  {dupGroups.length > 0 && <span className="bg-[#1ed760] text-black rounded-full px-1.5 text-[10px] font-bold">{dupGroups.length}</span>}
+                </button>
+                <button className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3" onClick={() => setQuickTag(true)}>
+                  <Sparkles size={16} className="text-[#b3b3b3]" /> סימון סגנונות לאמנים
+                </button>
+                {artists.length > 0 && !isAndroid && (
+                  <button disabled={isFetchingCovers} className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3 disabled:opacity-50" onClick={() => handleFetchCovers()}>
+                    <ImageDown size={16} className="text-[#b3b3b3]" /> הורד תמונות אמנים {isFetchingCovers && <Loader2 size={14} className="animate-spin" />}
+                  </button>
+                )}
+                {isAndroid ? (
+                  <button className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3" onClick={() => showAllDeviceMusic()}>
+                    <Library size={16} className="text-[#b3b3b3]" /> הצג את כל המוזיקה במכשיר
+                  </button>
+                ) : (
+                  <button className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3" onClick={() => goTo('lab')}>
+                    <Sparkles size={16} className="text-[#b3b3b3]" /> מעבדה (ניסיוני)
+                  </button>
+                )}
+              </section>
+              <section id="set-smart" className="bg-[#181818] rounded-xl p-4">
+            <div className="font-black text-xl mb-1">הגדרות תור חכם</div>
+            <div className="text-sm text-[#b3b3b3] mb-5">חל על "רדיו מהשיר" ועל ההמשך האוטומטי כשהתור נגמר</div>
+            {!smartOpts ? <Loader2 className="animate-spin mx-auto" /> : (
+              <div className="space-y-5 text-sm">
+                <div>
+                  <div className="mb-1">שיטת התאמה</div>
+                  <div className="flex gap-1">
+                    {([['relative', 'יחסית (מומלץ)'], ['legacy', 'הישנה']] as const).map(([v, l]) => (
+                      <button key={v} onClick={() => saveSmart({ simMode: v })} className={`px-3 py-1 rounded-full text-xs transition ${(smartOpts.simMode ?? 'relative') === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{l}</button>
+                    ))}
+                  </div>
+                  <div className="text-xs text-[#b3b3b3] mt-1">{(smartOpts.simMode ?? 'relative') === 'relative' ? 'משווה כל שיר לשאר הספרייה שלך, כך שגם בסגנונות שקטים הוא נשאר באותו סגנון. הישנה = כמו קודם, להשוואה' : 'סף קבוע, כמו בגרסאות הקודמות'}</div>
+                  {smartStats && <div className="text-xs text-[#7f7f7f] mt-1" dir="rtl">בספרייה שלך: שני שירים אקראיים דומים בממוצע ב-{smartStats.mean.toFixed(2)} (פיזור {smartStats.std.toFixed(2)}); הסף עכשיו {smartStats.minScore.toFixed(2)} · {smartStats.n} שירים מנותחים</div>}
+                </div>
+                {(smartOpts.simMode ?? 'relative') === 'relative' ? (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>קפדנות התאמה</span><b dir="ltr">{(smartOpts.minZ ?? 2).toFixed(1)}</b></div>
+                    <input type="range" min={1} max={3.5} step={0.1} value={smartOpts.minZ ?? 2} onChange={(e) => saveSmart({ minZ: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">כמה השיר הבא צריך להיות קרוב יותר משיר אקראי. גבוה יותר = קרוב יותר, פחות מגוון</div>
+                  </label>
+                ) : (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>רמת דמיון מינימלית</span><b dir="ltr">{smartOpts.minScore.toFixed(2)}</b></div>
+                    <input type="range" min={0.6} max={0.98} step={0.01} value={smartOpts.minScore} onChange={(e) => saveSmart({ minScore: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">גבוה יותר = פחות שירים, אבל קרובים יותר</div>
+                  </label>
+                )}
+                {(smartOpts.simMode ?? 'relative') === 'relative' && (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>טעם אישי</span><b dir="ltr">{(smartOpts.tasteWeight ?? 0.6).toFixed(1)}</b></div>
+                    <input type="range" min={0} max={1.5} step={0.1} value={smartOpts.tasteWeight ?? 0.6} onChange={(e) => saveSmart({ tasteWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים שקרובים למה שאהבת ורחוקים ממה שסימנת "פחות אהוב" (מ-5 סימונים). דילוג מהיר על שיר שהוצע מוריד אותו קצת. 0 = כבוי</div>
+                  </label>
+                )}
+                <div>
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span>לא להציע הופעות</span>
+                    <input type="checkbox" checked={smartOpts.liveFilter ?? true} onChange={(e) => saveSmart({ liveFilter: e.target.checked })} className="accent-[#1ed760] w-4 h-4" />
+                  </label>
+                  {(smartOpts.liveFilter ?? true) && (
+                    <label className="block mt-2">
+                      <div className="flex justify-between mb-1"><span className="text-[#b3b3b3]">רגישות הזיהוי האוטומטי</span><b dir="ltr">{Math.round((1 - (smartOpts.liveThr ?? 0.5)) * 100)}%</b></div>
+                      <input type="range" min={0.05} max={0.8} step={0.05} value={1 - (smartOpts.liveThr ?? 0.5)} onChange={(e) => saveSmart({ liveThr: Math.round((1 - Number(e.target.value)) * 100) / 100 })} className="w-full accent-[#1ed760]" />
+                    </label>
+                  )}
+                  <div className="text-xs text-[#b3b3b3] mt-1">הופעות מזוהות לפי השם ("Live", "הופעה"...), ומודל שלומד מהן גם הופעות בלי שם. אם התחלת מהופעה, יוצעו גם הופעות. רגישות גבוהה = מסנן יותר. אפשר לתקן שיר בתפריט שלו</div>
+                </div>
+                {(smartOpts.simMode ?? 'relative') === 'relative' && (
+                  <label className="block">
+                    <div className="flex justify-between mb-1"><span>התאמה הרמונית</span><b dir="ltr">{(smartOpts.harmonyWeight ?? 0.35).toFixed(2)}</b></div>
+                    <input type="range" min={0} max={1.2} step={0.05} value={smartOpts.harmonyWeight ?? 0.35} onChange={(e) => saveSmart({ harmonyWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                    <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים עם סוג סולם/מקאם דומה (כולל רבעי טונים של מוזיקה מזרחית), בלי קשר לטוניקה. 0 = כבוי</div>
+                  </label>
+                )}
+                <label className="block">
+                  <div className="flex justify-between mb-1"><span>קפדנות סגנון</span><b dir="ltr">{(smartOpts.clusterPenalty ?? 0.06).toFixed(2)}</b></div>
+                  <input type="range" min={0} max={0.2} step={0.01} value={smartOpts.clusterPenalty ?? 0.06} onChange={(e) => saveSmart({ clusterPenalty: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                  <div className="text-xs text-[#b3b3b3] mt-1">מוריד שירים מסגנון רחוק ממה שמתנגן. 0 = כבוי</div>
+                </label>
+                <label className="block">
+                  <div className="flex justify-between mb-1"><span>משקל סגנונות (Discogs)</span><b dir="ltr">{(smartOpts.actWeight ?? 0.3).toFixed(2)}</b></div>
+                  <input type="range" min={0} max={0.8} step={0.05} value={smartOpts.actWeight ?? 0.3} onChange={(e) => saveSmart({ actWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
+                  <div className="text-xs text-[#b3b3b3] mt-1">כמה להסתמך על זיהוי הסגנון (ז'אנר) לעומת הצליל הכללי. 0 = צליל בלבד</div>
+                </label>
+                <div>
+                  <div className="mb-1">מקסימום שירים לאמן בתוך חלון</div>
+                  <div className="flex items-center gap-2 text-[#b3b3b3]">
+                    עד <input type="number" min={1} max={30} value={smartOpts.maxPerArtist} onChange={(e) => saveSmart({ maxPerArtist: Number(e.target.value) || 1 })} className="w-16 bg-[#3a3a3a] rounded-full px-3 py-1.5 text-white text-center outline-none focus:ring-2 focus:ring-white" />
+                    שירים בכל <input type="number" min={5} max={100} value={smartOpts.windowSize} onChange={(e) => saveSmart({ windowSize: Number(e.target.value) || 5 })} className="w-16 bg-[#3a3a3a] rounded-full px-3 py-1.5 text-white text-center outline-none focus:ring-2 focus:ring-white" /> שירים
+                  </div>
+                  <div className="text-xs text-[#b3b3b3] mt-1">אותו אמן אף פעם לא מושמע פעמיים ברצף</div>
+                </div>
+              </div>
+            )}
+              </section>
+              {isAndroid && (
+                <section id="set-analysis" className="bg-[#181818] rounded-xl p-4">
+            <div className="font-black text-xl mb-1">ניתוח שירים לתור החכם</div>
+            <div className="text-sm text-[#b3b3b3] mb-4">התור החכם בוחר שירים לפי הצליל. כל שיר צריך ניתוח פעם אחת: בטלפון עצמו, או בייבוא מהמחשב (מהיר יותר). אפשר לשלב: מה שיובא מהמחשב לא מנותח שוב</div>
+            {phoneInfo && (
+              <div className="bg-[#1f1f1f] rounded-lg p-3 mb-5 text-sm">
+                <div className="font-bold mb-1">ניתוח בטלפון</div>
+                <div className="text-xs text-[#b3b3b3] mb-2">
+                  נותחו: {phoneInfo.phone} בטלפון{phoneInfo.pc ? ` · ${phoneInfo.pc} מהמחשב` : ''} · נשארו {phoneInfo.todo}
+                  {phoneInfo.long ? ` · ${phoneInfo.long} ארוכים מ-${Math.round(phoneInfo.maxSeconds / 60)} דקות (לא מנותחים)` : ''}
+                  {phoneInfo.errors ? <> · {phoneInfo.errors} שגיאות <button onClick={() => phoneAct('retry')} className="underline hover:text-white">נסה שוב</button></> : null}
+                </div>
+                {phoneInfo.running && (
+                  <div className="mb-2">
+                    <div className="h-1.5 bg-white/10 rounded-full overflow-hidden"><div className="h-full bg-[#1ed760] transition-all" style={{ width: `${phoneInfo.total ? (100 * phoneInfo.done) / phoneInfo.total : 0}%` }} /></div>
+                    <div className="text-xs text-[#b3b3b3] mt-1 truncate">{phoneInfo.done}/{phoneInfo.total}{phoneInfo.current ? ` · ${phoneInfo.current}` : ''} · {phoneInfo.state === 'auto' ? 'ניתוח אוטומטי בזמן טעינה' : 'ממשיך גם כשהמסך כבוי'}</div>
+                  </div>
+                )}
+                {!phoneInfo.running && phoneInfo.state === 'waiting' && <div className="text-xs text-[#b3b3b3] mb-2">ממתין שהניתוח האוטומטי יסיים את השיר הנוכחי…</div>}
+                {(phoneInfo.state === 'error' || phoneInfo.state === 'stopped') && phoneInfo.error && <div className={`text-xs mb-2 ${phoneInfo.state === 'error' ? 'text-[#f3727f]' : 'text-[#b3b3b3]'}`}>{phoneInfo.error}</div>}
+                {!phoneInfo.model ? (
+                  <>
+                    <div className="text-xs text-[#b3b3b3] mb-2">צריך פעם אחת את קובץ המודל effnet.onnx, אותו קובץ שבמחשב (בתיקיית models של התוכנה). העתק אותו לטלפון ובחר אותו כאן</div>
+                    <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="bg-white text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-50">{phoneBusy === 'model' ? 'בודק את המודל…' : 'בחר קובץ מודל'}</button>
+                  </>
+                ) : (
+                  <div className="flex flex-wrap gap-2 items-center">
+                    {phoneInfo.running
+                      ? <button disabled={!!phoneBusy} onClick={() => phoneAct('stop')} className="bg-white/10 hover:bg-white/20 font-bold px-4 py-1.5 rounded-full text-sm">עצור</button>
+                      : <button disabled={!!phoneBusy || !phoneInfo.todo} onClick={() => phoneAct('start')} className="bg-[#1ed760] text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-40">{phoneInfo.todo ? `נתח ${phoneInfo.todo} שירים` : 'הכול נותח'}</button>}
+                    {!phoneInfo.running && phoneInfo.pc > 0 && <button disabled={!!phoneBusy} onClick={() => phoneAct('compare')} className="text-xs underline text-[#b3b3b3] hover:text-white" title="מנתח בטלפון 12 שירים שיובאו מהמחשב ובודק שיוצאת אותה תוצאה">בדיקת התאמה למחשב</button>}
+                    <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="text-xs underline text-[#7f7f7f] hover:text-white">החלף מודל</button>
+                  </div>
+                )}
+                {phoneInfo.model && (
+                  <label className="flex items-start gap-2 mt-3 text-xs text-[#b3b3b3] cursor-pointer">
+                    <input type="checkbox" checked={!!phoneInfo.auto} onChange={async (e) => { const on = e.target.checked; try { setPhoneInfo(await (window as any).electronAPI.recPhoneSetAuto(on)); } catch (err: any) { showToast(String(err?.message || err)); } }} className="accent-[#1ed760] w-4 h-4 mt-0.5 shrink-0" />
+                    <span>לנתח אוטומטית כשהטלפון בטעינה (בשקט, בלי התראה; מתאים ללילה)</span>
+                  </label>
+                )}
+                {phoneInfo.compare && (
+                  <div className="text-xs mt-2 text-[#b3b3b3]">
+                    בדיקת התאמה: {phoneInfo.compare.pending ? `מנתח ${phoneInfo.compare.n + phoneInfo.compare.errors}/${phoneInfo.compare.n + phoneInfo.compare.errors + phoneInfo.compare.pending}…` : phoneInfo.compare.avg == null ? 'לא הצליחה' : (
+                      <span className={phoneInfo.compare.min >= 0.98 ? 'text-[#1ed760]' : phoneInfo.compare.min >= 0.95 ? 'text-[#ffa42b]' : 'text-[#f3727f]'}>
+                        דמיון ממוצע {phoneInfo.compare.avg.toFixed(4)}, הנמוך {phoneInfo.compare.min.toFixed(4)} ({phoneInfo.compare.n} שירים){phoneInfo.compare.min >= 0.98 ? ' · כמו במחשב' : phoneInfo.compare.min >= 0.95 ? ' · קרוב, הבדל קטן' : ' · שונה מהמחשב'}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="font-bold text-sm mb-1">ייבוא מהמחשב</div>
+            <div className="text-sm text-[#b3b3b3] mb-4">העתק לטלפון את תיקיית kauto-analysis (מהמעבדה במחשב, "ייצוא לאפליקציית האנדרואיד") ובחר ממנה את הקבצים יחד: manifest.json, vectors.bin ו-acts.bin</div>
+            {importInfo && <div className="text-xs text-[#b3b3b3] mb-4 bg-[#1f1f1f] rounded-lg p-3">מיובא כעת: {importInfo.matched} שירים מותאמים מתוך {importInfo.count} בייצוא</div>}
+            <label className={`inline-block bg-white text-black font-bold px-6 py-2 rounded-full ${importBusy ? 'opacity-50' : 'cursor-pointer hover:scale-105'} transition`}>
+              {importBusy ? 'מייבא...' : 'בחר קבצים'}
+              <input type="file" multiple disabled={importBusy} onChange={(e) => doImport(e.target.files)} className="hidden" />
+            </label>
+            {importMsg && <div className="mt-4 text-sm whitespace-pre-line max-h-64 overflow-y-auto select-text">{importMsg}</div>}
+            <div className="font-bold text-sm mt-5 mb-1">סנכרון סימונים</div>
+            <div className="text-sm text-[#b3b3b3] mb-3">"אהבתי", "פחות אהוב" וקבוצות סגנון. מהמחשב לטלפון הם מגיעים עם הייבוא (או קובץ kauto-marks.json לבד). לכיוון המחשב: שמור כאן, העבר את הקובץ מתיקיית ההורדות וקלוט אותו במעבדה</div>
+            <button disabled={importBusy} onClick={async () => { setImportBusy(true); try { const r = await (window as any).electronAPI.recExportMarks(); setImportMsg(`נשמר: ${r.path} (${r.count} סימונים${r.styles ? `, ${r.styles} אמנים עם קבוצה` : ''})`); } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); } setImportBusy(false); }} className="bg-[#3a3a3a] hover:bg-[#444] rounded-full px-5 py-1.5 text-sm disabled:opacity-40">שמור סימונים למחשב</button>
+            {learnInfo && (
+              <div className="mt-4 text-xs text-[#b3b3b3] bg-[#1f1f1f] rounded-lg p-3">
+                למידה מ"אהבתי" / "פחות אהוב" על שירים שהתור הציע: {learnInfo.attributed}/{learnInfo.needed} סימונים{learnInfo.learned != null ? ` · משקל סגנונות נלמד: ${learnInfo.learned.toFixed(2)}` : ''}
+                {learnInfo.attributed > 0 && <button onClick={async () => { if (confirm('לאפס את מה שנלמד מהמשוב בטלפון? ("אהבתי" ו"פחות אהוב" עצמם נשארים)')) setLearnInfo(await (window as any).electronAPI.recResetFeedback()); }} className="underline mr-2 hover:text-white">אפס</button>}
+              </div>
+            )}
+                </section>
+              )}
+            </div>
+          )}
 
           {view === 'improve' && (
             <div className="p-6">
@@ -2004,7 +2246,7 @@ export default function App() {
 
         {/* ---------- פאנל תור ---------- */}
         {showQueue && (
-          <aside className="fixed md:static inset-y-2 inset-x-2 z-[45] md:inset-auto md:w-[340px] shrink-0 bg-[#121212] rounded-lg flex flex-col min-h-0">
+          <aside className="above-nav fixed md:static inset-y-2 inset-x-2 z-[45] md:inset-auto md:w-[340px] shrink-0 bg-[#121212] rounded-lg flex flex-col min-h-0">
             <div className="flex items-center justify-between px-4 pt-4 pb-2">
               <div className="flex gap-4 font-bold">
                 <button onClick={() => setQueueTab('queue')} className={`pb-1 border-b-2 ${queueTab === 'queue' ? 'text-white border-[#1ed760]' : 'text-[#b3b3b3] border-transparent hover:text-white'}`}>תור</button>
@@ -2103,7 +2345,7 @@ export default function App() {
 
         {/* ---------- תצוגת נגינה גדולה ---------- */}
         {showNow && curTrack && (
-          <div className="fixed inset-0 z-40 md:absolute md:inset-x-2 md:inset-y-0 md:z-20 md:rounded-lg overflow-hidden flex flex-col transition-colors duration-500 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:p-0" style={{ background: `linear-gradient(180deg, ${nowColor} 0%, #121212 88%)`, transition: nowSwipe.style.transition, transform: nowSwipe.off.y > 0 ? `translateY(${nowSwipe.off.y}px)` : undefined }}>
+          <div className="above-nav fixed inset-0 z-40 md:absolute md:inset-x-2 md:inset-y-0 md:z-20 md:rounded-lg overflow-hidden flex flex-col transition-colors duration-500 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:p-0" style={{ background: `linear-gradient(180deg, ${nowColor} 0%, #121212 88%)`, transition: nowSwipe.style.transition, transform: nowSwipe.off.y > 0 ? `translateY(${nowSwipe.off.y}px)` : undefined }}>
             {/* פס עליון: החלקה למטה סוגרת */}
             <div {...nowSwipe.handlers} className="shrink-0 h-14 md:h-0 flex items-center justify-center md:block" style={{ touchAction: 'none' }}>
               <div className="md:hidden w-10 h-1 rounded-full bg-white/30" />
@@ -2169,6 +2411,14 @@ export default function App() {
           )}
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { setMoveFor(contextMenu.track); setMoveQuery(''); setContextMenu(null); }}><Users size={14} /> העבר לאמן אחר…</button>
           <div className="border-t border-white/10 my-1" />
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { const t = contextMenu.track; setContextMenu(null); showTrackInFolder(t); }}><FolderOpen size={14} /> {isAndroid ? 'פתח את התיקייה בסייר הקבצים' : 'הצג בתיקייה'}</button>
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { const t = contextMenu.track; setContextMenu(null); openTrackFolderInApp(t); }}><Folder size={14} /> עבור לתיקייה בנגן</button>
+          <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { const t = contextMenu.track; setContextMenu(null); openTrackWith(t); }}><ExternalLink size={14} /> פתח באמצעות…</button>
+          {isAndroid && <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { const t = contextMenu.track; setContextMenu(null); openTrackWith(t, true); }}><Share2 size={14} /> שתף…</button>}
+          {ctxPrefs.analysis && ctxPrefs.analysis.status !== 'done' && (
+            <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { const t = contextMenu.track; setContextMenu(null); analyzeTrack(t); }}><ScanLine size={14} /> {ctxPrefs.analysis.status === 'long' ? 'נתח את השיר בכל זאת' : 'נתח את השיר'}</button>
+          )}
+          <div className="border-t border-white/10 my-1" />
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { toggleLike(contextMenu.track); setContextMenu(null); }}><Heart size={14} className={ctxPrefs.liked ? 'text-[#1ed760]' : ''} fill={ctxPrefs.liked ? 'currentColor' : 'none'} /> {ctxPrefs.liked ? 'בטל "אהבתי"' : 'אהבתי'}</button>
           <button className="w-full text-right px-3 py-2 hover:bg-white/10 flex items-center gap-2" onClick={() => { markDislike('track', contextMenu.track); setContextMenu(null); }}><ThumbsDown size={14} /> {ctxPrefs.track ? 'בטל "פחות אהוב" לשיר' : 'פחות אהוב: השיר'}</button>
           {contextMenu.track.artist_id != null && (
@@ -2205,7 +2455,7 @@ export default function App() {
         const list = artists.filter((a) => a.id !== moveFor.artist_id && (!ql || a.name.toLowerCase().includes(ql)));
         const exact = artists.find((a) => a.name.trim().toLowerCase() === ql);
         return (
-          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center" onClick={() => setMoveFor(null)}>
+          <div className="above-nav fixed inset-0 z-50 bg-black/70 flex items-center justify-center" onClick={() => setMoveFor(null)}>
             <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-[440px] max-h-[70vh] flex flex-col shadow-2xl">
               <div className="p-5 pb-3">
                 <div className="font-black text-xl">העבר שיר לאמן</div>
@@ -2261,7 +2511,7 @@ export default function App() {
         const list = artists.filter((a) => !ql || a.name.toLowerCase().includes(ql)).slice().sort((x, y) => (groupOf.has(x.id) ? 1 : 0) - (groupOf.has(y.id) ? 1 : 0) || (y.track_count || 0) - (x.track_count || 0)).slice(0, 300);
         const tagged = groupOf.size;
         return (
-          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" onClick={() => setQuickTag(false)}>
+          <div className="above-nav fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" onClick={() => setQuickTag(false)}>
             <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[520px] max-h-[90vh] flex flex-col p-4 sm:p-6 shadow-2xl">
               <div className="font-black text-xl mb-1">סימון סגנונות לאמנים</div>
               <div className="text-sm text-[#b3b3b3] mb-3">התור החכם לא עובר בין קבוצות. מספיקים 10-15 אמנים לקבוצה (למשל "מזרחי", "שקט"), והשאר משויכים לבד לפי הצליל. מסומנים: {tagged}</div>
@@ -2295,7 +2545,7 @@ export default function App() {
       {styleFor && (() => {
         const mine = styleGroups.find((g) => g.artists.some((a) => a.id === styleFor.id))?.name ?? null;
         return (
-          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setStyleFor(null)}>
+          <div className="above-nav fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setStyleFor(null)}>
             <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[440px] max-h-[80vh] overflow-y-auto p-6 shadow-2xl">
               <div className="font-black text-xl mb-1">סגנון: {styleFor.name}</div>
               <div className="text-sm text-[#b3b3b3] mb-4">התור החכם לא יעבור בין קבוצות. סמן כמה אמנים בכל קבוצה (עדיף 5 ומעלה, עם הרבה שירים מנותחים), והשאר יסווגו לפי הדמיון אליהם.</div>
@@ -2317,162 +2567,6 @@ export default function App() {
         );
       })()}
 
-      {importOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => !importBusy && setImportOpen(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[420px] max-h-[90vh] overflow-y-auto p-4 sm:p-6 shadow-2xl">
-            <div className="font-black text-xl mb-1">ניתוח שירים לתור החכם</div>
-            <div className="text-sm text-[#b3b3b3] mb-4">התור החכם בוחר שירים לפי הצליל. כל שיר צריך ניתוח פעם אחת: בטלפון עצמו, או בייבוא מהמחשב (מהיר יותר). אפשר לשלב: מה שיובא מהמחשב לא מנותח שוב</div>
-            {phoneInfo && (
-              <div className="bg-[#1f1f1f] rounded-lg p-3 mb-5 text-sm">
-                <div className="font-bold mb-1">ניתוח בטלפון</div>
-                <div className="text-xs text-[#b3b3b3] mb-2">
-                  נותחו: {phoneInfo.phone} בטלפון{phoneInfo.pc ? ` · ${phoneInfo.pc} מהמחשב` : ''} · נשארו {phoneInfo.todo}
-                  {phoneInfo.long ? ` · ${phoneInfo.long} ארוכים מ-${Math.round(phoneInfo.maxSeconds / 60)} דקות (לא מנותחים)` : ''}
-                  {phoneInfo.errors ? <> · {phoneInfo.errors} שגיאות <button onClick={() => phoneAct('retry')} className="underline hover:text-white">נסה שוב</button></> : null}
-                </div>
-                {phoneInfo.running && (
-                  <div className="mb-2">
-                    <div className="h-1.5 bg-white/10 rounded-full overflow-hidden"><div className="h-full bg-[#1ed760] transition-all" style={{ width: `${phoneInfo.total ? (100 * phoneInfo.done) / phoneInfo.total : 0}%` }} /></div>
-                    <div className="text-xs text-[#b3b3b3] mt-1 truncate">{phoneInfo.done}/{phoneInfo.total}{phoneInfo.current ? ` · ${phoneInfo.current}` : ''} · {phoneInfo.state === 'auto' ? 'ניתוח אוטומטי בזמן טעינה' : 'ממשיך גם כשהמסך כבוי'}</div>
-                  </div>
-                )}
-                {!phoneInfo.running && phoneInfo.state === 'waiting' && <div className="text-xs text-[#b3b3b3] mb-2">ממתין שהניתוח האוטומטי יסיים את השיר הנוכחי…</div>}
-                {(phoneInfo.state === 'error' || phoneInfo.state === 'stopped') && phoneInfo.error && <div className={`text-xs mb-2 ${phoneInfo.state === 'error' ? 'text-[#f3727f]' : 'text-[#b3b3b3]'}`}>{phoneInfo.error}</div>}
-                {!phoneInfo.model ? (
-                  <>
-                    <div className="text-xs text-[#b3b3b3] mb-2">צריך פעם אחת את קובץ המודל effnet.onnx, אותו קובץ שבמחשב (בתיקיית models של התוכנה). העתק אותו לטלפון ובחר אותו כאן</div>
-                    <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="bg-white text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-50">{phoneBusy === 'model' ? 'בודק את המודל…' : 'בחר קובץ מודל'}</button>
-                  </>
-                ) : (
-                  <div className="flex flex-wrap gap-2 items-center">
-                    {phoneInfo.running
-                      ? <button disabled={!!phoneBusy} onClick={() => phoneAct('stop')} className="bg-white/10 hover:bg-white/20 font-bold px-4 py-1.5 rounded-full text-sm">עצור</button>
-                      : <button disabled={!!phoneBusy || !phoneInfo.todo} onClick={() => phoneAct('start')} className="bg-[#1ed760] text-black font-bold px-4 py-1.5 rounded-full text-sm disabled:opacity-40">{phoneInfo.todo ? `נתח ${phoneInfo.todo} שירים` : 'הכול נותח'}</button>}
-                    {!phoneInfo.running && phoneInfo.pc > 0 && <button disabled={!!phoneBusy} onClick={() => phoneAct('compare')} className="text-xs underline text-[#b3b3b3] hover:text-white" title="מנתח בטלפון 12 שירים שיובאו מהמחשב ובודק שיוצאת אותה תוצאה">בדיקת התאמה למחשב</button>}
-                    <button disabled={!!phoneBusy} onClick={() => phoneAct('model')} className="text-xs underline text-[#7f7f7f] hover:text-white">החלף מודל</button>
-                  </div>
-                )}
-                {phoneInfo.model && (
-                  <label className="flex items-start gap-2 mt-3 text-xs text-[#b3b3b3] cursor-pointer">
-                    <input type="checkbox" checked={!!phoneInfo.auto} onChange={async (e) => { const on = e.target.checked; try { setPhoneInfo(await (window as any).electronAPI.recPhoneSetAuto(on)); } catch (err: any) { showToast(String(err?.message || err)); } }} className="accent-[#1ed760] w-4 h-4 mt-0.5 shrink-0" />
-                    <span>לנתח אוטומטית כשהטלפון בטעינה (בשקט, בלי התראה; מתאים ללילה)</span>
-                  </label>
-                )}
-                {phoneInfo.compare && (
-                  <div className="text-xs mt-2 text-[#b3b3b3]">
-                    בדיקת התאמה: {phoneInfo.compare.pending ? `מנתח ${phoneInfo.compare.n + phoneInfo.compare.errors}/${phoneInfo.compare.n + phoneInfo.compare.errors + phoneInfo.compare.pending}…` : phoneInfo.compare.avg == null ? 'לא הצליחה' : (
-                      <span className={phoneInfo.compare.min >= 0.98 ? 'text-[#1ed760]' : phoneInfo.compare.min >= 0.95 ? 'text-[#ffa42b]' : 'text-[#f3727f]'}>
-                        דמיון ממוצע {phoneInfo.compare.avg.toFixed(4)}, הנמוך {phoneInfo.compare.min.toFixed(4)} ({phoneInfo.compare.n} שירים){phoneInfo.compare.min >= 0.98 ? ' · כמו במחשב' : phoneInfo.compare.min >= 0.95 ? ' · קרוב, הבדל קטן' : ' · שונה מהמחשב'}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-            <div className="font-bold text-sm mb-1">ייבוא מהמחשב</div>
-            <div className="text-sm text-[#b3b3b3] mb-4">העתק לטלפון את תיקיית kauto-analysis (מהמעבדה במחשב, "ייצוא לאפליקציית האנדרואיד") ובחר ממנה את הקבצים יחד: manifest.json, vectors.bin ו-acts.bin</div>
-            {importInfo && <div className="text-xs text-[#b3b3b3] mb-4 bg-[#1f1f1f] rounded-lg p-3">מיובא כעת: {importInfo.matched} שירים מותאמים מתוך {importInfo.count} בייצוא</div>}
-            <label className={`inline-block bg-white text-black font-bold px-6 py-2 rounded-full ${importBusy ? 'opacity-50' : 'cursor-pointer hover:scale-105'} transition`}>
-              {importBusy ? 'מייבא...' : 'בחר קבצים'}
-              <input type="file" multiple disabled={importBusy} onChange={(e) => doImport(e.target.files)} className="hidden" />
-            </label>
-            {importMsg && <div className="mt-4 text-sm whitespace-pre-line max-h-64 overflow-y-auto select-text">{importMsg}</div>}
-            <div className="font-bold text-sm mt-5 mb-1">סנכרון סימונים</div>
-            <div className="text-sm text-[#b3b3b3] mb-3">"אהבתי", "פחות אהוב" וקבוצות סגנון. מהמחשב לטלפון הם מגיעים עם הייבוא (או קובץ kauto-marks.json לבד). לכיוון המחשב: שמור כאן, העבר את הקובץ מתיקיית ההורדות וקלוט אותו במעבדה</div>
-            <button disabled={importBusy} onClick={async () => { setImportBusy(true); try { const r = await (window as any).electronAPI.recExportMarks(); setImportMsg(`נשמר: ${r.path} (${r.count} סימונים${r.styles ? `, ${r.styles} אמנים עם קבוצה` : ''})`); } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); } setImportBusy(false); }} className="bg-[#3a3a3a] hover:bg-[#444] rounded-full px-5 py-1.5 text-sm disabled:opacity-40">שמור סימונים למחשב</button>
-            {learnInfo && (
-              <div className="mt-4 text-xs text-[#b3b3b3] bg-[#1f1f1f] rounded-lg p-3">
-                למידה מ"אהבתי" / "פחות אהוב" על שירים שהתור הציע: {learnInfo.attributed}/{learnInfo.needed} סימונים{learnInfo.learned != null ? ` · משקל סגנונות נלמד: ${learnInfo.learned.toFixed(2)}` : ''}
-                {learnInfo.attributed > 0 && <button onClick={async () => { if (confirm('לאפס את מה שנלמד מהמשוב בטלפון? ("אהבתי" ו"פחות אהוב" עצמם נשארים)')) setLearnInfo(await (window as any).electronAPI.recResetFeedback()); }} className="underline mr-2 hover:text-white">אפס</button>}
-              </div>
-            )}
-            <div><button disabled={importBusy} onClick={() => setImportOpen(false)} className="mt-5 text-sm text-[#b3b3b3] underline disabled:opacity-40">סגור</button></div>
-          </div>
-        </div>
-      )}
-
-      {smartOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" onClick={() => setSmartOpen(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-full max-w-[420px] max-h-[90vh] overflow-y-auto p-4 sm:p-6 shadow-2xl">
-            <div className="font-black text-xl mb-1">הגדרות תור חכם</div>
-            <div className="text-sm text-[#b3b3b3] mb-5">חל על "רדיו מהשיר" ועל ההמשך האוטומטי כשהתור נגמר</div>
-            {!smartOpts ? <Loader2 className="animate-spin mx-auto" /> : (
-              <div className="space-y-5 text-sm">
-                <div>
-                  <div className="mb-1">שיטת התאמה</div>
-                  <div className="flex gap-1">
-                    {([['relative', 'יחסית (מומלץ)'], ['legacy', 'הישנה']] as const).map(([v, l]) => (
-                      <button key={v} onClick={() => saveSmart({ simMode: v })} className={`px-3 py-1 rounded-full text-xs transition ${(smartOpts.simMode ?? 'relative') === v ? 'bg-white text-black font-bold' : 'bg-white/10 hover:bg-white/20'}`}>{l}</button>
-                    ))}
-                  </div>
-                  <div className="text-xs text-[#b3b3b3] mt-1">{(smartOpts.simMode ?? 'relative') === 'relative' ? 'משווה כל שיר לשאר הספרייה שלך, כך שגם בסגנונות שקטים הוא נשאר באותו סגנון. הישנה = כמו קודם, להשוואה' : 'סף קבוע, כמו בגרסאות הקודמות'}</div>
-                  {smartStats && <div className="text-xs text-[#7f7f7f] mt-1" dir="rtl">בספרייה שלך: שני שירים אקראיים דומים בממוצע ב-{smartStats.mean.toFixed(2)} (פיזור {smartStats.std.toFixed(2)}); הסף עכשיו {smartStats.minScore.toFixed(2)} · {smartStats.n} שירים מנותחים</div>}
-                </div>
-                {(smartOpts.simMode ?? 'relative') === 'relative' ? (
-                  <label className="block">
-                    <div className="flex justify-between mb-1"><span>קפדנות התאמה</span><b dir="ltr">{(smartOpts.minZ ?? 2).toFixed(1)}</b></div>
-                    <input type="range" min={1} max={3.5} step={0.1} value={smartOpts.minZ ?? 2} onChange={(e) => saveSmart({ minZ: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                    <div className="text-xs text-[#b3b3b3] mt-1">כמה השיר הבא צריך להיות קרוב יותר משיר אקראי. גבוה יותר = קרוב יותר, פחות מגוון</div>
-                  </label>
-                ) : (
-                  <label className="block">
-                    <div className="flex justify-between mb-1"><span>רמת דמיון מינימלית</span><b dir="ltr">{smartOpts.minScore.toFixed(2)}</b></div>
-                    <input type="range" min={0.6} max={0.98} step={0.01} value={smartOpts.minScore} onChange={(e) => saveSmart({ minScore: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                    <div className="text-xs text-[#b3b3b3] mt-1">גבוה יותר = פחות שירים, אבל קרובים יותר</div>
-                  </label>
-                )}
-                {(smartOpts.simMode ?? 'relative') === 'relative' && (
-                  <label className="block">
-                    <div className="flex justify-between mb-1"><span>טעם אישי</span><b dir="ltr">{(smartOpts.tasteWeight ?? 0.6).toFixed(1)}</b></div>
-                    <input type="range" min={0} max={1.5} step={0.1} value={smartOpts.tasteWeight ?? 0.6} onChange={(e) => saveSmart({ tasteWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                    <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים שקרובים למה שאהבת ורחוקים ממה שסימנת "פחות אהוב" (מ-5 סימונים). דילוג מהיר על שיר שהוצע מוריד אותו קצת. 0 = כבוי</div>
-                  </label>
-                )}
-                <div>
-                  <label className="flex items-center justify-between gap-2 cursor-pointer">
-                    <span>לא להציע הופעות</span>
-                    <input type="checkbox" checked={smartOpts.liveFilter ?? true} onChange={(e) => saveSmart({ liveFilter: e.target.checked })} className="accent-[#1ed760] w-4 h-4" />
-                  </label>
-                  {(smartOpts.liveFilter ?? true) && (
-                    <label className="block mt-2">
-                      <div className="flex justify-between mb-1"><span className="text-[#b3b3b3]">רגישות הזיהוי האוטומטי</span><b dir="ltr">{Math.round((1 - (smartOpts.liveThr ?? 0.5)) * 100)}%</b></div>
-                      <input type="range" min={0.05} max={0.8} step={0.05} value={1 - (smartOpts.liveThr ?? 0.5)} onChange={(e) => saveSmart({ liveThr: Math.round((1 - Number(e.target.value)) * 100) / 100 })} className="w-full accent-[#1ed760]" />
-                    </label>
-                  )}
-                  <div className="text-xs text-[#b3b3b3] mt-1">הופעות מזוהות לפי השם ("Live", "הופעה"...), ומודל שלומד מהן גם הופעות בלי שם. אם התחלת מהופעה, יוצעו גם הופעות. רגישות גבוהה = מסנן יותר. אפשר לתקן שיר בתפריט שלו</div>
-                </div>
-                {(smartOpts.simMode ?? 'relative') === 'relative' && (
-                  <label className="block">
-                    <div className="flex justify-between mb-1"><span>התאמה הרמונית</span><b dir="ltr">{(smartOpts.harmonyWeight ?? 0.35).toFixed(2)}</b></div>
-                    <input type="range" min={0} max={1.2} step={0.05} value={smartOpts.harmonyWeight ?? 0.35} onChange={(e) => saveSmart({ harmonyWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                    <div className="text-xs text-[#b3b3b3] mt-1">מעדיף שירים עם סוג סולם/מקאם דומה (כולל רבעי טונים של מוזיקה מזרחית), בלי קשר לטוניקה. 0 = כבוי</div>
-                  </label>
-                )}
-                <label className="block">
-                  <div className="flex justify-between mb-1"><span>קפדנות סגנון</span><b dir="ltr">{(smartOpts.clusterPenalty ?? 0.06).toFixed(2)}</b></div>
-                  <input type="range" min={0} max={0.2} step={0.01} value={smartOpts.clusterPenalty ?? 0.06} onChange={(e) => saveSmart({ clusterPenalty: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                  <div className="text-xs text-[#b3b3b3] mt-1">מוריד שירים מסגנון רחוק ממה שמתנגן. 0 = כבוי</div>
-                </label>
-                <label className="block">
-                  <div className="flex justify-between mb-1"><span>משקל סגנונות (Discogs)</span><b dir="ltr">{(smartOpts.actWeight ?? 0.3).toFixed(2)}</b></div>
-                  <input type="range" min={0} max={0.8} step={0.05} value={smartOpts.actWeight ?? 0.3} onChange={(e) => saveSmart({ actWeight: Number(e.target.value) })} className="w-full accent-[#1ed760]" />
-                  <div className="text-xs text-[#b3b3b3] mt-1">כמה להסתמך על זיהוי הסגנון (ז'אנר) לעומת הצליל הכללי. 0 = צליל בלבד</div>
-                </label>
-                <div>
-                  <div className="mb-1">מקסימום שירים לאמן בתוך חלון</div>
-                  <div className="flex items-center gap-2 text-[#b3b3b3]">
-                    עד <input type="number" min={1} max={30} value={smartOpts.maxPerArtist} onChange={(e) => saveSmart({ maxPerArtist: Number(e.target.value) || 1 })} className="w-16 bg-[#3a3a3a] rounded-full px-3 py-1.5 text-white text-center outline-none focus:ring-2 focus:ring-white" />
-                    שירים בכל <input type="number" min={5} max={100} value={smartOpts.windowSize} onChange={(e) => saveSmart({ windowSize: Number(e.target.value) || 5 })} className="w-16 bg-[#3a3a3a] rounded-full px-3 py-1.5 text-white text-center outline-none focus:ring-2 focus:ring-white" /> שירים
-                  </div>
-                  <div className="text-xs text-[#b3b3b3] mt-1">אותו אמן אף פעם לא מושמע פעמיים ברצף</div>
-                </div>
-              </div>
-            )}
-            <button onClick={() => setSmartOpen(false)} className="mt-6 bg-white text-black font-bold px-6 py-2 rounded-full hover:scale-105 transition">סגור</button>
-          </div>
-        </div>
-      )}
-
       {mergeFor && (() => {
         const ql = mergeQuery.trim().toLowerCase();
         const list = artists.filter((a) => a.id !== mergeFor.id && (!ql || a.name.toLowerCase().includes(ql)));
@@ -2482,7 +2576,7 @@ export default function App() {
           await handleMerge(target.id, [target.id, mergeFor.id], target.name);
         };
         return (
-          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center" onClick={() => setMergeFor(null)}>
+          <div className="above-nav fixed inset-0 z-50 bg-black/70 flex items-center justify-center" onClick={() => setMergeFor(null)}>
             <div onClick={(e) => e.stopPropagation()} className="bg-[#282828] rounded-xl w-[440px] max-h-[70vh] flex flex-col shadow-2xl">
               <div className="p-5 pb-3">
                 <div className="font-black text-xl">מזג אמן לאמן אחר</div>
@@ -2562,12 +2656,13 @@ export default function App() {
         </div>
       </footer>
       {/* ---------- סרגל ניווט תחתון (טלפון) ---------- */}
-      <nav className="md:hidden shrink-0 grid grid-cols-4 pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black via-black to-black/90 text-[10px]">
+      <nav ref={navRef} className="md:hidden shrink-0 grid grid-cols-5 pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black via-black to-black/90 text-[10px] relative z-[60]">
         {([
-          { k: 'home', label: 'בית', icon: Home, on: view === 'home' && !libOpen && !showQueue, act: () => { setLibOpen(false); setShowQueue(false); setShowNow(false); goTo('home'); } },
-          { k: 'search', label: 'חיפוש', icon: Search, on: view === 'search' && !libOpen && !showQueue, act: () => { setLibOpen(false); setShowQueue(false); setShowNow(false); if (view !== 'search') goTo('search'); setTimeout(() => searchRef.current?.focus(), 50); } },
-          { k: 'lib', label: 'הספרייה', icon: Library, on: libOpen, act: () => { setShowQueue(false); setShowNow(false); setLibOpen((v) => !v); } },
-          { k: 'queue', label: 'תור', icon: ListMusic, on: showQueue, act: () => { setLibOpen(false); setShowQueue((v) => !v); } },
+          { k: 'home', label: 'בית', icon: Home, on: view === 'home' && !showQueue && !showNow, act: () => { closeOverlays(); goTo('home'); } },
+          { k: 'search', label: 'חיפוש', icon: Search, on: view === 'search' && !showQueue && !showNow, act: () => { closeOverlays(); if (view !== 'search') goTo('search'); setTimeout(() => searchRef.current?.focus(), 50); } },
+          { k: 'lib', label: 'הספרייה', icon: Library, on: view === 'library' && !showQueue && !showNow, act: () => { closeOverlays(); goTo('library'); } },
+          { k: 'queue', label: 'תור', icon: ListMusic, on: showQueue, act: () => { const v = !showQueue; closeOverlays(); setShowQueue(v); } },
+          { k: 'settings', label: 'הגדרות', icon: Settings, on: view === 'settings' && !showQueue && !showNow, act: () => { closeOverlays(); goTo('settings'); } },
         ] as const).map((it) => (
           <button key={it.k} onClick={it.act} className={`flex flex-col items-center gap-0.5 py-1 transition ${it.on ? 'text-white' : 'text-[#9a9a9a]'}`}>
             <it.icon size={22} strokeWidth={it.on ? 2.6 : 2} />

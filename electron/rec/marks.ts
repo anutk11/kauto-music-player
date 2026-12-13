@@ -20,6 +20,11 @@ export function shouldApply(item: { on: boolean; ts: number }, local: { on: bool
 
 /** מפתח השוואה לשמות (כמו בייבוא הניתוח): בלי ניקוד, סימנים ורווחים כפולים */
 export const normName = (s: string) => (s || '').toLowerCase().replace(/[֑-ׇ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+/** מפתח "אותו שיר" לפי שם ואמן (לזיהוי אותו שיר בקובץ אחר). ריק לשיר בלי שם אמיתי, כמו "Track 01" של אמן לא ידוע, כדי שלא יחסום שירים אחרים */
+export const songKey = (title: string | null | undefined, artist: string | null | undefined) => {
+  const t = normName(title || ''), a = normName(artist || '')
+  return t.length >= 2 && a && a !== normName('אמן לא ידוע') ? t + '|' + a : ''
+}
 
 /** מחזיק את שלוש שיטות ההתאמה. sizeOf/fpOf אופציונליים (בצד שאין לו גישה מהירה) */
 export function refIndex<T extends { id: number; title: string; artist: string; dur: number | null; file: string | null; size?: number | null }>(tracks: T[]) {

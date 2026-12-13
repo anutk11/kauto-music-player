@@ -8,11 +8,11 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
 import { LIVE_DIMS, LIVE_VERSION, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from './live'
-import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
+import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
 import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
-import { buildRadioAdaptive, assignGroups, normalizeRadioOpts, thresholdsFor, personalize, harmonize, DUP, type RadioOpts } from './radio'
+import { buildRadioAdaptive, assignGroups, normalizeRadioOpts, thresholdsFor, personalize, harmonize, scoreBySession, dropCopies, RECENT_SEEDS, SESSION_MAX, DUP, type RadioOpts } from './radio'
 import { f32ToF16Bytes, f16ToF32 } from './core'
 import { kmeansSpherical, chooseK, clusterPenalty } from './cluster'
 import { ALGO_VERSION, DEFAULT_PATCHES, DEFAULT_MAX_SECONDS, isTooLong, looksLikeMix, f32ToBytes, bytesToF32, dot, EMB_DIMS, HARM_DIMS, HARMONY_VERSION } from './core'
@@ -686,52 +686,62 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     })()
   }
 
-  /** שירים להמשך התור לפי דמיון לשירי המקור. מחזיר [] אם אף שיר מקור לא נותח (הקורא חוזר לשיטה הישנה). */
-  function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number) {
+  /**
+   * שירים להמשך התור לפי דמיון לשירי המקור. מחזיר [] אם אף שיר מקור לא נותח (הקורא חוזר לשיטה הישנה).
+   * seedIds = כל מה שהושמע בתור הזה, מהישן לחדש (עד 60 שירים מנותחים): הציון משלב את 5 האחרונים עם הפרופיל של כל התור (ראו scoreBySession).
+   * anchors = שירי ההתחלה של הרדיו (לא דועכים). historyIds = לחלון האמנים. excludeIds = כל מה שבתור או הושמע לאחרונה (לא יחזור, גם לא כעותק או באותו שם)
+   */
+  function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number, ropts?: { anchors?: number[] }) {
     const ix = loadIndex()
-    // שירי מקור: ה-5 האחרונים מהרשימה שכבר נותחו (שירים שלא נותחו מדולגים, כך שהמקור הוא השיר המנותח האחרון שהושמע)
     const idxOf = new Map<number, number>(ix.ids.map((id, i) => [id, i]))
-    const usable = seedIds.filter((id) => idxOf.has(id)).slice(-5)
-    const seedIdx = usable.map((id) => idxOf.get(id)!)
-    if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
+    // שירים שלא נותחו מדולגים; שיר שהושמע פעמיים נספר במקום האחרון שלו
+    const seen = new Set<number>(), sess: number[] = []
+    for (let k = seedIds.length - 1; k >= 0 && sess.length < SESSION_MAX; k--) { const id = seedIds[k]; if (idxOf.has(id) && !seen.has(id)) { seen.add(id); sess.unshift(id) } }
+    if (!sess.length) return { tracks: [], seeds: [], reason: 'noSeed' }
+    const sessIdx = sess.map((id) => idxOf.get(id)!)
+    const usable = sess.slice(-RECENT_SEEDS)
+    const seedIdx = sessIdx.slice(-RECENT_SEEDS)
     seedIds = usable
+    const anchors = new Set<number>((ropts?.anchors || []).map((id) => idxOf.get(id)).filter((i): i is number => i !== undefined))
     const opts = getRadioOpts(), w0 = getWeights()
-    // וקטור המקור: ממוצע שירי המקור, מנורמל (בווקטורים המשולבים עם הסגנונות)
     const ctx = simCtx(), space = ctx.space
     const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
     const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
-    const q = space.query(seedIdx)
 
     const skip = new Set<number>([...excludeIds, ...historyIds])
-    // הופעות: לא מציעים, אלא אם אחד משירי המקור הוא הופעה
+    // הופעות: לא מציעים, אלא אם אחד משירי המקור האחרונים הוא הופעה
     const lc = opts.liveFilter ? liveBase(ix) : null
     const liveBlock = !!lc && !seedIdx.some((i) => liveAt(lc, i, opts.liveThr))
-    const raw: { i: number; s: number }[] = []
-    for (let i = 0; i < ix.ids.length; i++) {
-      if (ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(lc!, i, opts.liveThr))) continue
-      raw.push({ i, s: space.score(q, i) })
-    }
+    const raw = scoreBySession(space, sessIdx, anchors, ctx.stats, (i) => !!ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(lc!, i, opts.liveThr)))
     raw.sort((a, b) => b.s - a.s)
-    const top = raw.slice(0, 600) // מספיק למאגר מועמדים; השאר רחוקים מהמקור
 
-    const artistOf = new Map<number, number | null>()
+    // פרטי השירים (אמן, שם) למועמדים ולמה שכבר בתור
+    const info = new Map<number, { a: number | null; key: string }>()
     const ask = (ids: number[]) => {
-      for (let i = 0; i < ids.length; i += 500) {
-        const chunk = ids.slice(i, i + 500)
-        for (const r of db.prepare(`SELECT id, artist_id FROM tracks WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as any[]) artistOf.set(r.id, r.artist_id)
+      const need = [...new Set(ids)].filter((id) => !info.has(id))
+      for (let i = 0; i < need.length; i += 500) {
+        const chunk = need.slice(i, i + 500)
+        for (const r of db.prepare(`SELECT t.id, t.artist_id, t.title, a.name AS an FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id WHERE t.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as any[]) info.set(r.id, { a: r.artist_id, key: songKey(r.title, r.an) })
       }
     }
-    ask([...top.map((t) => ix.ids[t.i]), ...historyIds, ...seedIds])
+    ask([...raw.slice(0, 800).map((t) => ix.ids[t.i]), ...historyIds, ...seedIds, ...excludeIds])
+    // אותו שיר בשם (קובץ אחר) כמו משהו שכבר בתור / הושמע: לא יחזור
+    const usedKeys = new Set<string>([...excludeIds, ...historyIds, ...sess].map((id) => info.get(id)?.key).filter((k): k is string => !!k))
+    usedKeys.delete('')
+    // עותקים (וקטור זהה) של השירים האחרונים בתור
+    const recentInIx = [...excludeIds, ...historyIds].map((id) => idxOf.get(id)).filter((i): i is number => i !== undefined)
+    const top = dropCopies(space, raw.slice(0, 800).filter((t) => { const k = info.get(ix.ids[t.i])?.key; return !k || !usedKeys.has(k) }).map((t) => ({ idx: t.i, s: t.s })), recentInIx).slice(0, 600)
+    const artistOf = (id: number) => info.get(id)?.a ?? null
     const disT = new Set<number>(), disA = new Set<number>()
     for (const r of db.prepare('SELECT kind, id FROM rec_dislikes').all() as any[]) (r.kind === 'track' ? disT : disA).add(r.id)
-    const seedArtists = new Set(seedIds.map((id) => artistOf.get(id)).filter((a) => a != null))
+    const seedArtists = new Set(seedIds.map((id) => artistOf(id)).filter((a) => a != null))
     // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
     const cl = getClusters()
     let seedCl = -1
     if (cl) { const cnt = new Map<number, number>(); for (const id of seedIds) { const c = cl.ofTrack.get(id); if (c !== undefined) cnt.set(c, (cnt.get(c) || 0) + 1) } let m = 0; for (const [c, n] of cnt) if (n > m) { m = n; seedCl = c } }
 
-    const cands = top.map(({ i, s }) => {
-      const id = ix.ids[i], a = artistOf.get(id) ?? null
+    const cands = top.map(({ idx: i, s }) => {
+      const id = ix.ids[i], a = artistOf(id)
       const cp = cl && seedCl >= 0 ? clusterPenalty(cl.cos, seedCl, cl.ofTrack.get(id) ?? -1, opts.clusterPenalty * ps) : 0
       const score = s - cp - (a != null && seedArtists.has(a) ? w.sameArtist : 0) - (disT.has(id) ? w.dislikeTrack : 0) - (a != null && disA.has(a) ? w.dislikeArtist : 0)
       return { idx: i, artistId: a, score }
@@ -747,9 +757,10 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       taste = personalize(cands, space, likeIdx, disIdx, (i) => skipCnt.get(ix.ids[i]) || 0, opts, th.unit).taste
       harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
     }
-    const hist = historyIds.map((id) => artistOf.get(id) ?? null)
-    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax)
-    recordPicks(ix, seedIdx, top.map((t) => t.i), picked, getActWeight())
+    const hist = historyIds.map((id) => artistOf(id))
+    const keyOf = (i: number) => info.get(ix.ids[i])?.key || null
+    const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax, keyOf)
+    recordPicks(ix, seedIdx, top.map((t) => t.idx), picked, getActWeight())
     return { tracks: picked.map((i) => trackRow(ix.ids[i])), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
   }
 

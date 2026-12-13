@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } from 'electron'
+import { spawn } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
@@ -340,8 +341,8 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-reset-feedback', () => scanner.resetFeedback())
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
-  ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => {
-    try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20) }
+  ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number, opts?: { anchors?: number[] }) => {
+    try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20, opts || {}) }
     catch (e: any) { console.error('rec-radio failed', e); return { tracks: [], seeds: [], reason: 'error', error: String(e?.message || e) } } // השגיאה מוצגת למשתמש במקום לדלג בשקט לשירים אקראיים
   })
   ipcMain.handle('rec-compute-clusters', () => scanner.computeClusters())
@@ -381,6 +382,15 @@ app.whenReady().then(() => {
     return { file, count: p.items.filter((i) => i.on).length, styles: p.styles.length }
   })
   ipcMain.handle('rec-open-path', async (_e, p: string) => { try { return (await shell.openPath(p)) === '' } catch { return false } })
+  // תפריט השיר: פתיחת התיקייה בסייר (עם הקובץ מסומן), ו"פתח באמצעות" (בחלונות: חלון הבחירה של המערכת; אחרת: האפליקציה שמוגדרת לקובץ)
+  ipcMain.handle('show-in-folder', async (_e, p: string) => { try { await fs.access(p); shell.showItemInFolder(p); return true } catch { return false } })
+  ipcMain.handle('open-with', async (_e, p: string) => {
+    try {
+      await fs.access(p)
+      if (process.platform === 'win32') { spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', p], { detached: true, stdio: 'ignore', windowsHide: false }).unref(); return true }
+      return (await shell.openPath(p)) === ''
+    } catch { return false }
+  })
   app.on('before-quit', () => scanner.shutdown())
 
   ipcMain.handle('select-folder', async () => {
