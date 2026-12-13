@@ -14,6 +14,7 @@ import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/clu
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
 import { attach, detach, keysOf, isTrackMarkTs, type IdData, type KeyedData } from './keyed'
 import { pack, unpack, writeBytes, readBytes, readLines, bytesToB64, type BackupIO } from './backup'
+import { matchImport, type ExportRow } from './match'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
 interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
@@ -906,41 +907,12 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   if (buf.byteLength !== man.count * DIMS * bpv) throw new Error('גודל vectors.bin לא תואם ל-manifest')
   const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean; styleGroup?: string | null; cluster?: number }[] = man.tracks
 
-  // שלב 1: טביעת אצבע, רק לקבצים שגודלם מופיע בייצוא (חוסך קריאת כל הספרייה)
-  const rowByFp = new Map<string, number>(), sizes = new Set<number>()
-  mt.forEach((t, i) => { if (t.fp) { rowByFp.set(t.fp, i); sizes.add(Number(t.fp.split('-')[0])) } })
-  const sizeOf = new Map(raw.map((r) => [r.id, r.size]))
-  const cand = tracks.filter((t) => sizes.has(sizeOf.get(t.id) || -1))
-  const rowOf: Record<number, number> = {}
-  let byFp = 0
-  for (let i = 0; i < cand.length; i += 100) {
-    onStep(`מתאים לפי טביעת אצבע ${Math.min(i + 100, cand.length)}/${cand.length}`)
-    const { fp } = await Native.fingerprints({ paths: cand.slice(i, i + 100).map((t) => t.file_path) })
-    for (const t of cand.slice(i, i + 100)) { const r = fp[t.file_path] !== undefined ? rowByFp.get(fp[t.file_path]) : undefined; if (r !== undefined) { rowOf[t.id] = r; byFp++ } }
-  }
-  // שלב 1ב: אותו שם קובץ ואותו גודל (למקרה שקריאת הקובץ לטביעת אצבע נכשלה)
-  const byFileKey = new Map<string, number>()
-  mt.forEach((t: any, i) => { if (t.file && t.fp) byFileKey.set(Number(t.fp.split('-')[0]) + '|' + np(t.file), i) })
-  let byFile = 0
-  const rawById0 = new Map(raw.map((r) => [r.id, r]))
-  for (const t of tracks) {
-    if (rowOf[t.id] !== undefined) continue
-    const r = rawById0.get(t.id)!, hit = byFileKey.get(r.size + '|' + np(r.path.slice(r.path.lastIndexOf('/') + 1)))
-    if (hit !== undefined) { rowOf[t.id] = hit; byFile++ }
-  }
-  // שלב 2: שאר השירים לפי כותרת+אמן+משך (קובץ שהומר/קודד מחדש)
-  onStep('מתאים לפי שם...')
-  const byKey = new Map<string, number[]>()
-  mt.forEach((t, i) => { const k = normKey(t.title) + '|' + normKey(t.artist); (byKey.get(k) || byKey.set(k, []).get(k)!).push(i) })
-  let byName = 0, unmatched = 0
-  const rawById = new Map(raw.map((r) => [r.id, r]))
-  for (const t of tracks) {
-    if (rowOf[t.id] !== undefined) continue
-    const r = rawById.get(t.id)!
-    const rows = byKey.get(normKey(t.title) + '|' + normKey(r.artist || ''))
-    const hit = rows?.find((i) => Math.abs((mt[i].durationSec ?? 0) - (t.duration || 0)) <= 3)
-    if (hit !== undefined) { rowOf[t.id] = hit; byName++ } else unmatched++
-  }
+  // התאמה לכל השירים במכשיר (לא רק לתיקיות שבספרייה), בכמה שלבים: טביעת אצבע, נתיב, שם קובץ, שם שיר (ראו match.ts)
+  const fpFn = async (paths: string[]) => (await Native.fingerprints({ paths })).fp
+  const m = await matchImport(mt as ExportRow[], raw.map((r) => ({ id: r.id, path: r.path, size: r.size, title: r.title, artist: r.artist, durationSec: r.durationSec })), fpFn, onStep)
+  const rowOf = m.rowOf
+  const byFp = m.byFp, byFile = m.byPath + m.byFile, byName = m.byName
+  const unmatched = tracks.filter((t) => rowOf[t.id] === undefined).length
   // קבוצות סגנון שסומנו במחשב: מועתקות לאמנים בטלפון (בלי לדרוס סימון שנעשה כאן)
   for (const t of tracks) { const row = rowOf[t.id]; const g = row !== undefined ? mt[row].styleGroup : null; if (g && st.styles[t.artist_id] === undefined) st.styles[t.artist_id] = g }
   onStep('שומר...')
@@ -981,17 +953,6 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   } else await idbSet('live', null)
   if (man.weights) st.weights = { ...W, ...man.weights }
   st.stylesLocal = false
-  // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
-  const claimed = new Set(Object.values(rowOf))
-  const phoneSizes = new Set(raw.map((r) => r.size))
-  let missingOnPhone = 0, sameSizeOnPhone = 0
-  const sample: string[] = []
-  mt.forEach((t, i) => {
-    if (claimed.has(i)) return
-    const size = t.fp ? Number(t.fp.split('-')[0]) : -1
-    if (phoneSizes.has(size)) sameSizeOnPhone++; else missingOnPhone++
-    if (sample.length < 12) sample.push(`${t.title} · ${t.artist}${phoneSizes.has(size) ? ' (יש בטלפון קובץ באותו גודל)' : ''}`)
-  })
   st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf, clusterCos: man.clusterCos ?? null }
   // כללי הניתוח של המחשב: הטלפון מנתח בדיוק באותו אופן (סף אורך, מספר קטעים, ממוצע הסגנונות)
   st.pcAnalysis = { maxSeconds: Number(man.maxSeconds) || DEFAULT_MAX_SECONDS, patches: Number(man.patches) || DEFAULT_PATCHES, actsMean: Array.isArray(man.acts?.mean) && man.acts.mean.length === ACTS ? man.acts.mean : null }
@@ -1002,7 +963,7 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   await getIndex()
   let marks: Awaited<ReturnType<typeof applyMarks>> | null = null
   if (man.marks) { onStep('מסנכרן סימונים...'); try { marks = await applyMarks(man.marks) } catch { marks = null } }
-  return { marks, exported: man.count, byFp, byFile, byName, unmatched, total: tracks.length, notClaimed: man.count - claimed.size, missingOnPhone, sameSizeOnPhone, sample, phoneTotal: raw.length }
+  return { marks, exported: man.count, claimed: m.claimedRows, dupOnPc: m.dupOnPc, missingOnPhone: m.missingOnPhone, other: m.other, sample: m.sample, byFp, byPath: m.byPath, byFile: m.byFile, byName, unmatched, total: tracks.length, phoneTotal: raw.length, outsideLibrary: Object.keys(rowOf).filter((id) => !byId.has(Number(id))).length }
 }
 
 /* ---------------------------------- רדיו ---------------------------------- */

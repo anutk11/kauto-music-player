@@ -20,6 +20,15 @@ export function shouldApply(item: { on: boolean; ts: number }, local: { on: bool
 
 /** מפתח השוואה לשמות (כמו בייבוא הניתוח): בלי ניקוד, סימנים ורווחים כפולים */
 export const normName = (s: string) => (s || '').toLowerCase().replace(/[֑-ׇ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+/** ניקוי "Official Video", "Lyrics", מספרי רצועה וכו' משמות (משותף למחשב ולטלפון, כדי ששמות יושוו באותו אופן) */
+export function cleanName(s: string): string {
+  return (s || '')
+    .replace(/_+/g, ' ')
+    .replace(/[\(\[\{][^\)\]\}]*(official|lyrics?|video|audio|clip|visuali[sz]er|hd|hq|4k|remaster|מילים|קליפ|רשמי)[^\)\]\}]*[\)\]\}]/gi, '')
+    .replace(/^\s*\d{1,3}\s*[-_.)]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
 /** מפתח "אותו שיר" לפי שם ואמן (לזיהוי אותו שיר בקובץ אחר). ריק לשיר בלי שם אמיתי, כמו "Track 01" של אמן לא ידוע, כדי שלא יחסום שירים אחרים */
 export const songKey = (title: string | null | undefined, artist: string | null | undefined) => {
   const t = normName(title || ''), a = normName(artist || '')

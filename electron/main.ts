@@ -9,6 +9,7 @@ import { setupDB } from './db'
 import { createScanner } from './rec/scanner'
 import { fingerprintFile } from './rec/fingerprint'
 import { findDuplicateGroups } from './artistDupes'
+import { cleanName } from './rec/marks'
 
 // שגיאה לא-מטופלת בתהליך הראשי (למשל net.fetch שנתקל בכותרת HTTP עם עברית גולמית) לא תקפיץ חלון שגיאה שחוסם הכול,
 // כי החלון הזה עצר את כל כתיבת תוצאות הסריקה. במקום זה נרשמת שורה בקובץ errors.log בתיקיית הנתונים של האפליקציה.
@@ -79,16 +80,6 @@ async function serveMedia(request: Request): Promise<Response> {
 
 /* ------------------------------ כלי עזר לשמות ----------------------------- */
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-
-// ניקוי "Official Video", "Lyrics", מספרי רצועה וכו' משמות קבצים/תגיות
-function cleanName(s: string): string {
-  return (s || '')
-    .replace(/_+/g, ' ')
-    .replace(/[\(\[\{][^\)\]\}]*(official|lyrics?|video|audio|clip|visuali[sz]er|hd|hq|4k|remaster|מילים|קליפ|רשמי)[^\)\]\}]*[\)\]\}]/gi, '')
-    .replace(/^\s*\d{1,3}\s*[-_.)]\s*/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
 
 // מפתח השוואה: אותיות קטנות, בלי סימני פיסוק
 function normKey(s: string): string {

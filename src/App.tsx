@@ -502,13 +502,14 @@ export default function App() {
     try {
       const acts = list.find((f) => /acts\.bin$/i.test(f.name));
       const r = await K.importAnalysis(man, vec, setImportMsg, acts);
-      const matched = r.byFp + r.byFile + r.byName;
+      const notMatched = r.exported - r.claimed - r.dupOnPc;
       setImportMsg([
-        `הושלם: הותאמו ${r.exported - r.notClaimed} מתוך ${r.exported} השירים שנותחו במחשב.`,
-        `בטלפון נמצאו ${r.phoneTotal} שירים (${r.byFp} הותאמו לפי טביעת אצבע, ${r.byFile} לפי שם קובץ וגודל, ${r.byName} לפי שם שיר).`,
-        r.notClaimed > 0 ? `${r.notClaimed} שירים מהייצוא לא הותאמו: ${r.missingOnPhone} אין בטלפון (בספרייה שלו) קובץ באותו גודל, ${r.sameSizeOnPhone} יש קובץ באותו גודל אבל התוכן שונה.` : '',
-        r.notClaimed > 0 ? `דוגמאות:\n${(r.sample as string[]).join('\n')}` : '',
-        matched < r.total ? `${r.total - matched} שירים בטלפון בלי ניתוח (הם לא יופיעו בהמלצות).` : '',
+        `הושלם: הותאמו ${r.claimed} מתוך ${r.exported} השירים שנותחו במחשב${r.dupOnPc ? ` (ועוד ${r.dupOnPc} עותקים כפולים במחשב של שירים שהותאמו)` : ''}.`,
+        `איך: ${r.byFp} לפי טביעת אצבע, ${r.byPath} לפי נתיב בכרטיס, ${r.byFile} לפי שם קובץ, ${r.byName} לפי שם שיר.`,
+        r.outsideLibrary ? `${r.outsideLibrary} מהם בתיקיות שלא נבחרו לספרייה בטלפון (הניתוח שלהם ישמש כשתוסיף את התיקיות).` : '',
+        notMatched > 0 ? `${notMatched} לא הותאמו: ${r.missingOnPhone} לא נמצאים בטלפון (אנדרואיד לא מכיר את הקבצים, או שהם לא בכרטיס)${r.other ? `, ${r.other} יש בטלפון קובץ דומה שלא הותאם בוודאות` : ''}.` : '',
+        notMatched > 0 && r.sample?.length ? `דוגמאות:\n${(r.sample as string[]).join('\n')}` : '',
+        r.unmatched ? `${r.unmatched} שירים בספרייה בטלפון בלי ניתוח מהמחשב (אפשר לנתח אותם בטלפון).` : '',
         r.marks ? `סימונים מהמחשב (אהבתי / פחות אהוב): עודכנו ${r.marks.applied}${r.marks.styles ? `, ${r.marks.styles} קבוצות סגנון` : ''}.` : '',
       ].filter(Boolean).join('\n'));
     } catch (e: any) { setImportMsg('שגיאה: ' + (e?.message || e)); }
