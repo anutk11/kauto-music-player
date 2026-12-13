@@ -2118,7 +2118,7 @@ export default function App() {
                   </button>
                   <button onClick={() => uploadOneImage(selectedArtist)} title="בחר תמונה מהמחשב" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Upload size={26} /></button>
                   <button onClick={() => { setRenameValue(selectedArtist.name); setRenaming(true); }} title="שנה שם אמן" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Pencil size={26} /></button>
-                  <button onClick={() => exportM3U(viewTracks, selectedArtist.name)} title="ייצא כקובץ M3U" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Download size={26} /></button>
+                  {!isAndroid && <button onClick={() => exportM3U(viewTracks, selectedArtist.name)} title="ייצא כקובץ M3U" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Download size={26} /></button>}
                 </div>
 
                 <div className="px-6 pb-8">
@@ -2178,6 +2178,7 @@ export default function App() {
                     >
                       הוסף לתור
                     </button>
+                    {!isAndroid && (
                     <button
                       disabled={!mixSelected.length}
                       onClick={async () => exportM3U(shuffleArr(await api.getTracksByArtists(mixSelected)), plName || 'mix')}
@@ -2185,6 +2186,7 @@ export default function App() {
                     >
                       <Download size={16} /> ייצא M3U
                     </button>
+                    )}
                     {editingPlaylistId !== null && (
                       <button onClick={() => { const p = playlists.find((x) => x.id === editingPlaylistId); setEditingPlaylistId(null); setMixSelected([]); if (p) openPlaylist(p); else goTo('home'); }} className="px-4 py-3 text-[#b3b3b3] hover:text-white font-bold text-sm">ביטול</button>
                     )}
@@ -2224,7 +2226,7 @@ export default function App() {
                   <button onClick={() => playList(playlistTracks, 0, true)} title="ערבוב" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Shuffle size={28} /></button>
                   <button onClick={() => editPlaylist(selPl)} title="ערוך אמנים" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Users size={26} /></button>
                   <button onClick={() => { setPlRenameValue(selPl.name); setPlRenaming(true); }} title="שנה שם" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Pencil size={26} /></button>
-                  <button onClick={() => exportM3U(playlistTracks, selPl.name)} title="ייצא כקובץ M3U" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Download size={26} /></button>
+                  {!isAndroid && <button onClick={() => exportM3U(playlistTracks, selPl.name)} title="ייצא כקובץ M3U" className="text-[#b3b3b3] hover:text-white hover:scale-105 transition"><Download size={26} /></button>}
                   {plConfirmDel ? (
                     <span className="flex items-center gap-2">
                       <button onClick={() => deletePlaylist(selPl)} className="px-4 py-2 rounded-full bg-red-500 text-white font-bold text-sm">לחץ שוב למחיקה</button>
@@ -2400,7 +2402,7 @@ export default function App() {
               )}
             </div>
 
-            {queue.length > 0 && (
+            {queue.length > 0 && !isAndroid && (
               <div className="border-t border-white/10 p-3">
                 <button onClick={() => exportM3U(queue.map((q) => q.track), 'queue')} className="text-xs font-bold text-[#b3b3b3] hover:text-white flex items-center gap-1.5"><Download size={14} /> שמור את התור כקובץ M3U</button>
               </div>
