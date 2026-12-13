@@ -2311,7 +2311,7 @@ export default function App() {
 
         {/* ---------- פאנל תור ---------- */}
         {showQueue && (
-          <aside className="above-nav fixed md:static inset-y-2 inset-x-2 z-[45] md:inset-auto md:w-[340px] shrink-0 bg-[#121212] rounded-lg flex flex-col min-h-0">
+          <aside className="absolute md:static inset-y-0 inset-x-2 z-[45] md:inset-auto md:w-[340px] shrink-0 bg-[#121212] rounded-lg flex flex-col min-h-0">
             <div className="flex items-center justify-between px-4 pt-4 pb-2">
               <div className="flex gap-4 font-bold">
                 <button onClick={() => setQueueTab('queue')} className={`pb-1 border-b-2 ${queueTab === 'queue' ? 'text-white border-[#1ed760]' : 'text-[#b3b3b3] border-transparent hover:text-white'}`}>תור</button>
@@ -2331,14 +2331,14 @@ export default function App() {
                 ) : (
                   <>
                     <div className="px-2 pt-2 pb-1 text-sm font-bold text-[#b3b3b3]">מנגן כעת</div>
-                    <div onContextMenu={(e) => openMenuAt(e, curItem.track, curItem.uid)} className="flex items-center gap-3 p-2 rounded-md bg-white/5">
+                    <div onClick={() => { if (window.innerWidth < 768) setShowQueue(false); setShowNow(true); }} title="פתח את התצוגה הגדולה" onContextMenu={(e) => openMenuAt(e, curItem.track, curItem.uid)} className="flex items-center gap-3 p-2 rounded-md bg-white/5 cursor-pointer hover:bg-white/10">
                       <ArtistImg artist={curArtist} className="w-12 h-12 rounded shrink-0" />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[#1ed760] font-medium">{curItem.track.title}</div>
                         <div className="truncate text-xs text-[#b3b3b3]">{curArtist?.name || curItem.track.artist_name}</div>
                       </div>
                       {isPlaying && <Equalizer />}
-                      <button onClick={() => toggleLike(curItem.track)} title="אהבתי" className={`shrink-0 ${curLiked ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}><Heart size={16} fill={curLiked ? 'currentColor' : 'none'} /></button>
+                      <button onClick={(e) => { e.stopPropagation(); toggleLike(curItem.track); }} title="אהבתי" className={`shrink-0 ${curLiked ? 'text-[#1ed760]' : 'text-[#b3b3b3] hover:text-white'}`}><Heart size={16} fill={curLiked ? 'currentColor' : 'none'} /></button>
                       <button onClick={(e) => openMenuAt(e, curItem.track, curItem.uid)} title="עוד אפשרויות" className="shrink-0 text-[#b3b3b3] hover:text-white"><MoreVertical size={16} /></button>
                     </div>
 
