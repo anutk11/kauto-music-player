@@ -51,6 +51,13 @@ public class AnalysisService extends Service {
     static volatile boolean stopRequested = false;
     static volatile int done = 0, total = 0, failed = 0;
     static volatile String current = "", state = "idle", lastError = "";
+    /** הניתוח הידני מחכה שהניתוח האוטומטי (בטעינה) יסיים את השיר הנוכחי */
+    static volatile boolean waiting = false;
+    /** "עצור" בזמן ההמתנה */
+    static volatile boolean cancelWait = false;
+    /** הגנה עצמית: מאנדרואיד 15 שירות מסוג dataSync מוגבל ל-6 שעות ביממה. עוצרים לפני כן; לחיצה נוספת ממשיכה מאיפה שעצרנו */
+    static final long MAX_RUN_MS = (long) (5.5 * 60 * 60 * 1000);
+    static final long MAX_WAIT_MS = 15 * 60 * 1000L;
 
     static File modelFile(Context c) { return new File(c.getFilesDir(), "effnet.onnx"); }
     static File jobFile(Context c) { return new File(c.getFilesDir(), "analysis-job.json"); }
@@ -60,14 +67,48 @@ public class AnalysisService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && "stop".equals(intent.getAction())) { stopRequested = true; return START_NOT_STICKY; }
+        if (intent != null && "stop".equals(intent.getAction())) { stopRequested = true; cancelWait = true; return START_NOT_STICKY; }
+        // חובה לעבור לחזית מיד (אנדרואיד דורש תוך כמה שניות מ-startForegroundService)
         startInForeground("מתחיל ניתוח שירים…");
-        if (!running) {
-            running = true;
-            stopRequested = false;
-            new Thread(this::work, "kauto-analysis").start();
+        synchronized (LOCK) {
+            if (waiting || (running && !AutoAnalyzeWorker.active)) return START_NOT_STICKY; // כבר רץ, או כבר מחכה
+            waiting = true;
+            cancelWait = false;
         }
+        new Thread(this::claimAndWork, "kauto-analysis").start();
         return START_NOT_STICKY;
+    }
+
+    /**
+     * אם הניתוח האוטומטי רץ, מבקשים ממנו לעצור אחרי השיר הנוכחי ומחכים לו (עד 15 דקות), ורק אז מתחילים.
+     * בעבר השירות עבר לחזית אבל לא התחיל לעבוד כשהניתוח האוטומטי עוד רץ, וההתראה "מתחיל ניתוח" נשארה תקועה.
+     */
+    private void claimAndWork() {
+        boolean got = false;
+        long until = System.currentTimeMillis() + MAX_WAIT_MS;
+        try {
+            while (!cancelWait && System.currentTimeMillis() < until) {
+                synchronized (LOCK) {
+                    if (!running) { running = true; got = true; break; }
+                }
+                if (AutoAnalyzeWorker.active) stopRequested = true;
+                state = "waiting";
+                try { Thread.sleep(250); } catch (InterruptedException ignored) { }
+            }
+        } finally {
+            synchronized (LOCK) { waiting = false; }
+        }
+        if (got) {
+            stopRequested = false;
+            work();
+            return;
+        }
+        state = cancelWait ? "stopped" : "error";
+        if (!cancelWait) lastError = "הניתוח האוטומטי לא הסתיים בזמן. נסה שוב בעוד כמה דקות";
+        cancelWait = false;
+        MediaLibraryPlugin.emitAnalysis();
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE); else stopForeground(true);
+        stopSelf();
     }
 
     private Notification notif(String text) {
@@ -113,8 +154,10 @@ public class AnalysisService extends Service {
             OrtEnvironment env = OrtEnvironment.getEnvironment();
             session = openSession(env, modelFile(this), job.optInt("threads", 2));
             AudioCore.Mel mel = new AudioCore.Mel();
-            long lastUi = 0;
+            long lastUi = 0, began = System.currentTimeMillis();
+            boolean timeUp = false;
             for (int i = 0; i < list.length() && !stopRequested; i++) {
+                if (System.currentTimeMillis() - began > MAX_RUN_MS) { timeUp = true; break; }
                 JSONObject t = list.getJSONObject(i);
                 current = t.optString("title", "");
                 JSONObject r = analyzeOne(env, session, mel, t, maxSeconds, patches);
@@ -128,7 +171,8 @@ public class AnalysisService extends Service {
                     MediaLibraryPlugin.emitAnalysis();
                 }
             }
-            state = stopRequested ? "stopped" : "done";
+            state = stopRequested || timeUp ? "stopped" : "done";
+            if (timeUp) lastError = "הניתוח נעצר אחרי 5.5 שעות (מגבלה של אנדרואיד). לחץ שוב כדי להמשיך מאיפה שעצר";
         } catch (Throwable e) {
             state = "error";
             lastError = String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString());

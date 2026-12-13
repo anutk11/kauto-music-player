@@ -22,8 +22,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getTracksByArtists: (artistIds: number[]) => ipcRenderer.invoke('get-tracks-by-artists', artistIds),
   getAllTracks: () => ipcRenderer.invoke('get-all-tracks'),
   search: (query: string) => ipcRenderer.invoke('search', query),
-  getRadioTracks: (artistIds: number[], excludeIds: number[], limit?: number) =>
-    ipcRenderer.invoke('get-radio-tracks', artistIds, excludeIds, limit),
+  getRadioTracks: (artistIds: number[], excludeIds: number[], limit?: number, opts?: { analyzedOnly?: boolean; lastArtistId?: number | null }) =>
+    ipcRenderer.invoke('get-radio-tracks', artistIds, excludeIds, limit, opts),
 
   findDuplicateArtists: (mode?: 'normal' | 'separated') => ipcRenderer.invoke('find-duplicate-artists', mode),
   markArtistsDifferent: (pairs: [number, number][]) => ipcRenderer.invoke('mark-artists-different', pairs),

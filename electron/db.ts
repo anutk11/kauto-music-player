@@ -149,6 +149,16 @@ export function setupDB() {
       act_dev REAL NOT NULL,
       ts INTEGER NOT NULL
     );
+    -- שיר שנמחק מהספרייה: גם הלייק, "פחות אהוב", האשכול, הדילוגים וההצעות שלו נמחקים (אחרת נשארות שורות יתומות שמשפיעות על הלמידה)
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_prefs AFTER DELETE ON tracks
+      BEGIN
+        DELETE FROM rec_likes WHERE track_id = OLD.id;
+        DELETE FROM rec_dislikes WHERE kind = 'track' AND id = OLD.id;
+        DELETE FROM track_cluster WHERE track_id = OLD.id;
+        DELETE FROM rec_skips WHERE track_id = OLD.id;
+        DELETE FROM rec_picks WHERE track_id = OLD.id;
+        DELETE FROM rec_feedback WHERE track_id = OLD.id;
+      END;
     CREATE TABLE IF NOT EXISTS rec_settings (
       key TEXT PRIMARY KEY,
       value TEXT

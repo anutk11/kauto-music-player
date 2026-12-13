@@ -621,6 +621,19 @@ export default function App() {
     window.addEventListener('kauto-artists', on);
     return () => window.removeEventListener('kauto-artists', on);
   }, []);
+  // בטלפון: שמירת הנתונים נכשלה (למשל אין מקום). מציגים אזהרה, לכל היותר פעם בדקה
+  const showToastRef = useRef(showToast); showToastRef.current = showToast;
+  useEffect(() => {
+    if (!isAndroid) return;
+    let last = 0;
+    const on = (e: any) => {
+      if (Date.now() - last < 60000) return;
+      last = Date.now();
+      showToastRef.current(`שמירת הנתונים בטלפון נכשלה${e?.detail ? ` (${e.detail})` : ''}. ייתכן שאין מספיק מקום פנוי`);
+    };
+    window.addEventListener('kauto-save-error', on);
+    return () => window.removeEventListener('kauto-save-error', on);
+  }, []);
   const refreshDuplicates = async () => setDupGroups(await api.findDuplicateArtists('normal'));
   // "שהפרדתי": אמנים דומים שסימנתי בעבר כשונים, כדי למזג אותם בכמות אם התחרטתי
   const [dupMode, setDupMode] = useState<'normal' | 'separated'>('normal');
@@ -1300,8 +1313,9 @@ export default function App() {
           artwork: imgOf(curArtist) ? [{ src: mediaUrl(imgOf(curArtist)!), sizes: '512x512' }] : [],
         })
       : null;
-    ms.setActionHandler('play', () => togglePlayRef.current());
-    ms.setActionHandler('pause', () => togglePlayRef.current());
+    // נגן/השהה מפורשים (לא החלפה): מקש "נגן" כשכבר מתנגן לא יעצור את השיר
+    ms.setActionHandler('play', () => { const a = audioRef.current; if (a && a.paused && a.src) a.play().catch(() => undefined); });
+    ms.setActionHandler('pause', () => { const a = audioRef.current; if (a && !a.paused) a.pause(); });
     ms.setActionHandler('nexttrack', () => goNextRef.current(true));
     ms.setActionHandler('previoustrack', () => goPrevRef.current());
   }, [curItem?.uid, curArtist?.image_path, showImg]);
@@ -1348,7 +1362,17 @@ export default function App() {
     goNext();
   };
 
+  // שגיאות ברצף (למשל כונן שנותק): אחרי כמה שירים שלא נוגנו עוצרים, במקום לדלג בלי סוף על כל התור
+  const audioErrRun = useRef(0);
+  const MAX_AUDIO_ERRORS = 5;
   const handleAudioError = () => {
+    audioErrRun.current++;
+    if (audioErrRun.current >= MAX_AUDIO_ERRORS) {
+      audioErrRun.current = 0;
+      setIsPlaying(false);
+      showToast(`${MAX_AUDIO_ERRORS} שירים ברצף לא נוגנו, הנגינה נעצרה. ייתכן שהכונן או התיקייה לא זמינים`);
+      return;
+    }
     showToast('לא ניתן לנגן את הקובץ הזה');
     const uid = curUidRef.current;
     setTimeout(() => { if (curUidRef.current === uid) goNextRef.current(); }, 1200);
@@ -1445,7 +1469,7 @@ export default function App() {
       <audio
         ref={audioRef} onEnded={handleEnded} onError={handleAudioError}
         onLoadedMetadata={(e) => { if (isFinite(e.currentTarget.duration)) setDuration(e.currentTarget.duration); }}
-        onPlay={() => setIsPlaying(true)} onPause={() => setIsPlaying(false)}
+        onPlay={() => setIsPlaying(true)} onPause={() => setIsPlaying(false)} onPlaying={() => { audioErrRun.current = 0; }}
       />
 
       {/* ---------- שורת עליונה ---------- */}
@@ -2312,7 +2336,8 @@ export default function App() {
                     <div className="text-xs text-[#b3b3b3] mt-1 truncate">{phoneInfo.done}/{phoneInfo.total}{phoneInfo.current ? ` · ${phoneInfo.current}` : ''} · {phoneInfo.state === 'auto' ? 'ניתוח אוטומטי בזמן טעינה' : 'ממשיך גם כשהמסך כבוי'}</div>
                   </div>
                 )}
-                {phoneInfo.state === 'error' && phoneInfo.error && <div className="text-xs text-[#f3727f] mb-2">{phoneInfo.error}</div>}
+                {!phoneInfo.running && phoneInfo.state === 'waiting' && <div className="text-xs text-[#b3b3b3] mb-2">ממתין שהניתוח האוטומטי יסיים את השיר הנוכחי…</div>}
+                {(phoneInfo.state === 'error' || phoneInfo.state === 'stopped') && phoneInfo.error && <div className={`text-xs mb-2 ${phoneInfo.state === 'error' ? 'text-[#f3727f]' : 'text-[#b3b3b3]'}`}>{phoneInfo.error}</div>}
                 {!phoneInfo.model ? (
                   <>
                     <div className="text-xs text-[#b3b3b3] mb-2">צריך פעם אחת את קובץ המודל effnet.onnx, אותו קובץ שבמחשב (בתיקיית models של התוכנה). העתק אותו לטלפון ובחר אותו כאן</div>

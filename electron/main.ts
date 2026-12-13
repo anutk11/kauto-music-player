@@ -317,6 +317,8 @@ app.whenReady().then(() => {
 
   // מנוע ההמלצות (מעבדה): סריקה ברקע בתהליך נפרד
   const scanner = createScanner(db, (ch, data) => win?.webContents.send(ch, data))
+  // אינדקס התיקיות לחיפוש (ראו search-library). מתאפס בכל שינוי בספרייה, כולל קבצים שהוזזו (אותו מספר שירים, נתיבים אחרים)
+  let dirIdx: { key: string; dirs: Map<string, number> } | null = null
   setTimeout(() => scanner.warm(), 4000) // בניית אינדקס התור החכם ברקע, אחרי שהחלון עלה
   ipcMain.handle('rec-summary', () => scanner.summary())
   ipcMain.handle('rec-set-auto-scan', (_e, on: boolean) => scanner.setAutoScan(!!on))
@@ -528,6 +530,7 @@ app.whenReady().then(() => {
         while (next < files.length) await scanOneFile(files[next++])
       }),
     )
+    dirIdx = null
     return { added: files.length, total: all.length, relinked }
   }
   ipcMain.handle('scan-folder', async (event, folderPath: string) => { const r = await scanFolderImpl(event, folderPath); scanner.maybeAutoScan(r.added); return r })
@@ -626,10 +629,13 @@ app.whenReady().then(() => {
       db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(o.id)
       db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(o.id, o.id)
       db.prepare('DELETE FROM artists WHERE id = ?').run(o.id)
+      scanner.forgetArtist(o.id)
     }
     for (const a of db.prepare('SELECT id, image_path FROM artists WHERE image_path IS NOT NULL').all() as any[]) {
       try { await fs.access(a.image_path) } catch { db.prepare('UPDATE artists SET image_path = NULL, image_source = NULL, image_checked = 0 WHERE id = ?').run(a.id) }
     }
+    dirIdx = null
+    scanner.artistsChanged() // תגיות שהשתנו יכולות להעביר שירים בין אמנים
     scanner.maybeAutoScan(stats.added)
     return stats
   })
@@ -713,15 +719,16 @@ app.whenReady().then(() => {
   ipcMain.handle('get-all-tracks', () => db.prepare(`${TRACK_SELECT} ORDER BY RANDOM() LIMIT 3000`).all())
 
   ipcMain.handle('search', (_e, query: string) => {
-    const q = `%${(query || '').trim()}%`
-    if (q === '%%') return { artists: [], tracks: [] }
+    const raw = (query || '').trim()
+    if (!raw) return { artists: [], tracks: [] }
+    const q = `%${likeEsc(raw)}%`
     const artists = db
       .prepare(
         `SELECT a.*, (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = a.id) AS track_count
-         FROM artists a WHERE a.name LIKE ? ORDER BY a.name COLLATE NOCASE LIMIT 60`,
+         FROM artists a WHERE a.name LIKE ? ESCAPE '!' ORDER BY a.name COLLATE NOCASE LIMIT 60`,
       )
       .all(q)
-    const tracks = db.prepare(`${TRACK_SELECT} WHERE t.title LIKE ? OR a.name LIKE ? OR t.album LIKE ? LIMIT 300`).all(q, q, q)
+    const tracks = db.prepare(`${TRACK_SELECT} WHERE t.title LIKE ? ESCAPE '!' OR a.name LIKE ? ESCAPE '!' OR t.album LIKE ? ESCAPE '!' LIMIT 300`).all(q, q, q)
     return { artists, tracks }
   })
 
@@ -767,12 +774,14 @@ app.whenReady().then(() => {
   ipcMain.handle('merge-artists', (_e, targetId: number, sourceIds: number[], newName?: string) => {
     const tx = db.transaction(() => {
       const target = db.prepare('SELECT * FROM artists WHERE id = ?').get(targetId)
+      if (!target) throw new Error('האמן שנבחר כיעד לא נמצא')
       for (const sid of sourceIds.filter((s) => s !== targetId)) {
         const src = db.prepare('SELECT * FROM artists WHERE id = ?').get(sid)
         if (!src) continue
         db.prepare('UPDATE tracks SET artist_id = ? WHERE artist_id = ?').run(targetId, sid)
         db.prepare('UPDATE OR IGNORE playlist_artists SET artist_id = ? WHERE artist_id = ?').run(targetId, sid)
         db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(sid)
+        scanner.mergeArtistPrefs(targetId, sid) // "פחות אהוב" וקבוצת הסגנון עוברים ליעד
         if (!target.image_path && src.image_path) {
           db.prepare('UPDATE artists SET image_path = ?, image_source = ? WHERE id = ?').run(src.image_path, src.image_source, targetId)
           target.image_path = src.image_path
@@ -783,6 +792,7 @@ app.whenReady().then(() => {
       if (newName && newName.trim()) db.prepare('UPDATE artists SET name = ? WHERE id = ?').run(newName.trim(), targetId)
     })
     tx()
+    scanner.artistsChanged()
     return true
   })
 
@@ -795,7 +805,6 @@ app.whenReady().then(() => {
 
   /* ------------------- חיפוש בתיקיות ובשירים (סרגל הצד) ------------------- */
   // אינדקס כל התיקיות (כולל תתי-תיקיות בכל עומק) עם מספר השירים בכל אחת. נבנה מחדש רק כשהספרייה משתנה.
-  let dirIdx: { key: string; dirs: Map<string, number> } | null = null
   const getDirIndex = () => {
     const k = db.prepare('SELECT COUNT(*) AS c, MAX(id) AS m FROM tracks').get()
     const key = `${k.c}|${k.m}`
@@ -876,8 +885,11 @@ app.whenReady().then(() => {
     for (const o of orphans) {
       await removeOldImage(o.image_path)
       db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(o.id)
+      db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(o.id, o.id)
       db.prepare('DELETE FROM artists WHERE id = ?').run(o.id)
+      scanner.forgetArtist(o.id)
     }
+    dirIdx = null
     return true
   })
 
@@ -960,9 +972,12 @@ app.whenReady().then(() => {
       const oldArtist = db.prepare('SELECT image_path FROM artists WHERE id = ?').get(old) as any
       db.prepare('UPDATE OR IGNORE playlist_artists SET artist_id = ? WHERE artist_id = ?').run(target, old)
       db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(old)
+      db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(old, old)
       db.prepare('DELETE FROM artists WHERE id = ?').run(old)
+      scanner.forgetArtist(old)
       void removeOldImage(oldArtist?.image_path ?? null)
     }
+    scanner.artistsChanged()
     return { artistId: target }
   })
 

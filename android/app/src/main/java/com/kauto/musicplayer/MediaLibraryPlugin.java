@@ -52,7 +52,9 @@ import java.util.concurrent.TimeUnit;
     permissions = {
         @Permission(alias = "audio", strings = { Manifest.permission.READ_MEDIA_AUDIO }),
         @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE }),
-        @Permission(alias = "images", strings = { Manifest.permission.READ_MEDIA_IMAGES })
+        @Permission(alias = "images", strings = { Manifest.permission.READ_MEDIA_IMAGES }),
+        // אנדרואיד 9 ומטה: כתיבה לתיקיית ההורדות (ייצוא הסימונים) דורשת הרשאה
+        @Permission(alias = "write", strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE })
     }
 )
 public class MediaLibraryPlugin extends Plugin {
@@ -106,20 +108,13 @@ public class MediaLibraryPlugin extends Plugin {
             job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
             job.put("threads", call.getInt("threads", 2));
             try (OutputStream o = new FileOutputStream(AnalysisService.jobFile(getContext()))) { o.write(job.toString().getBytes(StandardCharsets.UTF_8)); }
+            // אם הניתוח האוטומטי (בטעינה) רץ, השירות עצמו מבקש ממנו לעצור אחרי השיר הנוכחי ומחכה לו לפני שהוא מתחיל
+            if (AutoAnalyzeWorker.active) AnalysisService.stopRequested = true;
             final android.content.Context ctx = getContext();
-            Runnable go = () -> {
-                AnalysisService.state = "starting";
-                Intent i = new Intent(ctx, AnalysisService.class);
-                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
-                call.resolve(analysisState(ctx));
-            };
-            if (!AutoAnalyzeWorker.active) { go.run(); return; }
-            // הניתוח האוטומטי (בטעינה) רץ: עוצרים אותו אחרי השיר הנוכחי ואז מתחילים את הניתוח הרגיל
-            AnalysisService.stopRequested = true;
-            new Thread(() -> {
-                for (int k = 0; k < 600 && AnalysisService.running; k++) { try { Thread.sleep(100); } catch (InterruptedException ignored) { } }
-                if (getActivity() != null) getActivity().runOnUiThread(go); else go.run();
-            }).start();
+            AnalysisService.state = "starting";
+            Intent i = new Intent(ctx, AnalysisService.class);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+            call.resolve(analysisState(ctx));
         } catch (Exception e) {
             call.reject("startAnalysis failed: " + e.getMessage());
         }
@@ -342,6 +337,20 @@ public class MediaLibraryPlugin extends Plugin {
     /* ------------------- שמירת קובץ טקסט בתיקיית ההורדות (סנכרון סימונים למחשב) ------------------- */
     @PluginMethod
     public void saveDownload(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 29 && getPermissionState("write") != PermissionState.GRANTED) {
+            requestPermissionForAlias("write", call, "saveDownloadPerm");
+            return;
+        }
+        doSaveDownload(call);
+    }
+
+    @PermissionCallback
+    private void saveDownloadPerm(PluginCall call) {
+        if (getPermissionState("write") != PermissionState.GRANTED) { call.reject("צריך הרשאה לשמירת קבצים כדי לייצא לתיקיית ההורדות"); return; }
+        doSaveDownload(call);
+    }
+
+    private void doSaveDownload(PluginCall call) {
         String name = call.getString("name", "kauto.json");
         String text = call.getString("text", "");
         try {

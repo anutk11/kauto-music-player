@@ -144,13 +144,24 @@ export interface RadioCandidate { idx: number; artistId: number | null; score: n
  * @param rand        מחולל אקראי (להזרקה בבדיקות)
  * @returns אינדקסי השירים שנבחרו, לפי הסדר (יכול להיות פחות מ-count אם נגמרו מועמדים כשירים)
  */
-export function buildRadio(space: SimSpace, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array): number[] {
+/** האם שתי שורות הן עותקים של אותו שיר. dupCache (אופציונלי) שומר תוצאות בין הרצות של אותה בנייה */
+function isDupPair(space: SimSpace, a: number, b: number, dupCache?: Map<number, boolean>): boolean {
+  const key = a < b ? a * space.n + b : b * space.n + a
+  let v = dupCache?.get(key)
+  if (v === undefined) { v = space.same(a, b) >= DUP; dupCache?.set(key, v) }
+  return v
+}
+
+export function buildRadio(space: SimSpace, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array, dupCache?: Map<number, boolean>): number[] {
   const picked: number[] = []
   // קבוצת הסגנון של המקור: הרוב בין שירי המקור שיש להם קבוצה
   let seedGroup = -1
   if (groupOf) { const cnt = new Map<number, number>(); for (const i of seedIdx) { const g = groupOf[i]; if (g >= 0) cnt.set(g, (cnt.get(g) || 0) + 1) } let m = 0; for (const [g, c] of cnt) if (c > m) { m = c; seedGroup = g } }
   const pool = cands.filter((c) => c.score >= opts.minScore && !(seedGroup >= 0 && groupOf![c.idx] >= 0 && groupOf![c.idx] !== seedGroup))
   const taken = new Set<number>(seedIdx)
+  // רשימת "נלקחו" לפי הסדר, ולכל מועמד כמה מהם כבר נבדקו מולו: בכל סבב בודקים רק את מה שנוסף מאז (בלי לחשב שוב את אותם זוגות)
+  const takenList = [...taken]
+  const checked = new Map<number, number>()
   const win: (number | null)[] = history.slice(-opts.windowSize)
 
   while (picked.length < count && pool.length) {
@@ -167,8 +178,9 @@ export function buildRadio(space: SimSpace, seedIdx: number[], cands: RadioCandi
       if (taken.has(c.idx)) continue
       if (c.artistId != null && (c.artistId === last || (perArtist.get(c.artistId) || 0) >= opts.maxPerArtist)) continue
       let dup = false
-      for (const t of taken) if (space.pair(c.idx, t) >= DUP) { dup = true; break }
-      if (dup) { taken.add(c.idx); continue } // עותק של שיר שכבר נבחר: לא יחזור בכלל
+      for (let j = checked.get(c.idx) ?? 0; j < takenList.length; j++) if (isDupPair(space, c.idx, takenList[j], dupCache)) { dup = true; break }
+      if (dup) { taken.add(c.idx); takenList.push(c.idx); continue } // עותק של שיר שכבר נבחר: לא יחזור בכלל
+      checked.set(c.idx, takenList.length)
       scored.push({ c, s: (1 - opts.recentWeight) * c.score + opts.recentWeight * space.score(rc, c.idx) })
     }
     if (!scored.length) break
@@ -179,7 +191,7 @@ export function buildRadio(space: SimSpace, seedIdx: number[], cands: RadioCandi
     let r = rand() * w.reduce((a, b) => a + b, 0), k = 0
     while (k < w.length - 1 && (r -= w[k]) > 0) k++
     const pick = top[k].c
-    picked.push(pick.idx); taken.add(pick.idx)
+    picked.push(pick.idx); taken.add(pick.idx); takenList.push(pick.idx)
     win.push(pick.artistId); if (win.length > opts.windowSize) win.shift()
   }
   return picked
@@ -198,15 +210,16 @@ export type RadioMode = 'normal' | 'relaxed' | 'nearest'
 export function buildRadioAdaptive(space: SimSpace, seedIdx: number[], cands: RadioCandidate[], history: (number | null)[], count: number, opts: RadioOpts, rand: () => number = Math.random, groupOf?: Int16Array, relax: { steps: number[]; floor: number } = { steps: RELAX_STEPS, floor: RELAX_FLOOR }): { picked: number[]; minUsed: number; mode: RadioMode } {
   const need = Math.min(count, 10)
   let best: number[] = [], used = opts.minScore
+  const dupCache = new Map<number, boolean>() // זוגות שכבר נבדקו, משותפים לכל שלבי הורדת הסף
   for (const d of relax.steps) {
     const min = Math.max(relax.floor, opts.minScore - d)
     if (d > 0 && min >= used) break // הגענו לרצפה
-    const r = buildRadio(space, seedIdx, cands, history, count, { ...opts, minScore: min }, rand, groupOf)
+    const r = buildRadio(space, seedIdx, cands, history, count, { ...opts, minScore: min }, rand, groupOf, dupCache)
     if (r.length > best.length) { best = r; used = min }
     if (best.length >= need) break
   }
   if (best.length < need) {
-    const r = buildRadio(space, seedIdx, cands, history, count, { ...opts, minScore: -Infinity }, rand, groupOf)
+    const r = buildRadio(space, seedIdx, cands, history, count, { ...opts, minScore: -Infinity }, rand, groupOf, dupCache)
     if (r.length > best.length) return { picked: r, minUsed: -Infinity, mode: 'nearest' }
   }
   return { picked: best, minUsed: used, mode: used < opts.minScore ? 'relaxed' : 'normal' }

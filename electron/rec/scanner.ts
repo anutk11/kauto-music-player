@@ -147,7 +147,10 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     return loadIndex()
   }
   /** חימום אחרי פתיחת התוכנה: בונה את האינדקס ואת מרחב הדמיון ברקע, כדי שהלחיצה הראשונה על התור החכם תהיה מהירה */
-  const warm = () => { if (!index && !rebuilding) void rebuildAsync().catch(() => {}) }
+  const warm = () => {
+    try { refreshMixFlags() } catch { /* לא קריטי */ }
+    if (!index && !rebuilding) void rebuildAsync().catch(() => {})
+  }
   /** מרחב הדמיון של התור החכם וההתאמות: וקטור משולב עם הסגנונות לפי המשקל שנבחר (0 = הווקטור לבד), בלי לבנות עותק בזיכרון */
   /** מרחב הדמיון: במצב יחסי הווקטור ממורכז (ממוצע הספרייה מופחת) והכיול מחושב מחדש. stats = דמיון של זוג אקראי, לספים יחסיים */
   function simCtx() {
@@ -612,6 +615,36 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     return getStyles()
   }
   const styleOfArtist = (artistId: number) => (db.prepare('SELECT grp FROM artist_style WHERE artist_id = ?').get(artistId) as any)?.grp ?? null
+  /** שירים עברו בין אמנים (מיזוג, העברת שיר, ריענון): קבוצות הסגנון לפי אמן מחושבות מחדש בפעם הבאה */
+  const artistsChanged = () => { groupCache = null }
+  /** מיזוג אמנים: "פחות אהוב" וקבוצת הסגנון של האמן שמתמזג עוברים ליעד (אם ליעד אין משלו). נקרא בתוך הטרנזקציה של המיזוג */
+  function mergeArtistPrefs(targetId: number, sourceId: number) {
+    if (targetId === sourceId) return
+    if (isDisliked('artist', sourceId) && !isDisliked('artist', targetId)) setMark('da', targetId, true)
+    const sg = styleOfArtist(sourceId)
+    if (sg && !styleOfArtist(targetId)) db.prepare('INSERT INTO artist_style (artist_id, grp) VALUES (?, ?)').run(targetId, sg)
+    forgetArtist(sourceId)
+  }
+  /** אמן שנמחק: מוחקים את ההעדפות שלו כדי שלא יישארו שורות יתומות */
+  function forgetArtist(artistId: number) {
+    db.prepare("DELETE FROM rec_dislikes WHERE kind = 'artist' AND id = ?").run(artistId)
+    db.prepare("DELETE FROM rec_mark_state WHERE kind = 'da' AND id = ?").run(artistId)
+    db.prepare('DELETE FROM artist_style WHERE artist_id = ?').run(artistId)
+    groupCache = null
+  }
+  /** סימון "מחרוזת/מיקס" (יוצא מהתור החכם) לפי הכללים הנוכחיים: מתעדכן לכל השירים שכבר נותחו, אם הכלל השתנה */
+  function refreshMixFlags() {
+    const upd = db.prepare('UPDATE track_analysis SET exclude_radio = ? WHERE track_id = ?')
+    let changed = 0
+    db.transaction(() => {
+      for (const r of db.prepare('SELECT a.track_id, a.exclude_radio, t.title FROM track_analysis a JOIN tracks t ON t.id = a.track_id').all() as any[]) {
+        const x = looksLikeMix(r.title || '') ? 1 : 0
+        if (x !== (r.exclude_radio ? 1 : 0)) { upd.run(x, r.track_id); changed++ }
+      }
+    })()
+    if (changed) invalidateIndex()
+    return changed
+  }
   /** קבוצה לכל שיר באינדקס: מסומנים לפי האמן, והשאר לפי הקרבה למרכזי הקבוצות */
   function groupsFor(ix: { ids: number[]; vecs: Float32Array }) {
     const cnt = (db.prepare('SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS m FROM artist_style').get() as any)
@@ -991,7 +1024,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   }
 
   return {
-    start, scanOne, smoke, summary, radio, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    start, scanOne, smoke, summary, radio, artistsChanged, mergeArtistPrefs, forgetArtist, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

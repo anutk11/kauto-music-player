@@ -83,6 +83,9 @@ export interface SimSpace {
   score(q: SimQuery, i: number): number
   /** דמיון בין שתי שורות = dot(שורה משולבת i, שורה משולבת j) */
   pair(i: number, j: number): number
+  /** דמיון הווקטור הגולמי בלבד (לא ממורכז, בלי סגנונות), לזיהוי עותקים של אותו שיר (>= DUP).
+   *  לא pair: לשיר בלי סגנונות pair של עותק זהה יוצא 1-w·k ולא 1, והעותק לא היה מזוהה */
+  same(i: number, j: number): number
 }
 /** ממוצע הווקטורים בספרייה (למרכוז) */
 export function meanVector(vecs: Float32Array, dims: number, n: number): Float32Array {
@@ -145,6 +148,11 @@ export function createSimSpace(vecs: Float32Array, dims: number, ac: Float32Arra
       let sa = 0; const pi = i * A, pj = j * A
       for (let d = 0; d < A; d++) sa += ac![pi + d] * ac![pj + d]
       return a2 * se + b2 * sa + c2
+    },
+    same(i, j) {
+      let s = 0; const oi = i * dims, oj = j * dims
+      for (let d = 0; d < dims; d++) s += vecs[oi + d] * vecs[oj + d]
+      return s
     },
   }
 }

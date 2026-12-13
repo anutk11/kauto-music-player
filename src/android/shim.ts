@@ -12,6 +12,7 @@ import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDec
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
+import { attach, detach, keysOf, isTrackMarkTs, type IdData, type KeyedData } from './keyed'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
 interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
@@ -82,8 +83,77 @@ const defaults = (): State => ({
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
+
+/*
+ * שמירה: הגדרות קטנות ב-localStorage, והנתונים הגדולים (כל מה שקשור לשירים, תמונות אמנים, שירים שדולגו בניתוח) ב-IndexedDB.
+ * הנתונים של השירים נשמרים לפי "גודל|נתיב" ולא לפי המספר ב-MediaStore (ראו keyed.ts).
+ * legacyIds: נתונים מגרסה קודמת (הכול ב-localStorage לפי מספר), עד הסריקה הראשונה שממירה אותם.
+ * pendingKeyed: נתונים שנטענו מ-IndexedDB ועוד לא הותאמו לספרייה (לפני הסריקה הראשונה).
+ * כשהשמירה נכשלת (למשל אין מקום) נשלח אירוע kauto-save-error, והממשק מציג אזהרה.
+ */
+const BIG = 'state-big'
+let legacyIds = false
+let pendingKeyed: KeyedData | null = null
+let orphans: KeyedData | null = null            // נתונים של שירים שלא נמצאו בספרייה כרגע (למשל כרטיס זיכרון שהוצא)
+let fpByKey: Record<string, string> = {}         // טביעת אצבע לשירים מסומנים, לזיהוי קובץ שהוזז
+const idData = (): IdData => ({
+  likes: st.likes || [], disT: st.disT, liveMarks: st.liveMarks || {}, skips: st.skips || {}, picks: st.picks || {}, fb: st.fb || {},
+  trackArtist: st.trackArtist, rowOf: st.vec?.rowOf || {}, markTs: Object.fromEntries(Object.entries(st.markTs || {}).filter(([k]) => isTrackMarkTs(k))),
+})
+const applyIdData = (d: IdData) => {
+  st.likes = d.likes; st.disT = d.disT; st.liveMarks = d.liveMarks; st.skips = d.skips; st.picks = d.picks; st.fb = d.fb; st.trackArtist = d.trackArtist
+  if (st.vec) st.vec.rowOf = d.rowOf
+  st.markTs = { ...Object.fromEntries(Object.entries(st.markTs || {}).filter(([k]) => !isTrackMarkTs(k))), ...d.markTs }
+}
+const keyOfIdIn = (list: RawTrack[]) => { const m = new Map(list.map((r) => [r.id, localKey(r)])); return (id: number) => m.get(id) }
+const currentKeyed = (list: RawTrack[]) => detach(idData(), keyOfIdIn(list), orphans, { ...(orphans?.fps || {}), ...fpByKey })
+/** החלק הקטן (ל-localStorage): בלי נתוני השירים ובלי הרשימות הגדולות */
+const smallState = () => {
+  const { likes, disT, liveMarks, skips, picks, fb, trackArtist, artImg, localSkip, localErr, ...rest } = st
+  void likes; void disT; void liveMarks; void skips; void picks; void fb; void trackArtist; void artImg; void localSkip; void localErr
+  return { ...rest, disT: [], trackArtist: {}, vec: st.vec ? { ...st.vec, rowOf: {} } : null, markTs: Object.fromEntries(Object.entries(st.markTs || {}).filter(([k]) => !isTrackMarkTs(k))) }
+}
+const saveError = (e: any) => window.dispatchEvent(new CustomEvent('kauto-save-error', { detail: String(e?.name || e?.message || e || '') }))
 let saveT: number | undefined
-const save = () => { window.clearTimeout(saveT); saveT = window.setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(st)) } catch { /* ignore */ } }, 300) }
+let persisting: Promise<void> = Promise.resolve()
+const save = () => { window.clearTimeout(saveT); saveT = window.setTimeout(() => { persisting = persisting.then(persist) }, 400) }
+async function persist() {
+  try {
+    if (legacyIds) { localStorage.setItem(KEY, JSON.stringify(st)); return } // עוד לא הומר: נשמר כמו בגרסה הקודמת
+    const keyed = pendingKeyed ?? currentKeyed(raw)
+    // קודם IndexedDB, ורק אם הצליח - localStorage (שלא יימחקו הנתונים מהישן לפני שנשמרו בחדש)
+    await idbSet(BIG, { v: 2, keyed, artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {} })
+    localStorage.setItem(KEY, JSON.stringify(smallState()))
+    scheduleFps()
+  } catch (e) { saveError(e) }
+}
+/** בפתיחה: הנתונים הגדולים מ-IndexedDB (אם כבר הומרו), אחרת מצב "ישן" עד הסריקה הראשונה */
+async function loadBig() {
+  let big: any = null
+  try { big = await idbGet(BIG) } catch { big = null }
+  if (big?.v === 2 && big.keyed) {
+    pendingKeyed = big.keyed
+    st.artImg = big.artImg || {}; st.localSkip = big.localSkip || {}; st.localErr = big.localErr || {}
+    applyIdData({ likes: [], disT: [], liveMarks: {}, skips: {}, picks: {}, fb: {}, trackArtist: {}, rowOf: {}, markTs: {} })
+  } else legacyIds = true
+}
+/** טביעות אצבע לשירים מסומנים שעוד אין להם (ברקע), כדי שיזוהו גם אם הקובץ יוזז */
+let fpT: number | undefined
+const scheduleFps = () => { window.clearTimeout(fpT); fpT = window.setTimeout(() => { void fillFps().catch(() => {}) }, 5000) }
+async function fillFps() {
+  if (pendingKeyed || legacyIds || !Native.fingerprints) return
+  const keyOf = keyOfIdIn(raw), pathById = new Map(raw.map((r) => [r.id, r.path]))
+  const ids = new Set<number>([...(st.likes || []), ...st.disT, ...Object.keys(st.liveMarks || {}).map(Number), ...Object.keys(st.trackArtist).map(Number)])
+  const need: { key: string; path: string }[] = []
+  for (const id of ids) { const k = keyOf(id), p = pathById.get(id); if (k && p && !fpByKey[k]) need.push({ key: k, path: p }) }
+  if (!need.length) return
+  for (let i = 0; i < need.length; i += 100) {
+    const part = need.slice(i, i + 100)
+    const { fp } = await Native.fingerprints({ paths: part.map((x) => x.path) })
+    for (const x of part) if (fp[x.path]) fpByKey[x.key] = fp[x.path]
+  }
+  save()
+}
 
 const normKey = (s: string) => (s || '').normalize('NFKC').toLowerCase().replace(/[֑-ׇ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 const collator = new Intl.Collator('he', { numeric: true, sensitivity: 'base' })
@@ -133,16 +203,38 @@ function rebuild() {
   artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: imgPathOf(id), image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
   dirIdx = null
   // פלייליסטים שהצביעו על אמן שמוזג: מעבירים ליעד
-  const live = new Set(counts.keys())
-  for (const p of st.playlists) p.artist_ids = [...new Set(p.artist_ids.map((a) => { const k = keyOfId.get(a); const t = k ? st.artistIds[resolve(k)] : a; return t ?? a }))].filter((a) => live.has(a) || true)
+  for (const p of st.playlists) p.artist_ids = [...new Set(p.artist_ids.map((a) => { const k = keyOfId.get(a); const t = k ? st.artistIds[resolve(k)] : a; return t ?? a }))]
   save()
 }
 
-async function scanDevice() {
+/** סריקת המכשיר. לפני החלפת הספרייה הנתונים מומרים למפתחות (לפי הספרייה הקודמת), ואחריה בחזרה למספרים (לפי החדשה),
+ *  כך ששיר שהמספר שלו ב-MediaStore השתנה שומר על הלייקים, הסימונים וההתאמה לניתוח מהמחשב. סריקות לא רצות במקביל */
+let scanChain: Promise<unknown> = Promise.resolve()
+function scanDevice(): Promise<boolean> {
+  const p = scanChain.then(doScanDevice, doScanDevice)
+  scanChain = p.catch(() => false)
+  return p
+}
+async function doScanDevice(): Promise<boolean> {
   const perm = await Native.ensurePermission()
   if (!perm.granted) return false
-  raw = (await Native.scan()).tracks
+  const fresh = (await Native.scan()).tracks
+  // נתונים מגרסה קודמת (לפי מספר): המספרים שלהם שייכים לספרייה הנוכחית, לכן מומרים לפי הסריקה החדשה
+  const keyed = pendingKeyed ?? currentKeyed(legacyIds ? fresh : raw)
+  const fps = async (paths: string[]) => {
+    const out: Record<string, string> = {}
+    for (let i = 0; i < paths.length; i += 100) Object.assign(out, (await Native.fingerprints({ paths: paths.slice(i, i + 100) })).fp)
+    return out
+  }
+  const r = await attach(keyed, fresh.map((t) => ({ id: t.id, key: localKey(t), size: t.size, path: t.path })), fps)
+  raw = fresh
+  applyIdData(r.data)
+  orphans = keysOf(r.orphans).size || Object.keys(r.orphans.fps).length ? r.orphans : null
+  fpByKey = r.fps
+  pendingKeyed = null; legacyIds = false
   rebuild()
+  invalidateIndex(true) // מספרי השירים יכלו להשתנות: האינדקס של התור החכם נבנה מחדש
+  save()
   loadArtistImages().catch(() => {})
   return true
 }
@@ -1002,7 +1094,13 @@ const api: Record<string, any> = {
   findDuplicateArtists: async () => [], markArtistsDifferent: async () => true,
   mergeArtists: async (targetId: number, sourceIds: number[], newName?: string) => {
     const tk = keyOfId.get(targetId); if (!tk) return false
-    for (const s of sourceIds.filter((x) => x !== targetId)) { const sk = keyOfId.get(s); if (sk && sk !== tk) st.merge[sk] = tk }
+    for (const s of sourceIds.filter((x) => x !== targetId)) {
+      const sk = keyOfId.get(s); if (sk && sk !== tk) st.merge[sk] = tk
+      // "פחות אהוב" וקבוצת הסגנון של האמן שמתמזג עוברים ליעד (אם ליעד אין משלו)
+      if (st.disA.includes(s)) { if (!st.disA.includes(targetId)) setMark('da', targetId, true); st.disA = st.disA.filter((x) => x !== s); delete st.markTs?.['da:' + s] }
+      if (st.styles[s] !== undefined) { if (st.styles[targetId] === undefined) st.styles[targetId] = st.styles[s]; delete st.styles[s]; st.stylesLocal = true }
+    }
+    groupCache = null
     if (newName && newName.trim()) st.names[tk] = newName.trim()
     rebuild(); return true
   },
@@ -1064,7 +1162,7 @@ const api: Record<string, any> = {
   recImportMarksFile: async (f: File) => applyMarks(JSON.parse(await f.text())),
   recFeedbackSummary: async () => feedbackSummary(),
   recSetActAuto: async (on: boolean) => { st.actAuto = !!on; save(); return feedbackSummary() },
-  recResetFeedback: async () => { st.fb = {}; st.picks = {}; save(); return feedbackSummary() },
+  recResetFeedback: async () => { st.fb = {}; st.picks = {}; if (orphans) { orphans.fb = {}; orphans.picks = {} } save(); return feedbackSummary() },
   recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const k: MarkKind = kind === 'track' ? 'dt' : 'da', on = !markOn(k, id); setMark(k, id, on); save(); return on },
   recRadio: radio,
   recGetStyles: async () => stylesList(),
@@ -1091,6 +1189,7 @@ const api: Record<string, any> = {
 
 export async function installAndroidApi() {
   loadState()
+  await loadBig()
   ;(window as any).electronAPI = api
   ;(window as any).__kauto = {
     isAndroid: true,
