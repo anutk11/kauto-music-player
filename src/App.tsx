@@ -12,7 +12,7 @@ import {
 interface Artist { id: number; name: string; image_path: string | null; image_source?: string | null; mbid?: string | null; track_count?: number; }
 interface Track { id: number; title: string; artist_id: number; artist_name?: string; album: string; file_path: string; duration: number; replay_gain?: number | null; }
 interface QItem { uid: number; track: Track; }
-interface DupGroup { artists: { id: number; name: string; track_count: number }[]; }
+interface DupGroup { artists: { id: number; name: string; track_count: number }[]; kind?: 'similar' | 'translit' | 'duet'; alts?: { id: number; name: string; track_count: number }[] }
 interface Playlist { id: number; name: string; artist_ids: number[]; track_count: number; }
 interface FolderEntry { name: string; path: string; track_count: number; }
 interface FolderListing { path: string | null; root: string | null; sep: string; folders: FolderEntry[]; tracks: Track[]; total_tracks: number; }
@@ -93,7 +93,7 @@ const greeting = () => {
 };
 
 /** מצב הניתוח של שיר, במילים (לתפריט השיר) */
-function analysisLabel(a?: { status: string; where?: string; mix?: boolean } | null) {
+function analysisLabel(a?: { status: string; where?: string; mix?: boolean; tags?: string[] } | null) {
   if (!a) return <span className="text-[#7f7f7f]">בודק ניתוח…</span>;
   const where = a.where === 'phone' ? 'בטלפון' : a.where === 'pc' && isAndroid ? 'במחשב' : '';
   const base: Record<string, [string, string]> = {
@@ -101,7 +101,11 @@ function analysisLabel(a?: { status: string; where?: string; mix?: boolean } | n
     error: ['לא נותח: שגיאה בקריאת הקובץ', 'text-[#f3727f]'], old: ['נותח בגרסה קודמת, צריך ניתוח מחדש', 'text-[#ffa42b]'], none: ['עוד לא נותח', 'text-[#b3b3b3]'],
   };
   const [txt, cls] = base[a.status] ?? base.none;
-  return <span className={cls}>{txt}{a.mix ? <span className="text-[#b3b3b3]"> · לא נכנס לתור החכם (מחרוזת/מיקס)</span> : null}</span>;
+  return (
+    <span className={cls}>{txt}{a.mix ? <span className="text-[#b3b3b3]"> · לא נכנס לתור החכם (מחרוזת/מיקס)</span> : null}
+      {a.tags?.length ? <span className="block text-[#b3b3b3]">{a.tags.join(' · ')}</span> : null}
+    </span>
+  );
 }
 
 const loadSetting = <T,>(key: string, def: T): T => {
@@ -362,21 +366,41 @@ function TrackRow({ index, track, artist, isCurrent, isPlaying, onPlay, onMenu, 
 function DupGroupCard({ group, onMerge, onSkip, separated }: {
   group: DupGroup; onMerge: (keepId: number, sourceIds: number[], name: string, uncheckedIds: number[]) => void; onSkip: () => void; separated: boolean;
 }) {
+  // שיר משותף: אפשר לבחור לאיזה מהזמרים לצרף (ברירת מחדל: הראשון בשם שקיים בספרייה)
+  const [anchor, setAnchor] = useState(group.artists[0]);
+  const list = [anchor, ...group.artists.slice(1)];
   const [keepId, setKeepId] = useState(group.artists[0].id);
   const [checked, setChecked] = useState<number[]>(group.artists.map((a) => a.id));
   const [name, setName] = useState(group.artists[0].name);
+  const switchAnchor = (a: { id: number; name: string; track_count: number }) => {
+    setChecked((c) => [a.id, ...c.filter((x) => x !== anchor.id)]);
+    if (keepId === anchor.id) { setKeepId(a.id); setName(a.name); }
+    setAnchor(a);
+  };
+  const alts = group.kind === 'duet' ? [group.artists[0], ...(group.alts || [])].filter((a) => a.id !== anchor.id) : [];
 
   const toggle = (id: number) => setChecked((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
   const pick = (id: number) => {
     setKeepId(id);
-    setName(group.artists.find((a) => a.id === id)!.name);
+    setName(list.find((a) => a.id === id)!.name);
     setChecked((c) => (c.includes(id) ? c : [...c, id]));
   };
 
   return (
     <div className="bg-[#181818] rounded-lg p-5 flex flex-col gap-4">
+      {group.kind && group.kind !== 'similar' && (
+        <div className="text-xs text-[#b3b3b3] -mb-1">
+          {group.kind === 'duet' ? `שירים משותפים של כמה זמרים (עד 3): השירים יצורפו ל"${anchor.name}".` : 'אותו שם בעברית ובאנגלית.'}
+        </div>
+      )}
+      {alts.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[#b3b3b3]">לצרף לזמר אחר:</span>
+          {alts.map((a) => <button key={a.id} onClick={() => switchAnchor(a)} className="px-2.5 py-1 rounded-full bg-[#2a2a2a] hover:bg-[#333]">{a.name}</button>)}
+        </div>
+      )}
       <div className="flex flex-col gap-2">
-        {group.artists.map((a) => (
+        {list.map((a) => (
           <div key={a.id} className="flex items-center gap-3 text-sm">
             <input type="checkbox" checked={checked.includes(a.id)} onChange={() => toggle(a.id)} className="accent-[#1ed760] w-4 h-4" />
             <button onClick={() => pick(a.id)} title="השאר את השם הזה" className={`w-4 h-4 rounded-full border-2 ${keepId === a.id ? 'border-[#1ed760] bg-[#1ed760]' : 'border-[#7f7f7f]'}`} />
@@ -392,7 +416,7 @@ function DupGroupCard({ group, onMerge, onSkip, separated }: {
       <div className="flex gap-3">
         <button
           disabled={checked.filter((c) => c !== keepId).length === 0}
-          onClick={() => onMerge(keepId, checked, name, group.artists.map((a) => a.id).filter((id) => !checked.includes(id)))}
+          onClick={() => onMerge(keepId, checked, name, list.map((a) => a.id).filter((id) => !checked.includes(id)))}
           className="bg-[#1ed760] text-black font-bold px-5 py-2 rounded-full text-sm hover:scale-105 transition disabled:opacity-40 disabled:hover:scale-100"
         >
           מזג לאמן אחד
@@ -587,6 +611,9 @@ export default function App() {
   const [smartOpen, setSmartOpen] = useState(false);
   const [smartOpts, setSmartOpts] = useState<{ minScore: number; maxPerArtist: number; windowSize: number; clusterPenalty: number; actWeight: number; simMode?: "relative" | "legacy"; minZ?: number; tasteWeight?: number; skipPenalty?: number; harmonyWeight?: number; liveFilter?: boolean; liveThr?: number } | null>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recGetRadioOpts().then(setSmartOpts).catch(() => {}); }, [smartOpen]);
+  // סינון לפי קול (רק כשיש סיווג קול)
+  const [voiceF, setVoiceF] = useState<{ available: boolean; on: boolean } | null>(null);
+  useEffect(() => { if (smartOpen) (api as any).recVoiceFilter?.().then(setVoiceF).catch(() => {}); }, [smartOpen]);
   const [smartStats, setSmartStats] = useState<any>(null);
   useEffect(() => { if (smartOpen) (window as any).electronAPI.recRadioStats?.().then(setSmartStats).catch(() => {}); }, [smartOpen, smartOpts?.simMode, smartOpts?.minZ, smartOpts?.actWeight]);
   const saveSmart = async (patch: any) => { setSmartOpts((o) => (o ? { ...o, ...patch } : o)); setSmartOpts(await (window as any).electronAPI.recSetRadioOpts(patch)); };
@@ -842,6 +869,8 @@ export default function App() {
     setDupGroups((prev) => prev.filter(dropGroup));
     setSepGroups((prev) => (prev ? prev.filter(dropGroup) : prev));
     loadPlaylists();
+    // אמן יכול להופיע בכמה הצעות (למשל שם באנגלית וגם שיר משותף): מחשבים מחדש אחרי כל מיזוג
+    window.setTimeout(() => { void refreshDuplicates(); }, 300);
     showToast('האמנים אוחדו');
   };
 
@@ -1934,6 +1963,12 @@ export default function App() {
             <div className="text-sm text-[#b3b3b3] mb-5">חל על "רדיו מהשיר" ועל ההמשך האוטומטי כשהתור נגמר</div>
             {!smartOpts ? <Loader2 className="animate-spin mx-auto" /> : (
               <div className="space-y-5 text-sm">
+                {voiceF?.available && (
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input type="checkbox" checked={voiceF.on} onChange={async (e) => setVoiceF(await (api as any).recSetVoiceMaleOnly(e.target.checked))} className="accent-[#1ed760] w-4 h-4 mt-0.5 shrink-0" />
+                    <span><span className="font-bold">רק שירים בקול גברי</span><span className="block text-xs text-[#b3b3b3]">לפי סיווג הקול: שירים שזוהו כשירה בקול אישה לא ייכנסו לתור החכם ולתחנות. זיהוי אוטומטי, לא מושלם</span></span>
+                  </label>
+                )}
                 <div>
                   <div className="mb-1">שיטת התאמה</div>
                   <div className="flex gap-1">
@@ -2557,7 +2592,7 @@ export default function App() {
               </div>
               <p className="text-[#b3b3b3] mb-6">
                 {dupMode === 'normal'
-                  ? 'אלה אמנים עם שמות דומים (שגיאות כתיב או שם חלקי). סמן את מי למזג, בחר את השם שיישאר, ולחץ "מזג".'
+                  ? 'אלה אמנים שנראים כמו אותו אמן: שגיאת כתיב, שם חלקי, תואר (הרב, החזן), אותו שם בעברית ובאנגלית, או שירים משותפים של 2-3 זמרים שאפשר לצרף לאחד מהם. סמן את מי למזג, בחר את השם שיישאר, ולחץ "מזג".'
                   : 'אלה אמנים דומים שסימנת בעבר כשונים. אם התחרטת, אפשר למזג אותם כאן בבת אחת.'}
               </p>
               {(() => {
@@ -2578,7 +2613,10 @@ export default function App() {
                         key={dupMode + g.artists.map((a) => a.id).join('-')} group={g} separated={dupMode === 'separated'} onMerge={handleMerge}
                         onSkip={() => {
                           // במצב "חדשים": זוכרים שהם שונים (כל הזוגות בקבוצה). במצב "שהפרדתי": רק מסתירים
-                          if (dupMode === 'normal') api.markArtistsDifferent(g.artists.flatMap((x, i) => g.artists.slice(i + 1).map((y) => [x.id, y.id] as [number, number])));
+                          // שיר משותף: רק בין הזמר לשמות המשותפים (לא בין שני שמות משותפים)
+                          if (dupMode === 'normal') api.markArtistsDifferent(g.kind === 'duet'
+                            ? [g.artists[0], ...(g.alts || [])].flatMap((x) => g.artists.slice(1).map((y) => [x.id, y.id] as [number, number]))
+                            : g.artists.flatMap((x, i) => g.artists.slice(i + 1).map((y) => [x.id, y.id] as [number, number])));
                           clear(g);
                         }}
                       />

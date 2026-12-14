@@ -115,6 +115,13 @@ export function setupDB() {
       version INTEGER NOT NULL,
       feats BLOB
     );
+    CREATE TABLE IF NOT EXISTS track_tags (  -- סיווגים נוספים (מצב רוח, קול וכו'): JSON {ראש: [הסתברויות]}; sig = אילו ראשים היו בזמן הניתוח
+      track_id INTEGER PRIMARY KEY,
+      sig TEXT NOT NULL,
+      data TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_tags AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_tags WHERE track_id = OLD.id; END;
     CREATE TABLE IF NOT EXISTS play_stats (  -- השמעות: כמה פעמים (30 שניות או חצי שיר), עד הסוף, דילוגים מהירים, ומתי לאחרונה
       track_id INTEGER PRIMARY KEY,
       plays INTEGER NOT NULL DEFAULT 0,

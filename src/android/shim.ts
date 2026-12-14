@@ -10,6 +10,8 @@ import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, t
 import { shouldApply, refIndex, fpSize, songKey, cleanName, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
 import { fuzzyFilter, prepCache, queryVariants, matchScore } from '../../electron/rec/fuzzy'
 import { findDuplicates } from '../../electron/rec/dupes'
+import { findDuplicateArtists } from '../../electron/artistDupes'
+import { describeTags, moodStations } from '../../electron/rec/heads'
 import { FLOW_DIMS, flowOf, orderByFlow, rhythmize, type Flow } from '../../electron/rec/flow'
 import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
@@ -79,6 +81,8 @@ interface State {
   liveMarks?: Record<number, boolean>       // סימון ידני: true = הופעה, false = לא הופעה (גובר על הזיהוי האוטומטי)
   vec: null | { count: number; dtype: 'f16' | 'f32'; importedAt: number; byFp: number; byName: number; unmatched: number; algo: string; rowOf: Record<number, number>; clusterCos: number[][] | null }
   weights?: { sameArtist: number; dislikeTrack: number; dislikeArtist: number }  // קנסות הניקוד, מיובאים מהמחשב
+  voiceMaleOnly?: boolean                    // התור החכם: בלי שירים בקול אישה (לפי סיווג הקול מהמחשב)
+  notSame?: string[]                         // זוגות אמנים שסומנו "שונים" בזיהוי האמנים: "מפתח1|מפתח2" (ממוין)
   stylesLocal?: boolean                      // סומנה קבוצת סגנון בטלפון אחרי הייבוא: מחשבים קבוצות כאן במקום להשתמש בקבוצות של המחשב
   // למידה ממשוב, כמו במחשב (rec_picks / rec_feedback): v/a = כמה הווקטור וכמה הסגנונות דחפו את השיר מעל המועמד הטיפוסי
   picks?: Record<number, { v: number; a: number; ts: number }>
@@ -196,7 +200,7 @@ const io: BackupIO = {
   read: (name, offset, length) => Native.backupRead({ name, offset, length }),
 }
 const hasBackup = () => typeof (Native as any).backupRead === 'function'
-const PC_KEYS = ['vectors', 'acts', 'harmony', 'live', 'flow']
+const PC_KEYS = ['vectors', 'acts', 'harmony', 'live', 'flow', 'tags']
 const ARCHIVE = 'analysis-archive.jsonl'
 let restoredMsg = ''
 const exists = async (name: string) => { try { return (await Native.backupRead({ name, offset: 0, length: 0 })).exists } catch { return false } }
@@ -277,6 +281,15 @@ async function backupState() {
   } catch (e) { saveError(e) }
 }
 
+/** שירים בקול אישה לפי סיווג הקול מהמחשב (לסינון מהתור החכם, אם בחרת) */
+function femaleIds(ix: Index): Set<number> {
+  const out = new Set<number>(), g = ix.tagClasses.gender, v = ix.tagClasses.voice_instrumental
+  const fi = g ? g.indexOf('female') : -1, vi = v ? v.indexOf('voice') : -1
+  if (fi < 0) return out
+  for (const [id, t] of ix.tags) if (t.gender && t.gender[fi] >= 0.6 && (vi < 0 || !t.voice_instrumental || t.voice_instrumental[vi] >= 0.5)) out.add(id)
+  return out
+}
+
 /* ----------------------------- השמעות ודף הבית ----------------------------- */
 function recordPlay(trackId: number, secs: number, frac: number) {
   const r = raw.find((x) => x.id === trackId); if (!r || !(secs >= 0)) return false
@@ -306,7 +319,11 @@ async function homeData() {
     const ok = tracks.filter((t) => set.has(t.artist_id) && ix?.rowOfId.has(t.id) && !ix.excl[ix.rowOfId.get(t.id)!])
     return ok.length >= 5 ? { name, count: ok.length, artists: aids.length, seeds: shuffled(ok).slice(0, 5) } : null
   }).filter(Boolean).sort((a: any, b: any) => b.count - a.count).slice(0, 12)
-  return { recent, most, forgotten, stations }
+  // תחנות לפי מצב רוח (סיווגים מהמחשב)
+  const fem = ix && st.voiceMaleOnly ? femaleIds(ix) : null
+  const moods = ix ? moodStations(ix.tags, ix.tagClasses, (id) => byId.has(id) && ix.rowOfId.has(id) && !ix.excl[ix.rowOfId.get(id)!] && !(fem && fem.has(id)))
+    .map((m) => ({ name: m.name, count: m.count, artists: 0, mood: true, seeds: m.ids.map((id) => byId.get(id)!).filter(Boolean) })) : []
+  return { recent, most, forgotten, stations: [...moods, ...stations] }
 }
 
 /* ----------------------------- סנכרון דרך כרטיס הזיכרון ----------------------------- */
@@ -568,6 +585,7 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
   liveP: Float32Array | null       // הסתברות הופעה (מהמחשב, או מהמודל של המחשב/הטלפון); null = עוד לא חושב
   liveF: Float32Array; hasLF: Uint8Array // מאפייני השמע (לשירים שנותחו בטלפון)
   flow: Float32Array; hasFlow: Uint8Array // זרימה: התחלה/סוף, דעיכה, קצב ועוצמה
+  tags: Map<number, Record<string, number[]>>; tagClasses: Record<string, string[]> // סיווגים נוספים (מהמחשב)
 }
 
 /* ----------------------------- ניתוח בטלפון: אחסון ----------------------------- */
@@ -714,6 +732,8 @@ async function buildIndex(): Promise<Index | null> {
   const frec = rec ? await idbGet('flow').catch(() => null) : null
   const fsrc: Float32Array | null = frec?.buf ? new Float32Array(frec.buf) : null
   const flow = new Float32Array(n * FLOW_DIMS), hasFlow = new Uint8Array(n)
+  const trec = rec ? await idbGet('tags').catch(() => null) : null
+  const tags = new Map<number, Record<string, number[]>>()
   let anyAct = !!arec
   pcRows.forEach((row, i) => {
     const o = i * DIMS, s0 = row * DIMS
@@ -724,6 +744,7 @@ async function buildIndex(): Promise<Index | null> {
     if (grp) grp[i] = rec.grp[row]
     if (hsrc && hrec.has[row]) { harm.set(hsrc.subarray(row * HARM, (row + 1) * HARM), i * HARM); hasHarm[i] = 1 }
     if (lsrc) liveP[i] = lsrc[row] ?? 0
+    if (trec?.rows?.[row]) tags.set(ids[i], trec.rows[row])
     if (fsrc && fsrc[row * FLOW_DIMS + 1] > 0) { flow.set(fsrc.subarray(row * FLOW_DIMS, (row + 1) * FLOW_DIMS), i * FLOW_DIMS); hasFlow[i] = 1 }
   })
   // גושי הטלפון: טוענים אחד אחד ומעתיקים
@@ -769,7 +790,7 @@ async function buildIndex(): Promise<Index | null> {
   let ready = !!lsrc || !loc.length
   if (pcModel && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = liveProb(pcModel, vecs, i * DIMS, liveF, i * LIVE_DIMS, !!hasLF[i]); ready = true }
   else if (lrec?.heuristic && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = hasLF[i] ? heuristicLive(liveF, i * LIVE_DIMS) : 0; ready = true }
-  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF, flow, hasFlow }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF, flow, hasFlow, tags, tagClasses: trec?.classes || {} }
 }
 
 /* ----------------------------- הופעות ----------------------------- */
@@ -981,7 +1002,7 @@ async function liveOfTrack(trackId: number) {
 async function analysisOf(trackId: number) {
   const r = raw.find((x) => x.id === trackId); if (!r) return { status: 'none', mix: false }
   const t = byId.get(trackId), mix = looksLikeMix(t?.title || '')
-  if (st.vec?.rowOf?.[trackId] !== undefined) return { status: 'done', where: 'pc', mix }
+  if (st.vec?.rowOf?.[trackId] !== undefined) { const ix = index, tg = ix?.tags.get(trackId); return { status: 'done', where: 'pc', mix, tags: tg && ix ? describeTags(tg, ix.tagClasses) : [] } }
   const lm = await ensureLocal(), key = localKey(r)
   if (lm.has(key)) return { status: 'done', where: 'phone', mix }
   const sk = st.localSkip?.[key]
@@ -1145,6 +1166,9 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   }
   st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
   // פרופילים הרמוניים של המחשב (בתוך manifest, חצי דיוק): נשמרים כ-f32 לפי סדר השורות
+  // סיווגים נוספים (מצב רוח, קול) מהמחשב, לפי שורות הייבוא
+  if (man.tags?.rows) { await idbSet('tags', { classes: man.tags.classes || {}, rows: man.tags.rows }); if (typeof man.tags.maleOnly === 'boolean') st.voiceMaleOnly = man.tags.maleOnly }
+  else await idbSet('tags', null)
   if (man.flow?.b64 && man.flow.dims === FLOW_DIMS) await idbSet('flow', { buf: b64ToF32(man.flow.b64).slice().buffer })
   else await idbSet('flow', null)
   if (man.harmony?.b64 && man.harmony.dims === HARM) {
@@ -1274,7 +1298,8 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   const skip = new Set<number>([...excludeIds, ...historyIds])
   // הופעות: לא מציעים, אלא אם אחד משירי המקור האחרונים הוא הופעה
   const liveBlock = opts.liveFilter && !seedIdx.some((i) => liveAt(ix, i, opts.liveThr))
-  const scored = scoreBySession(space, sessIdx, anchors, ctx.stats, (i) => !!ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr)))
+  const fem = st.voiceMaleOnly ? femaleIds(ix) : null
+  const scored = scoreBySession(space, sessIdx, anchors, ctx.stats, (i) => !!ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr)) || (!!fem && fem.has(ix.ids[i])))
   scored.sort((a, b) => b.s - a.s)
   // אותו שיר בשם (קובץ אחר) או עותק זהה של משהו שכבר בתור / הושמע: לא יחזור
   const keyOfId = (id: number) => { const t = byId.get(id); return t ? songKey(t.title, t.artist_name) : '' }
@@ -1401,7 +1426,17 @@ const api: Record<string, any> = {
     return picked
   },
 
-  findDuplicateArtists: async () => [], markArtistsDifferent: async () => true,
+  // זיהוי אמנים כפולים (אותו מנוע כמו במחשב). ההפרדות נשמרות לפי מפתח האמן, כדי שיישארו גם אחרי סריקה מחדש
+  findDuplicateArtists: async (mode: 'normal' | 'separated' = 'normal') => {
+    const sep = new Set(st.notSame || [])
+    const pairKey = (a: number, b: number) => { const x = keyOfId.get(a) || String(a), y = keyOfId.get(b) || String(b); return x < y ? x + '|' + y : y + '|' + x }
+    return findDuplicateArtists(artists.filter((a) => a.name !== UNKNOWN).map((a) => ({ id: a.id, name: a.name, track_count: a.track_count })), { blocked: (a, b) => sep.has(pairKey(a, b)), mode })
+  },
+  markArtistsDifferent: async (pairs: [number, number][]) => {
+    const set = new Set(st.notSame || [])
+    for (const [a, b] of pairs) { if (a === b) continue; const x = keyOfId.get(a) || String(a), y = keyOfId.get(b) || String(b); set.add(x < y ? x + '|' + y : y + '|' + x) }
+    st.notSame = [...set].slice(-5000); save(); return true
+  },
   mergeArtists: async (targetId: number, sourceIds: number[], newName?: string) => {
     const tk = keyOfId.get(targetId); if (!tk) return false
     for (const s of sourceIds.filter((x) => x !== targetId)) {
@@ -1484,6 +1519,8 @@ const api: Record<string, any> = {
   },
   recordPlay: async (trackId: number, secs: number, frac: number) => recordPlay(trackId, secs, frac),
   homeData: async () => homeData(),
+  recVoiceFilter: async () => { const ix = await getIndex(); return { available: !!ix?.tagClasses.gender, on: !!st.voiceMaleOnly } },
+  recSetVoiceMaleOnly: async (on: boolean) => { st.voiceMaleOnly = !!on; save(); const ix = await getIndex(); return { available: !!ix?.tagClasses.gender, on: !!st.voiceMaleOnly } },
   findDuplicates: async () => {
     const ix = await getIndex(), sizeOf = new Map(raw.map((r) => [r.id, r.size]))
     const groups = findDuplicates(tracks.map((t) => ({ id: t.id, key: songKey(cleanName(t.title), t.artist_name), dur: t.duration || null, row: ix?.rowOfId.get(t.id) ?? -1 })), ix?.vecs ?? null, DIMS)

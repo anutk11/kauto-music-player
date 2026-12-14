@@ -10,7 +10,8 @@ import { setupDB } from './db'
 import { createScanner } from './rec/scanner'
 import { createCardSync } from './cardSync'
 import { fingerprintFile } from './rec/fingerprint'
-import { findDuplicateGroups } from './artistDupes'
+import { findDuplicateArtists } from './artistDupes'
+import { moodStations } from './rec/heads'
 import { cleanName } from './rec/marks'
 import { fuzzyFilter, prepCache, queryVariants, matchScore } from './rec/fuzzy'
 
@@ -422,7 +423,14 @@ app.whenReady().then(() => {
       const seeds = db.prepare(`${TRACK_SELECT} JOIN track_analysis an ON an.track_id = t.id AND an.status = 'done' AND an.exclude_radio = 0 WHERE t.artist_id IN (${ph}) ORDER BY RANDOM() LIMIT 5`).all(...ids)
       return { name: g.name, count: n, artists: ids.length, seeds }
     }).filter(Boolean).sort((a: any, b: any) => b.count - a.count).slice(0, 12)
-    return { recent, most, forgotten, stations }
+    // תחנות לפי מצב רוח (אם יש קבצי סיווג): שירים מנותחים שלא מחוץ לתור החכם (ובלי קול אישה, אם בחרת)
+    const okIds = new Set((db.prepare("SELECT track_id FROM track_analysis WHERE status = 'done' AND exclude_radio = 0").all() as any[]).map((r) => r.track_id))
+    const fem = (db.prepare("SELECT value FROM rec_settings WHERE key = 'voice_male_only'").get() as any)?.value === '1' ? scanner.femaleVoiceIds() : null
+    const moods = moodStations(scanner.allTags(), scanner.classesOf(), (id) => okIds.has(id) && !(fem && fem.has(id))).map((m) => ({
+      name: m.name, count: m.count, artists: 0, mood: true,
+      seeds: m.ids.map((id) => db.prepare(`${TRACK_SELECT} WHERE t.id = ?`).get(id)).filter(Boolean),
+    }))
+    return { recent, most, forgotten, stations: [...moods, ...stations] }
   })
   ipcMain.handle('rec-flow', (_e, ids: number[]) => scanner.getFlow(Array.isArray(ids) ? ids.map(Number) : []))
   ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number, opts?: { anchors?: number[] }) => {
@@ -441,6 +449,9 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-set-live', (_e, trackId: number, v: boolean | null) => scanner.setLive(trackId, v))
   ipcMain.handle('rec-live-summary', () => scanner.liveSummary())
   ipcMain.handle('rec-set-live-scan', (_e, on: boolean) => scanner.setLiveScan(!!on))
+  ipcMain.handle('rec-set-algo-upgrade', (_e, on: boolean) => scanner.setAlgoUpgrade(!!on))
+  ipcMain.handle('rec-voice-filter', () => scanner.voiceFilter())
+  ipcMain.handle('rec-set-voice-male-only', (_e, on: boolean) => scanner.setVoiceMaleOnly(!!on))
   ipcMain.handle('rec-skip', (_e, trackId: number) => scanner.recordSkip(trackId))
   ipcMain.handle('rec-export', async (_e, half: boolean) => {
     if (!win) return null
@@ -881,7 +892,7 @@ app.whenReady().then(() => {
       .all(UNKNOWN_ARTIST) as any[]
     const sep = new Set((db.prepare('SELECT a, b FROM artist_not_same').all() as { a: number; b: number }[]).map((r) => `${r.a}-${r.b}`))
     const blocked = (x: number, y: number) => sep.has(x < y ? `${x}-${y}` : `${y}-${x}`)
-    return findDuplicateGroups(rows, { blocked, mode }).map((g) => ({ artists: g }))
+    return findDuplicateArtists(rows, { blocked, mode })
   })
 
   // "אלה אמנים שונים": שומרים זוגות כדי שלא יוצעו שוב (וכדי שאפשר יהיה להציג אותם מחדש במצב "שהפרדתי")

@@ -274,7 +274,8 @@ public class AnalysisService extends Service {
                 if (fl != null) r.put("flow", b64(fl));
                 return p;
             }
-            int[] starts = AudioCore.patchStarts(AudioCore.frameCount(d.n), patches);
+            // בחירת קטעים חכמה (כמו במחשב, גרסה 2)
+            int[] starts = AudioCore.patchStartsSmart(d.samples, d.n, patches);
             if (starts.length == 0) { r.put("status", "skipped_short"); return p; }
             float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
             for (int i = 0; i < starts.length; i++) AudioCore.buildPatch(d.samples, d.n, starts[i], mel, melBuf, i * AudioCore.PATCH * AudioCore.BANDS);

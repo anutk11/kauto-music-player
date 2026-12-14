@@ -127,6 +127,42 @@ public final class AudioCore {
         return java.util.Arrays.copyOf(tmp, m);
     }
 
+    /** בחירת קטעים חכמה (גרסה 2), זהה ל-patchStartsSmart ב-core.ts */
+    public static int[] patchStartsSmart(float[] samples, int n, int count) {
+        int nFrames = frameCount(n), last = nFrames - PATCH;
+        if (last < 0) return new int[0];
+        int W = n / 800;
+        if (count <= 1 || W < 160) return patchStarts(nFrames, count);
+        double[] db = new double[W];
+        for (int w = 0; w < W; w++) { double e = 0; int o = w * 800; for (int i = 0; i < 800; i++) { double x = samples[o + i]; e += x * x; } db[w] = 10 * Math.log10(e / 800 + 1e-10); }
+        double[] sorted = db.clone(); java.util.Arrays.sort(sorted);
+        double ref = sorted[(int) Math.floor(0.95 * (W - 1))];
+        if (ref < -70) return patchStarts(nFrames, count);
+        double thr = Math.max(ref - 40, -70);
+        int a = 0; while (a < W && db[a] < thr) a++;
+        int b = W - 1; while (b > a && db[b] < thr) b--;
+        long aS = (long) a * 800, bS = (long) (b + 1) * 800;
+        long trim = Math.min((long) Math.floor(0.05 * (bS - aS)), 10L * SAMPLE_RATE);
+        int lo = (int) Math.floor((aS + trim) / (double) HOP), hi = Math.min(last, (int) Math.floor((bS - trim) / (double) HOP) - PATCH);
+        if (hi - lo < PATCH * 2) return patchStarts(nFrames, count);
+        int m = (int) Math.floor(count * 1.25 + 0.5);
+        final int[] cs = new int[m]; final double[] ce = new double[m];
+        for (int k = 0; k < m; k++) {
+            int st = lo + (int) Math.floor(((double) k * (hi - lo)) / (m - 1) + 0.5);
+            int w0 = (int) Math.floor(((double) st * HOP) / 800), w1 = Math.min(W - 1, (int) Math.floor(((double) (st + PATCH) * HOP) / 800));
+            double e = 0; for (int w = w0; w <= w1; w++) e += db[w];
+            cs[k] = st; ce[k] = e / (w1 - w0 + 1);
+        }
+        Integer[] ord = new Integer[m];
+        for (int k = 0; k < m; k++) ord[k] = k;
+        java.util.Arrays.sort(ord, (x, y) -> ce[x] != ce[y] ? Double.compare(ce[x], ce[y]) : Integer.compare(x, y));
+        boolean[] drop = new boolean[m];
+        for (int k = 0; k < m - count; k++) drop[ord[k]] = true;
+        int[] tmp = new int[m]; int c = 0;
+        for (int k = 0; k < m; k++) if (!drop[k] && (c == 0 || cs[k] != tmp[c - 1])) tmp[c++] = cs[k];
+        return java.util.Arrays.copyOf(tmp, c);
+    }
+
     /** קטע mel בודד [128*96] לתוך out, מהמיקום outOffset */
     public static void buildPatch(float[] samples, int n, int startFrame, Mel mel, float[] out, int outOffset) {
         float[] fbuf = new float[FRAME];

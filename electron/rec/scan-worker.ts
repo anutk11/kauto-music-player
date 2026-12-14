@@ -9,9 +9,11 @@ import os from 'node:os'
 import fs from 'node:fs'
 import {
   SAMPLE_RATE, BANDS, PATCH, EMB_DIMS, ACT_DIMS,
-  createMel, frameCount, patchStarts, buildPatch, finalizeEmbedding, harmonyProfile,
+  createMel, frameCount, patchStarts, patchStartsSmart, buildPatch, finalizeEmbedding, harmonyProfile,
 } from './core'
 import { liveFeatures } from './live'
+import { loadHead, headMean, headKey, type Head } from './heads'
+import path from 'node:path'
 
 const port = (process as any).parentPort as { on: (e: 'message', cb: (m: { data: any }) => void) => void; postMessage: (m: any) => void }
 const BATCH = 8
@@ -21,6 +23,8 @@ let ort: any
 let session: any
 let ffmpegPath = ''
 const mel = createMel()
+// ראשי סיווג (מצב רוח, קול וכו'), מתיקיית models/heads אם יש
+let heads: Head[] = []
 
 /** פענוח ל-PCM מונו 16kHz. limitSec: הגנה (-t) כדי שקובץ ענק/תגית שגויה לא יפוצצו זיכרון */
 function decode(file: string, limitSec: number, hintSec: number): Promise<Float32Array> {
@@ -53,6 +57,7 @@ function decode(file: string, limitSec: number, hintSec: number): Promise<Float3
 async function embed(batches: Float32Array[]) {
   const embSum = new Float64Array(EMB_DIMS), actSum = new Float64Array(ACT_DIMS)
   let count = 0
+  const all = heads.length ? new Float32Array(batches.length * EMB_DIMS) : null // וקטור לכל קטע, לסיווגים
   for (let o = 0; o < batches.length; o += BATCH) {
     const chunk = batches.slice(o, o + BATCH)
     const data = new Float32Array(chunk.length * PATCH * BANDS)
@@ -61,11 +66,14 @@ async function embed(batches: Float32Array[]) {
     const e = res.embeddings.data, a = res.activations.data
     for (let i = 0; i < chunk.length; i++) {
       for (let d = 0; d < EMB_DIMS; d++) embSum[d] += e[i * EMB_DIMS + d]
+      if (all) all.set(e.subarray ? e.subarray(i * EMB_DIMS, (i + 1) * EMB_DIMS) : Array.prototype.slice.call(e, i * EMB_DIMS, (i + 1) * EMB_DIMS), (count + i) * EMB_DIMS)
       for (let d = 0; d < ACT_DIMS; d++) actSum[d] += a[i * ACT_DIMS + d]
     }
     count += chunk.length
   }
-  return { vector: finalizeEmbedding(embSum, count), activations: Float32Array.from(actSum, (v) => v / count), count }
+  let tags: Record<string, number[]> | undefined
+  if (all && count) { tags = {}; for (const h of heads) { try { tags[h.name] = headMean(h, all.subarray(0, count * EMB_DIMS), count) } catch { /* ראש שנכשל: בלי */ } } }
+  return { vector: finalizeEmbedding(embSum, count), activations: Float32Array.from(actSum, (v) => v / count), count, tags }
 }
 
 async function handleJob(job: { trackId: number; filePath: string; limitSec: number; rejectLonger: boolean; hintSec: number; patches: number; extras?: { harmony: boolean; live: boolean; flow?: boolean } }) {
@@ -78,7 +86,7 @@ async function handleJob(job: { trackId: number; filePath: string; limitSec: num
     if (job.rejectLonger && seconds > job.limitSec) {
       return port.postMessage({ type: 'result', trackId: job.trackId, status: 'skipped_long', durationSec: seconds, decodeMs })
     }
-    const starts = patchStarts(frameCount(samples.length), job.patches)
+    const starts = patchStartsSmart(samples, job.patches) // גרסה 2: בחירת קטעים חכמה
     if (!starts.length) return port.postMessage({ type: 'result', trackId: job.trackId, status: 'skipped_short', durationSec: seconds, decodeMs })
     // פרופיל הרמוני מאותם קטעים (זול: בלי המודל). השלמה לשירים שכבר נותחו = רק זה
     // ומאפייני הופעה חיה (רעש קהל בקצוות וכו'). השלמה לשירים שכבר נותחו = רק מה שחסר, בלי המודל
@@ -92,10 +100,10 @@ async function handleJob(job: { trackId: number; filePath: string; limitSec: num
     const patches = starts.map((s) => buildPatch(samples, s, mel))
     const melMs = Date.now() - t1
     const t2 = Date.now()
-    const { vector, activations, count } = await embed(patches)
+    const { vector, activations, count, tags } = await embed(patches)
     port.postMessage({
       type: 'result', trackId: job.trackId, status: 'done', durationSec: seconds, patches: count,
-      vector, activations, harmony, live, flow, decodeMs, melMs, inferMs: Date.now() - t2,
+      vector, activations, harmony, live, flow, tags, decodeMs, melMs, inferMs: Date.now() - t2,
     })
   } catch (e: any) {
     port.postMessage({ type: 'result', trackId: job.trackId, status: 'error', error: String(e?.message || e).slice(0, 300) })
@@ -113,7 +121,20 @@ port.on('message', ({ data }) => {
         ort = require('onnxruntime-node')
         session = await ort.InferenceSession.create(data.modelPath, { executionProviders: ['cpu'], intraOpNumThreads: data.threads || 1, interOpNumThreads: 1 })
         await session.run({ melspectrogram: new ort.Tensor('float32', new Float32Array(PATCH * BANDS), [1, PATCH, BANDS]) }) // חימום
-        port.postMessage({ type: 'ready' })
+        // ראשי הסיווג: כל קובץ .pb בתיקייה (וה-.json שלידו, לשמות הקטגוריות)
+        heads = []
+        const loaded: { key: string; file: string; classes: string[] }[] = [], failed: { file: string; error: string }[] = []
+        if (data.headsDir && fs.existsSync(data.headsDir)) {
+          for (const f of fs.readdirSync(data.headsDir).filter((x: string) => /\.pb$/i.test(x)).sort()) {
+            try {
+              const jf = path.join(data.headsDir, f.replace(/\.pb$/i, '.json'))
+              const meta = fs.existsSync(jf) ? JSON.parse(fs.readFileSync(jf, 'utf8')) : null
+              const h = loadHead(headKey(f), new Uint8Array(fs.readFileSync(path.join(data.headsDir, f))), meta)
+              heads.push(h); loaded.push({ key: h.name, file: f, classes: h.classes })
+            } catch (e: any) { failed.push({ file: f, error: String(e?.message || e).slice(0, 200) }) }
+          }
+        }
+        port.postMessage({ type: 'ready', heads: loaded, headErrors: failed })
       } catch (e: any) {
         port.postMessage({ type: 'init-error', error: String(e?.message || e).slice(0, 400) })
       }
