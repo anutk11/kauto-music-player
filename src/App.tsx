@@ -114,8 +114,8 @@ let SHOW_IMG = loadSetting('showArtistImages', true);
 const imgOf = (a?: Artist | null) => (SHOW_IMG && a?.image_path ? a.image_path : null);
 // בלי תמונה: האות הראשונה על רקע בצבע קבוע לפי השם (במקום ריבוע אפור זהה לכולם)
 const hueOf = (s: string) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h % 360; };
-function ArtistImg({ artist, className = '' }: { artist?: Artist | null; className?: string }) {
-  const p = imgOf(artist);
+function ArtistImg({ artist, className = '', src }: { artist?: Artist | null; className?: string; src?: string | null }) {
+  const p = src || imgOf(artist);
   if (p) return <img src={mediaUrl(p)} alt="" draggable={false} loading="lazy" decoding="async" className={`object-cover ${className}`} />;
   const name = (artist?.name || '').trim();
   if (!name) return (
@@ -930,7 +930,7 @@ export default function App() {
   pushNativeRef.current = () => {
     if (!isAndroid) return;
     const a = audioRef.current;
-    K.setPlaying(!!curTrack, isPlaying, curTrack?.title, curTrack?.artist_name, { art: imgOf(curArtist), duration: a && Number.isFinite(a.duration) ? a.duration : curTrack?.duration || 0, position: a ? a.currentTime : 0 });
+    K.setPlaying(!!curTrack, isPlaying, curTrack?.title, curTrack?.artist_name, { art: nowImg, duration: a && Number.isFinite(a.duration) ? a.duration : curTrack?.duration || 0, position: a ? a.currentTime : 0 });
   };
   useEffect(() => { pushNativeRef.current(); }, [isPlaying, curTrack?.id, showImg, curArtist?.image_path]);
   useEffect(() => {
@@ -1312,6 +1312,29 @@ export default function App() {
   const goPrevRef = useRef(goPrev); goPrevRef.current = goPrev;
   const curUidRef = useRef<number | undefined>(undefined); curUidRef.current = curItem?.uid;
 
+  // תמונת האלבום של השיר המתנגן (מהקובץ או מהתיקייה), ואם אין - תמונת האמן
+  const artCache = useRef(new Map<string, string>());
+  const [curArt, setCurArt] = useState<string | null>(null);
+  useEffect(() => {
+    const p = curItem?.track.file_path, nx = queue[idx + 1]?.track.file_path;
+    if (!p || !(api as any).trackArt) { setCurArt(null); return; }
+    const c = artCache.current;
+    setCurArt(c.get(p) || null);
+    const need = [p, nx].filter((x): x is string => !!x && !c.has(x));
+    if (!need.length) return;
+    let dead = false;
+    (api as any).trackArt(need).then((r: Record<string, string>) => {
+      for (const k of need) c.set(k, r?.[k] || '');
+      if (c.size > 500) { const first = c.keys().next().value; if (first) c.delete(first); }
+      if (!dead) setCurArt(c.get(p) || null);
+    }).catch(() => {});
+    return () => { dead = true; };
+  }, [curItem?.uid, queue[idx + 1]?.uid]);
+  /** התמונה שמוצגת לשיר המתנגן */
+  const nowImg = curArt || imgOf(curArtist);
+  // ההתראה של הטלפון מתעדכנת כשהתמונה נטענת
+  useEffect(() => { pushNativeRef.current?.(); }, [curArt]);
+
   // זרימה (מהניתוח): התחלה וסוף אמיתיים ותחילת הדעיכה, לשיר הנוכחי ולבא אחריו (נטען מראש)
   type FlowInfo = { start: number; end: number; fade: number; bpm: number; conf: number } | null;
   const flowRef = useRef(new Map<number, FlowInfo>());
@@ -1470,7 +1493,7 @@ export default function App() {
           title: curTrack.title,
           artist: curArtist?.name || curTrack.artist_name || '',
           album: curTrack.album,
-          artwork: imgOf(curArtist) ? [{ src: mediaUrl(imgOf(curArtist)!), sizes: '512x512' }] : [],
+          artwork: nowImg ? [{ src: mediaUrl(nowImg), sizes: '512x512' }] : [],
         })
       : null;
     // נגן/השהה מפורשים (לא החלפה): מקש "נגן" כשכבר מתנגן לא יעצור את השיר
@@ -1478,11 +1501,11 @@ export default function App() {
     ms.setActionHandler('pause', () => { const a = audioRef.current; if (a && !a.paused) a.pause(); });
     ms.setActionHandler('nexttrack', () => goNextRef.current(true));
     ms.setActionHandler('previoustrack', () => goPrevRef.current());
-  }, [curItem?.uid, curArtist?.image_path, showImg]);
+  }, [curItem?.uid, curArtist?.image_path, showImg, nowImg]);
 
-  // צבע רקע למסך הנגינה הגדול - ממוצע צבעי תמונת האמן
+  // צבע רקע למסך הנגינה הגדול - ממוצע צבעי התמונה (האלבום או האמן)
   useEffect(() => {
-    const p = imgOf(curArtist);
+    const p = nowImg;
     if (!p) { setNowColor('#3a3a3a'); return; }
     let dead = false;
     const img = new Image();
@@ -2436,7 +2459,7 @@ export default function App() {
                   <>
                     <div className="px-2 pt-2 pb-1 text-sm font-bold text-[#b3b3b3]">מנגן כעת</div>
                     <div onClick={() => { if (window.innerWidth < 768) setShowQueue(false); setShowNow(true); }} title="פתח את התצוגה הגדולה" onContextMenu={(e) => openMenuAt(e, curItem.track, curItem.uid)} className="flex items-center gap-3 p-2 rounded-md bg-white/5 cursor-pointer hover:bg-white/10">
-                      <ArtistImg artist={curArtist} className="w-12 h-12 rounded shrink-0" />
+                      <ArtistImg artist={curArtist} src={curArt} className="w-12 h-12 rounded shrink-0" />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[#1ed760] font-medium">{curItem.track.title}</div>
                         <div className="truncate text-xs text-[#b3b3b3]">{curArtist?.name || curItem.track.artist_name}</div>
@@ -2523,7 +2546,7 @@ export default function App() {
  <div className="flex-1 min-h-0 overflow-y-auto flex flex-col px-4 pb-2 md:p-8">
              <div className="m-auto w-full flex flex-col items-center gap-3 sm:gap-4 md:gap-8">
               <div {...artSwipe.handlers} className="w-[min(40vh,80vw,440px)] h-[min(40vh,80vw,440px)] [@media(max-height:560px)]:w-[min(30vh,70vw)] [@media(max-height:560px)]:h-[min(30vh,70vw)] md:w-[min(46vh,80vw,440px)] md:h-[min(46vh,80vw,440px)] shrink-0" style={{ ...artSwipe.style, opacity: 1 - Math.min(0.5, Math.abs(artSwipe.off.x) / 400) }}>
-                <ArtistImg artist={curArtist} className="w-full h-full rounded-xl shadow-[0_16px_64px_rgba(0,0,0,0.6)] pointer-events-none" />
+                <ArtistImg artist={curArtist} src={curArt} className="w-full h-full rounded-xl shadow-[0_16px_64px_rgba(0,0,0,0.6)] pointer-events-none" />
               </div>
               <div className="text-center max-w-[680px] w-full">
                 <h2 className="text-xl sm:text-2xl md:text-4xl font-black leading-tight break-words">{curTrack.title}</h2>
@@ -2780,7 +2803,7 @@ export default function App() {
         <div {...miniSwipe.handlers} style={miniSwipe.style} onContextMenu={(e) => curTrack && openMenuAt(e, curTrack, curItem?.uid)} className="w-full md:w-[30%] flex items-center gap-3 min-w-0">
           {curTrack ? (
             <>
-              <div onClick={() => setShowNow((v) => !v)} title="פתח תצוגה גדולה" className="cursor-pointer shrink-0"><ArtistImg artist={curArtist} className="w-11 h-11 md:w-14 md:h-14 rounded shadow-md" /></div>
+              <div onClick={() => setShowNow((v) => !v)} title="פתח תצוגה גדולה" className="cursor-pointer shrink-0"><ArtistImg artist={curArtist} src={curArt} className="w-11 h-11 md:w-14 md:h-14 rounded shadow-md" /></div>
               <div onClick={() => isAndroid || window.innerWidth < 768 ? setShowNow(true) : undefined} className="min-w-0 flex-1 md:flex-none">
                 <div onClick={(e) => { if (window.innerWidth >= 768) { e.stopPropagation(); setShowNow((v) => !v); } }} className="text-sm font-medium truncate md:hover:underline cursor-pointer">{curTrack.title}</div>
                 <div onClick={(e) => { if (window.innerWidth >= 768) { e.stopPropagation(); if (curArtist) openArtist(curArtist); } }} className="text-xs text-[#b3b3b3] truncate md:hover:underline md:hover:text-white cursor-pointer">{curArtist?.name || curTrack.artist_name || 'אמן לא ידוע'}</div>

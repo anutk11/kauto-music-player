@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } from 'electron'
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
@@ -345,6 +346,40 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-reset-feedback', () => scanner.resetFeedback())
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
+  // תמונת האלבום של שיר: המוטמעת בקובץ, ואם אין - cover/folder/front בתיקייה. עותק נשמר בתיקיית "art"; "" = אין
+  const artCache = new Map<string, string>()
+  ipcMain.handle('track-art', async (_e, paths: string[]) => {
+    const out: Record<string, string> = {}
+    const dir = path.join(app.getPath('userData'), 'art')
+    for (const p of (Array.isArray(paths) ? paths : []).slice(0, 20)) {
+      if (artCache.has(p)) { out[p] = artCache.get(p)!; continue }
+      let found = ''
+      try {
+        const st = await fs.stat(p)
+        const key = createHash('sha1').update(p + '|' + st.mtimeMs).digest('hex').slice(0, 24)
+        const cached = (await fs.readdir(dir).catch(() => [] as string[])).find((f) => f.startsWith(key + '.'))
+        if (cached) found = cached.endsWith('.none') ? '' : path.join(dir, cached)
+        else {
+          const meta = await mm.parseFile(p, { duration: false, skipCovers: false }).catch(() => null)
+          const pic = meta ? mm.selectCover(meta.common.picture) : null
+          await fs.mkdir(dir, { recursive: true })
+          if (pic?.data?.length) {
+            const ext = /png/i.test(pic.format) ? 'png' : 'jpg'
+            found = path.join(dir, `${key}.${ext}`)
+            await fs.writeFile(found, pic.data)
+          } else {
+            const names = await fs.readdir(path.dirname(p)).catch(() => [] as string[])
+            const rank = (f: string) => { const m = /^(folder|cover|front|albumart)(?:[ _].*)?\.(jpe?g|png|webp)$/i.exec(f); return m ? ['folder', 'cover', 'front', 'albumart'].indexOf(m[1].toLowerCase()) : 99 }
+            const best = names.filter((f) => rank(f) < 99).sort((x, y) => rank(x) - rank(y))[0]
+            if (best) found = path.join(path.dirname(p), best)
+            else await fs.writeFile(path.join(dir, key + '.none'), '')
+          }
+        }
+      } catch { /* הקובץ חסר */ }
+      artCache.set(p, found); out[p] = found
+    }
+    return out
+  })
   ipcMain.handle('rec-flow', (_e, ids: number[]) => scanner.getFlow(Array.isArray(ids) ? ids.map(Number) : []))
   ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number, opts?: { anchors?: number[] }) => {
     try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20, opts || {}) }

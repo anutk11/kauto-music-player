@@ -280,6 +280,70 @@ public class MediaLibraryPlugin extends Plugin {
         }).start();
     }
 
+    /** תמונת האלבום של שיר: התמונה המוטמעת בקובץ, ואם אין - cover/folder/front בתיקייה. נשמרת בעותק קטן; "" = אין */
+    @PluginMethod
+    public void trackArt(PluginCall call) {
+        final android.content.Context ctx = getContext();
+        new Thread(() -> {
+            JSObject art = new JSObject();
+            try {
+                JSONArray paths = call.getData().getJSONArray("paths");
+                File dir = new File(ctx.getFilesDir(), "art");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                for (int i = 0; i < paths.length(); i++) {
+                    String p = paths.getString(i), found = "";
+                    try { found = findTrackArt(dir, p); } catch (Throwable ignored) { }
+                    art.put(p, found);
+                }
+            } catch (Exception ignored) { }
+            JSObject r = new JSObject(); r.put("art", art); call.resolve(r);
+        }).start();
+    }
+
+    private static String findTrackArt(File outDir, String path) throws Exception {
+        File src = new File(path);
+        MessageDigest md = MessageDigest.getInstance("SHA-1");
+        StringBuilder safe = new StringBuilder();
+        for (byte x : md.digest((path + "|" + src.lastModified()).getBytes(StandardCharsets.UTF_8))) { if (safe.length() >= 24) break; safe.append(String.format("%02x", x)); }
+        File out = new File(outDir, safe + ".jpg"), none = new File(outDir, safe + ".none");
+        if (out.exists()) return out.getAbsolutePath();
+        if (none.exists()) return "";
+        android.media.MediaMetadataRetriever mr = new android.media.MediaMetadataRetriever();
+        try {
+            mr.setDataSource(path);
+            byte[] pic = mr.getEmbeddedPicture();
+            if (pic != null && pic.length > 0) {
+                android.graphics.Bitmap b = decodeScaled(pic, null);
+                if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { mr.release(); } catch (Exception ignored) { }
+        }
+        File d = src.getParentFile();
+        File[] files = d != null ? d.listFiles() : null;
+        if (files != null) {
+            File best = null; int bestRank = 99;
+            for (File f : files) {
+                String fn = f.getName().toLowerCase();
+                int dot = fn.lastIndexOf('.');
+                if (dot <= 0) continue;
+                String ext = fn.substring(dot + 1), base = fn.substring(0, dot);
+                if (!ext.equals("jpg") && !ext.equals("jpeg") && !ext.equals("png") && !ext.equals("webp")) continue;
+                // תמונת אלבום: cover/folder/front/albumart (לא תמונת אמן)
+                for (int k = 1; k < FOLDER_NAMES.length; k++) if (base.equals(FOLDER_NAMES[k]) || base.startsWith(FOLDER_NAMES[k] + "_") || base.startsWith(FOLDER_NAMES[k] + " ")) { if (k < bestRank) { bestRank = k; best = f; } break; }
+            }
+            if (best != null) {
+                android.graphics.Bitmap b = decodeScaled(null, best.getAbsolutePath());
+                if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+            }
+        }
+        try { //noinspection ResultOfMethodCallIgnored
+            none.createNewFile(); } catch (Exception ignored) { }
+        return "";
+    }
+
     private static String findArtistImage(File outDir, String key, String name, JSONArray paths) throws Exception {
         if (paths == null || paths.length() == 0) return "";
         MessageDigest md = MessageDigest.getInstance("SHA-1");

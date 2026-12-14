@@ -46,6 +46,7 @@ interface MediaLibraryPlugin {
   backupRead(o: { name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
   backupDelete(o: { name: string }): Promise<void>
   deleteTrack(o: { id?: number; path?: string }): Promise<{ deleted: boolean; cancelled?: boolean }>
+  trackArt?(o: { paths: string[] }): Promise<{ art: Record<string, string> }>
   syncSetup(o: { uri: string }): Promise<{ dirId: string; path: string }>
   syncStat(o: { uri: string; dirId: string; name: string }): Promise<{ exists: boolean; size?: number; modified?: number }>
   syncRead(o: { uri: string; dirId: string; name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
@@ -1425,6 +1426,8 @@ const api: Record<string, any> = {
   shareTrack: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path, share: true })).ok },
   showInFolder: async (path: string) => { try { return (await Native.openFolder({ path: path.slice(0, path.lastIndexOf('/')) })).ok } catch { return false } },
   // סנכרון דרך כרטיס הזיכרון (אותם שמות כמו במחשב; התוצאה שונה במבנה)
+  // תמונת האלבום של שירים ("" = אין)
+  trackArt: async (paths: string[]) => (Native.trackArt ? (await Native.trackArt({ paths }).catch(() => ({ art: {} }))).art : {}),
   // זרימה (התחלה/סוף אמיתיים, דעיכה, קצב, עוצמה) לרשימת שירים
   recFlow: async (ids: number[]) => {
     const ix = await getIndex(), out: Record<number, Flow> = {}
