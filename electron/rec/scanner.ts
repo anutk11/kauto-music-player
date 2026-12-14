@@ -7,9 +7,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
-import { FLOW_DIMS, FLOW_VERSION, flowOf, orderByFlow, type Flow } from './flow'
+import { findDuplicates } from './dupes'
+import { FLOW_DIMS, FLOW_VERSION, flowOf, orderByFlow, rhythmize, type Flow } from './flow'
 import { LIVE_DIMS, LIVE_VERSION, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from './live'
-import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
+import { shouldApply, refIndex, fpSize, songKey, cleanName, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
 import { actsMean, prepareActsWith, calibrate, calibrateCentered, createSimSpace, meanVector, spaceStats, ACT_DIMS_N, type SimSpace } from './blend'
 import DISCOGS_LABELS from './discogs-labels.json'
@@ -466,6 +467,12 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     return m
   }
   const getFlow = (ids: number[]) => Object.fromEntries(flowMap(ids))
+  /** קבוצות של שירים כפולים (לפי שם+אורך, או צליל כמעט זהה) */
+  async function duplicates() {
+    const ix = await freshIndex(), pos = new Map<number, number>(ix.ids.map((id: number, i: number) => [id, i]))
+    const rows = db.prepare('SELECT t.id, t.title, t.duration, a.name AS artist FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id').all() as any[]
+    return findDuplicates(rows.map((r) => ({ id: r.id, key: songKey(cleanName(r.title), r.artist), dur: r.duration || null, row: pos.get(r.id) ?? -1 })), ix.vecs, EMB_DIMS)
+  }
 
   async function exportAnalysis(dir: string, half: boolean) {
     const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, t.artist_id, ar.name AS artist, st.grp AS style_group
@@ -784,6 +791,9 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       for (const r of db.prepare('SELECT track_id, COUNT(*) n FROM rec_skips GROUP BY track_id').all() as any[]) skipCnt.set(r.track_id, r.n)
       taste = personalize(cands, space, likeIdx, disIdx, (i) => skipCnt.get(ix.ids[i]) || 0, opts, th.unit).taste
       harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
+      // קצב: קרוב לקצב של השירים האחרונים
+      const rf = flowMap([...cands.map((c) => ix.ids[c.idx]), ...seedIdx.slice(-3).map((i) => ix.ids[i])])
+      rhythmize(cands, seedIdx.slice(-3).map((i) => rf.get(ix.ids[i]) ?? null), (i) => rf.get(ix.ids[i]) ?? null, th.unit)
     }
     const hist = historyIds.map((id) => artistOf(id))
     const keyOf = (i: number) => info.get(ix.ids[i])?.key || null
@@ -1077,7 +1087,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   return {
     start, scanOne, smoke, summary, radio, artistsChanged, mergeArtistPrefs, forgetArtist,
     /** שיר נמחק: האינדקס של התור החכם נבנה מחדש (ברקע) */
-    trackRemoved: () => invalidateIndex(), getFlow, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    trackRemoved: () => invalidateIndex(), getFlow, duplicates, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

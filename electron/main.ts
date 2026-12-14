@@ -392,6 +392,20 @@ app.whenReady().then(() => {
       last_played = COALESCE(excluded.last_played, last_played)`).run(id, played ? 1 : 0, full ? 1 : 0, quick ? 1 : 0, played ? Date.now() : null)
     return true
   })
+  // כפילויות: קבוצות, עם גודל הקובץ (כדי להציע לשמור את האיכותי) ומה מומלץ להשאיר
+  ipcMain.handle('find-duplicates', async () => {
+    const groups = await scanner.duplicates()
+    const out: any[] = []
+    for (const g of groups) {
+      const ph = g.ids.map(() => '?').join(',')
+      const rows = db.prepare(`${TRACK_SELECT} WHERE t.id IN (${ph})`).all(...g.ids) as any[]
+      for (const r of rows) { try { r.size = (await fs.stat(r.file_path)).size } catch { r.size = null } }
+      if (rows.length < 2) continue
+      const keep = rows.slice().sort((a, b) => (b.size ?? 0) - (a.size ?? 0) || (b.duration ?? 0) - (a.duration ?? 0))[0].id
+      out.push({ reason: g.reason, keep, tracks: rows })
+    }
+    return out
+  })
   ipcMain.handle('home-data', () => {
     const sel = `${TRACK_SELECT} JOIN play_stats p ON p.track_id = t.id`
     const recent = db.prepare(`${sel} WHERE p.plays > 0 AND p.last_played IS NOT NULL ORDER BY p.last_played DESC LIMIT 16`).all()

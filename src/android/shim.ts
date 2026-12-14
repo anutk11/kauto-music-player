@@ -7,9 +7,10 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, scoreBySession, dropCopies, RECENT_SEEDS, SESSION_MAX, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
-import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { shouldApply, refIndex, fpSize, songKey, cleanName, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
 import { fuzzyFilter, prepCache, queryVariants, matchScore } from '../../electron/rec/fuzzy'
-import { FLOW_DIMS, flowOf, orderByFlow, type Flow } from '../../electron/rec/flow'
+import { findDuplicates } from '../../electron/rec/dupes'
+import { FLOW_DIMS, flowOf, orderByFlow, rhythmize, type Flow } from '../../electron/rec/flow'
 import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
@@ -1302,6 +1303,9 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
     const disIdx = [...st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined), ...playDis]
     taste = personalize(cands, space, likeIdx, disIdx, (i) => st.skips?.[ix.ids[i]]?.length || 0, opts, th.unit).taste
     harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
+    // קצב: קרוב לקצב של השירים האחרונים
+    const fl0 = (i: number) => (ix.hasFlow[i] ? flowOf(ix.flow, i * FLOW_DIMS) : null)
+    rhythmize(cands, seedIdx.slice(-3).map(fl0), fl0, th.unit)
   }
   const hist = historyIds.map((id) => artistKey(ix, id))
   const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax, (i) => keyOfId(ix.ids[i]) || null)
@@ -1480,6 +1484,15 @@ const api: Record<string, any> = {
   },
   recordPlay: async (trackId: number, secs: number, frac: number) => recordPlay(trackId, secs, frac),
   homeData: async () => homeData(),
+  findDuplicates: async () => {
+    const ix = await getIndex(), sizeOf = new Map(raw.map((r) => [r.id, r.size]))
+    const groups = findDuplicates(tracks.map((t) => ({ id: t.id, key: songKey(cleanName(t.title), t.artist_name), dur: t.duration || null, row: ix?.rowOfId.get(t.id) ?? -1 })), ix?.vecs ?? null, DIMS)
+    return groups.map((g) => {
+      const rows = g.ids.map((id) => ({ ...byId.get(id)!, size: sizeOf.get(id) ?? null })).filter((r) => r.id != null)
+      const keep = rows.slice().sort((a, b) => (b.size ?? 0) - (a.size ?? 0) || (b.duration ?? 0) - (a.duration ?? 0))[0]?.id
+      return { reason: g.reason, keep, tracks: rows }
+    }).filter((g) => g.tracks.length >= 2)
+  },
   cardSyncStatus: async () => cardStatus(),
   cardSyncChoose: async () => setupCardSync(),
   cardSyncOff: async () => { st.cardSync = undefined; save(); return cardStatus() },

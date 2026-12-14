@@ -152,3 +152,18 @@ export function orderByFlow<T>(items: T[], prev: Flow | null, flowOfItem: (t: T)
   }
   return out
 }
+
+/** משקל הקצב בהתאמה (כמה "סטיות תקן" מקבל הפרש קצב מלא). קטן בכוונה: הצליל הוא העיקר, הקצב רק מכריע בין דומים */
+export const RHYTHM_WEIGHT = 0.35
+/** קנס קטן לשירים שהקצב שלהם רחוק מהקצב של השירים האחרונים (חצי/כפול נחשבים קרובים). רק כשהקצב ידוע בשניהם */
+export function rhythmize(cands: { idx: number; score: number }[], seeds: (Flow | null)[], flowOfIdx: (i: number) => Flow | null, unit: number, weight = RHYTHM_WEIGHT) {
+  const sf = seeds.filter((f): f is Flow => !!f && f.bpm > 0 && f.conf >= 0.15)
+  if (!weight || !sf.length) return
+  for (const c of cands) {
+    const f = flowOfIdx(c.idx)
+    if (!f || !(f.bpm > 0) || f.conf < 0.15) continue
+    let g = 0
+    for (const s of sf) g += tempoGap(s, f)
+    c.score -= (g / sf.length) * weight * unit
+  }
+}

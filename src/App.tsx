@@ -5,7 +5,7 @@ import {
   ArrowRight, ListMusic, ImageDown, Shuffle, Repeat, Repeat1, X, Trash2, GripVertical, RefreshCw, Upload,
   Pencil, Sparkles, Download, Clock, Check, Music, Folder, FolderPlus, Users, ChevronLeft, ChevronDown, Settings, ThumbsDown, Heart, MoreVertical,
   FolderOpen, ExternalLink, Share2, ScanLine,
-  Moon, Radio,
+  Moon, Radio, Copy,
 } from 'lucide-react';
 
 /* ------------------------------- טיפוסים ------------------------------- */
@@ -1694,17 +1694,12 @@ export default function App() {
     } catch (e: any) { showToast(String(e?.message || e)); }
   };
   /** מחיקת שיר מהמכשיר: במחשב לסל המיחזור, בטלפון לצמיתות (אחרי אישור של אנדרואיד). אחר כך השיר יוצא מכל מקום בנגן */
-  const deleteTrackFromDevice = async (t: Track) => {
-    const msg = isAndroid ? `למחוק את "${t.title}" מהטלפון?\nהקובץ יימחק לצמיתות.` : `למחוק את "${t.title}" מהמחשב?\nהקובץ יועבר לסל המיחזור.`;
-    if (!window.confirm(msg)) return;
-    let r: any;
-    try { r = await (api as any).deleteTrack(t.id); } catch (e: any) { showToast(`המחיקה נכשלה: ${String(e?.message || e)}`); return; }
-    if (!r?.deleted) { if (!r?.cancelled) showToast(`המחיקה נכשלה${r?.error ? `: ${r.error}` : ''}`); return; }
-    const gone = (x: Track) => x.id !== t.id;
-    // התור: השיר יוצא; אם הוא מתנגן עכשיו - עוברים לבא אחריו
-    const before = queue.slice(0, idx).filter((q) => q.track.id === t.id).length;
-    const curGone = queue[idx]?.track.id === t.id;
-    const nq = queue.filter((q) => q.track.id !== t.id);
+  /** שירים שנמחקו: יוצאים מהתור (אם אחד מהם מתנגן - עוברים לבא), מהרשימות, מההיסטוריה ומהחיפוש */
+  const removeTracksFromUi = (ids: Set<number>) => {
+    const gone = (x: Track) => !ids.has(x.id);
+    const before = queue.slice(0, idx).filter((q) => ids.has(q.track.id)).length;
+    const curGone = !!queue[idx] && ids.has(queue[idx].track.id);
+    const nq = queue.filter((q) => !ids.has(q.track.id));
     if (curGone) { const a = audioRef.current; if (a) { a.pause(); a.removeAttribute('src'); } }
     setQueue(nq);
     if (!nq.length) { setIdx(0); setIsPlaying(false); }
@@ -1715,7 +1710,45 @@ export default function App() {
     setHistory((v) => v.filter(gone));
     setSearchRes((r0) => ({ ...r0, tracks: r0.tracks.filter(gone) }));
     setLibResults((r0) => ({ ...r0, tracks: r0.tracks.filter(gone) }));
-    setFolderCache((c) => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v.tracks.some((x) => x.id === t.id) ? { ...v, tracks: v.tracks.filter(gone), total_tracks: Math.max(0, v.total_tracks - 1) } : v])));
+    setFolderCache((c) => Object.fromEntries(Object.entries(c).map(([k, v]) => { const n0 = v.tracks.filter((x) => ids.has(x.id)).length; return [k, n0 ? { ...v, tracks: v.tracks.filter(gone), total_tracks: Math.max(0, v.total_tracks - n0) } : v]; })));
+  };
+  // כפילויות: חיפוש, בחירה (הכול חוץ מהמומלץ להשאיר) ומחיקה מהמכשיר
+  type DupGroupUi = { reason: 'name' | 'sound' | 'both'; keep: number; tracks: (Track & { size?: number | null })[] };
+  const [dupes, setDupes] = useState<DupGroupUi[] | null>(null);
+  const [dupSel, setDupSel] = useState<Set<number>>(new Set());
+  const [dupBusy, setDupBusy] = useState<string>('');
+  const findDupes = async () => {
+    setDupBusy('מחפש…');
+    try {
+      const g: DupGroupUi[] = await (api as any).findDuplicates();
+      setDupes(g);
+      setDupSel(new Set(g.flatMap((x) => x.tracks.filter((t) => t.id !== x.keep).map((t) => t.id))));
+    } catch (e: any) { showToast(String(e?.message || e)); }
+    finally { setDupBusy(''); }
+  };
+  const deleteDupes = async () => {
+    const ids = [...dupSel];
+    if (!ids.length) return;
+    if (!window.confirm(isAndroid ? `למחוק ${ids.length} קבצים כפולים מהטלפון?\nהקבצים יימחקו לצמיתות (אנדרואיד יבקש אישור).` : `להעביר ${ids.length} קבצים כפולים לסל המיחזור?`)) return;
+    const done = new Set<number>();
+    for (let k = 0; k < ids.length; k++) {
+      setDupBusy(`מוחק ${k + 1}/${ids.length}…`);
+      try { const r = await (api as any).deleteTrack(ids[k]); if (r?.deleted) done.add(ids[k]); else if (r?.cancelled) break; } catch { /* ממשיכים */ }
+    }
+    setDupBusy('');
+    if (done.size) { removeTracksFromUi(done); loadArtists(); }
+    setDupes((g) => (g || []).map((x) => ({ ...x, tracks: x.tracks.filter((t) => !done.has(t.id)) })).filter((x) => x.tracks.length >= 2));
+    setDupSel((s0) => new Set([...s0].filter((id) => !done.has(id))));
+    showToast(done.size ? `נמחקו ${done.size} קבצים כפולים` : 'לא נמחק כלום');
+  };
+
+  const deleteTrackFromDevice = async (t: Track) => {
+    const msg = isAndroid ? `למחוק את "${t.title}" מהטלפון?\nהקובץ יימחק לצמיתות.` : `למחוק את "${t.title}" מהמחשב?\nהקובץ יועבר לסל המיחזור.`;
+    if (!window.confirm(msg)) return;
+    let r: any;
+    try { r = await (api as any).deleteTrack(t.id); } catch (e: any) { showToast(`המחיקה נכשלה: ${String(e?.message || e)}`); return; }
+    if (!r?.deleted) { if (!r?.cancelled) showToast(`המחיקה נכשלה${r?.error ? `: ${r.error}` : ''}`); return; }
+    removeTracksFromUi(new Set([t.id]));
     loadArtists();
     showToast(isAndroid ? 'השיר נמחק מהטלפון' : 'השיר הועבר לסל המיחזור');
   };
@@ -1743,6 +1776,16 @@ export default function App() {
   const selPl = playlists.find((p) => p.id === selectedPlaylistId) || null;
   const plArtists = selPl ? coverArtists(selPl) : [];
   const upcoming = queue.slice(idx + 1);
+  // תור ארוך (למשל מיקס מכל הספרייה): מציגים 80 ראשונים ומוסיפים עוד בגלילה, כדי שפתיחת התור תהיה מיידית
+  const [queueShow, setQueueShow] = useState(80);
+  useEffect(() => { if (showQueue) setQueueShow(80); }, [showQueue]);
+  const queueMoreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = queueMoreRef.current; if (!el) return;
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) setQueueShow((n) => n + 150); }, { rootMargin: '400px' });
+    io.observe(el);
+    return () => io.disconnect();
+  });
   const VolIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   /* ------------------------------- רכיבי משנה ------------------------------- */
@@ -1838,6 +1881,9 @@ export default function App() {
                 </button>
                 <button className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3" onClick={() => setQuickTag(true)}>
                   <Sparkles size={16} className="text-[#b3b3b3]" /> סימון סגנונות לאמנים
+                </button>
+                <button disabled={!!dupBusy} className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3 disabled:opacity-50" onClick={findDupes}>
+                  <Copy size={16} className="text-[#b3b3b3]" /> מצא שירים כפולים {dupBusy && !dupes && <Loader2 size={14} className="animate-spin" />}
                 </button>
                 {artists.length > 0 && !isAndroid && (
                   <button disabled={isFetchingCovers} className="w-full text-right px-2 py-2.5 rounded-md hover:bg-white/10 flex items-center gap-3 disabled:opacity-50" onClick={() => handleFetchCovers()}>
@@ -2586,7 +2632,7 @@ export default function App() {
                     {upcoming.length === 0 && (
                       <div className="px-2 py-3 text-sm text-[#b3b3b3]">{autoplay ? 'כשהתור יסתיים, יתווספו אוטומטית שירים דומים' : 'אין עוד שירים בתור'}</div>
                     )}
-                    {upcoming.map((item, k) => {
+                    {upcoming.slice(0, queueShow).map((item, k) => {
                       const absIdx = idx + 1 + k;
                       const a = artistsById.get(item.track.artist_id);
                       return (
@@ -2614,6 +2660,7 @@ export default function App() {
                         </div>
                       );
                     })}
+                    {upcoming.length > queueShow && <div ref={queueMoreRef} className="px-2 py-3 text-xs text-[#b3b3b3]">ועוד {upcoming.length - queueShow} שירים…</div>}
                   </>
                 )
               ) : (
@@ -2715,6 +2762,43 @@ export default function App() {
       </div>
 
       {/* ---------- תפריט לחיצה ימנית ---------- */}
+      {dupes && (
+        <div className="fixed inset-0 z-[90] bg-black/70 flex items-center justify-center p-3" onClick={() => !dupBusy && setDupes(null)}>
+          <div className="bg-[#181818] rounded-xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="p-4 border-b border-white/10 flex items-start gap-3">
+              <div className="flex-1">
+                <div className="font-bold text-lg">שירים כפולים</div>
+                <div className="text-sm text-[#b3b3b3]">{dupes.length ? `${dupes.length} שירים שיש מהם יותר מקובץ אחד. מסומנים למחיקה כל הקבצים חוץ מהגדול (האיכותי) בכל קבוצה; אפשר לשנות.` : 'לא נמצאו כפילויות.'}</div>
+              </div>
+              <button disabled={!!dupBusy} onClick={() => setDupes(null)} title="סגור" className="text-[#b3b3b3] hover:text-white"><X size={20} /></button>
+            </div>
+            <div className="overflow-y-auto p-2 flex-1">
+              {dupes.map((g, gi) => (
+                <div key={gi} className="mb-2 rounded-lg bg-white/5 p-2">
+                  <div className="text-xs text-[#b3b3b3] px-1 pb-1">{g.reason === 'sound' ? 'אותו צליל (שם שונה)' : g.reason === 'both' ? 'אותו שם ואותו צליל' : 'אותו שם ואותו אורך'}</div>
+                  {g.tracks.map((t) => (
+                    <label key={t.id} className="flex items-center gap-2 px-1 py-1.5 rounded hover:bg-white/5 cursor-pointer">
+                      <input type="checkbox" checked={dupSel.has(t.id)} onChange={(e) => setDupSel((s0) => { const n = new Set(s0); if (e.target.checked) n.add(t.id); else n.delete(t.id); return n; })} className="accent-[#f3727f] w-4 h-4 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        {t.id === g.keep && <span className="inline-block mb-0.5 text-[10px] bg-[#1ed760] text-black font-bold rounded px-1">מומלץ להשאיר</span>}
+                        <div className="truncate text-sm">{t.title} <span className="text-[#b3b3b3]">· {t.artist_name}</span></div>
+                        <div className="truncate text-xs text-[#7f7f7f]" dir="ltr">{t.file_path}</div>
+                      </div>
+                      <div className="text-xs text-[#b3b3b3] shrink-0 text-left" dir="ltr">{t.size ? `${(t.size / 1048576).toFixed(1)}MB · ` : ''}{formatTime(t.duration)}</div>
+                    </label>
+                  ))}
+                </div>
+              ))}
+            </div>
+            {dupes.length > 0 && (
+              <div className="p-3 border-t border-white/10 flex items-center gap-2">
+                <button disabled={!!dupBusy || !dupSel.size} onClick={deleteDupes} className="bg-[#f3727f] text-black font-bold px-4 py-2 rounded-full disabled:opacity-50">{dupBusy || `מחק ${dupSel.size} מסומנים`}</button>
+                <button disabled={!!dupBusy} onClick={() => setDupSel(new Set())} className="text-sm text-[#b3b3b3] hover:text-white px-2">בטל סימון</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {contextMenu && (
         <FloatingMenu x={contextMenu.x} y={contextMenu.y}>
           <div className="px-3 pt-2 text-[#b3b3b3] truncate">{contextMenu.track.title}</div>
