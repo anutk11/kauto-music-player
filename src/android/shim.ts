@@ -45,6 +45,11 @@ interface MediaLibraryPlugin {
   backupRead(o: { name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
   backupDelete(o: { name: string }): Promise<void>
   deleteTrack(o: { id?: number; path?: string }): Promise<{ deleted: boolean; cancelled?: boolean }>
+  syncSetup(o: { uri: string }): Promise<{ dirId: string; path: string }>
+  syncStat(o: { uri: string; dirId: string; name: string }): Promise<{ exists: boolean; size?: number; modified?: number }>
+  syncRead(o: { uri: string; dirId: string; name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
+  syncWrite(o: { uri: string; dirId: string; name: string; data: string; append?: boolean }): Promise<void>
+  syncCopy(o: { uri: string; dirId: string; name: string; backup: string; toCard: boolean }): Promise<{ copied: boolean; bytes?: number }>
   openFolder(o: { path: string }): Promise<{ ok: boolean; error?: string }>
 }
 /** קובץ שנפתח מבחוץ ("פתח באמצעות"): מספר ב-MediaStore, נתיב, או עותק זמני */
@@ -86,6 +91,8 @@ interface State {
   showImg?: boolean                          // הצגת תמונות אמנים (ברירת מחדל: כן)
   markTs?: Record<string, number>           // זמן השינוי האחרון של כל סימון ("like:12", "dt:12", "da:3"), לסנכרון עם המחשב
   archiveSeeded?: boolean                    // הניתוח שנעשה בטלפון לפני שהיה קובץ גיבוי קבוע כבר נכתב אליו
+  // סנכרון דרך כרטיס הזיכרון: התיקייה kauto-sync (הרשאה קבועה), ומה כבר נקלט ממנה / נכתב אליה
+  cardSync?: { uri: string; dirId: string; path?: string; pcAt?: number; pcMarksMtime?: number; phoneMarksSig?: string; archiveSize?: number; lastCheck?: number; lastMsg?: string; lastError?: string }
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
@@ -138,6 +145,7 @@ async function persist() {
     localStorage.setItem(KEY, JSON.stringify(smallState()))
     scheduleFps()
     scheduleStateBackup()
+    scheduleCardMarks()
   } catch (e) { saveError(e) }
 }
 /** בפתיחה: הנתונים הגדולים מ-IndexedDB (אם כבר הומרו), אחרת מצב "ישן" עד הסריקה הראשונה */
@@ -262,6 +270,106 @@ async function backupState() {
     await writeBytes(io, 'state.bin', pack({ small: smallState(), big }))
   } catch (e) { saveError(e) }
 }
+
+/* ----------------------------- סנכרון דרך כרטיס הזיכרון ----------------------------- */
+// המחשב כותב לתיקייה kauto-sync בכרטיס את הניתוח (manifest.json, vectors.bin, acts.bin), את הסימונים (pc-marks.json),
+// ובסוף sync.json עם הגדלים. הטלפון קולט לבד כשיש ייצוא חדש יותר (בפתיחה ובחזרה לאפליקציה), כותב לשם את הסימונים שלו
+// (phone-marks.json, המחשב קולט), ומגבה לשם את הניתוח שלו ואת ההגדרות (שורדים גם הסרה של האפליקציה)
+let cardBusy = false
+const cardIO = (): BackupIO | null => {
+  const cs = st.cardSync; if (!cs) return null
+  return { write: (name, data, append) => Native.syncWrite({ uri: cs.uri, dirId: cs.dirId, name, data, append }), read: (name, offset, length) => Native.syncRead({ uri: cs.uri, dirId: cs.dirId, name, offset, length }) }
+}
+const cardStat = async (name: string) => { const cs = st.cardSync; if (!cs) return { exists: false } as { exists: boolean; size?: number; modified?: number }; try { return await Native.syncStat({ uri: cs.uri, dirId: cs.dirId, name }) } catch { return { exists: false } } }
+const utf8 = (u: Uint8Array) => new TextDecoder().decode(u)
+const fileLike = (name: string, u: Uint8Array) => ({ name, text: async () => utf8(u), arrayBuffer: async () => u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) }) as unknown as File
+const emitSync = (msg: string) => window.dispatchEvent(new CustomEvent('kauto-sync', { detail: msg }))
+function cardStatus() {
+  const cs = st.cardSync
+  return cs ? { configured: true, path: cs.path || null, pcAt: cs.pcAt || null, lastCheck: cs.lastCheck || null, lastMsg: cs.lastMsg || '', lastError: cs.lastError || '' } : { configured: false }
+}
+/** בחירת התיקייה בכרטיס (פעם אחת). אחרי התקנה מחדש: משחזר מהכרטיס את הניתוח וההגדרות של הטלפון */
+async function setupCardSync() {
+  const r = await Native.pickFolder()
+  if (r.cancelled || !r.uri) return cardStatus()
+  const s0 = await Native.syncSetup({ uri: r.uri })
+  st.cardSync = { uri: r.uri, dirId: s0.dirId, path: s0.path }
+  save()
+  await restoreFromCard()
+  await checkCardSync(true)
+  return cardStatus()
+}
+async function restoreFromCard() {
+  const cs = st.cardSync; if (!cs) return
+  const meta = await idbGet('local-meta').catch(() => null)
+  if (!meta?.chunks) {
+    const c = await Native.syncCopy({ uri: cs.uri, dirId: cs.dirId, name: 'phone-analysis.jsonl', backup: ARCHIVE, toCard: false }).catch(() => null)
+    if (c?.copied) { await restorePhoneAnalysis(); if (restoredMsg) emitSync(`שוחזר מהכרטיס: ${restoredMsg}`); restoredMsg = '' }
+  }
+  // התקנה חדשה (אין סימונים ואין ייבוא): ההגדרות והסימונים מהגיבוי בכרטיס, ופתיחה מחדש של הממשק
+  const fresh = !((st.likes || []).length || st.disT.length || st.disA.length || st.vec || Object.keys(st.styles).length || Object.keys(st.liveMarks || {}).length)
+  if (fresh) {
+    const b = await readBytes(cardIO()!, 'phone-state.bin').catch(() => null), o = b && unpack(b)
+    if (o?.small && o?.big) { localStorage.setItem(KEY, JSON.stringify({ ...o.small, cardSync: st.cardSync })); await idbSet(BIG, o.big); location.reload() }
+  }
+}
+/** בדיקה: ייצוא חדש מהמחשב, סימונים מהמחשב, כתיבת הסימונים של הטלפון, וגיבוי לכרטיס */
+async function checkCardSync(force = false) {
+  const cs = st.cardSync, io = cardIO()
+  if (!cs || !io || cardBusy) return cardStatus()
+  cardBusy = true
+  const msgs: string[] = []
+  try {
+    // 1. ניתוח מהמחשב: רק כש-sync.json חדש יותר והגדלים של כל הקבצים תואמים (ייצוא שלם)
+    if ((await cardStat('sync.json')).exists) {
+      const sb = await readBytes(io, 'sync.json'), meta = sb ? JSON.parse(utf8(sb)) : null
+      if (meta?.createdAt && meta.createdAt !== cs.pcAt) {
+        let whole = true
+        for (const [f, sz] of Object.entries(meta.files || {})) { const x = await cardStat(f); if (!x.exists || x.size !== sz) whole = false }
+        if (whole) {
+          const man = await readBytes(io, 'manifest.json'), vec = await readBytes(io, 'vectors.bin'), acts = meta.files?.['acts.bin'] ? await readBytes(io, 'acts.bin') : null
+          if (man && vec) {
+            const r = await importAnalysis(fileLike('manifest.json', man), fileLike('vectors.bin', vec), () => {}, acts ? fileLike('acts.bin', acts) : undefined)
+            cs.pcAt = meta.createdAt
+            msgs.push(`ניתוח מהמחשב (${r.claimed} שירים)`)
+          }
+        }
+      }
+    }
+    // 2. סימונים מהמחשב
+    const pm = await cardStat('pc-marks.json')
+    if (pm.exists && pm.modified !== cs.pcMarksMtime) {
+      const b = await readBytes(io, 'pc-marks.json')
+      if (b) { const r = await applyMarks(JSON.parse(utf8(b))); cs.pcMarksMtime = pm.modified; if (r.applied) msgs.push(`${r.applied} סימונים מהמחשב`) }
+    }
+    // 3-4. הסימונים של הטלפון והגיבוי
+    await writePhoneMarksToCard()
+    await backupToCard()
+    cs.lastCheck = Date.now(); cs.lastError = ''
+    if (msgs.length) cs.lastMsg = msgs.join(', ')
+  } catch (e: any) { cs.lastError = String(e?.message || e) } finally { cardBusy = false; save() }
+  if (msgs.length) emitSync(`סונכרן מהכרטיס: ${msgs.join(', ')}`)
+  return cardStatus()
+}
+const phoneMarksSig = () => `${Object.values(st.markTs || {}).reduce((a, b) => Math.max(a, b), 0)}|${(st.likes || []).length}|${st.disT.length}|${st.disA.length}|${Object.keys(st.liveMarks || {}).length}|${Object.keys(st.styles).length}`
+async function writePhoneMarksToCard() {
+  const cs = st.cardSync, io = cardIO(); if (!cs || !io || legacyIds || pendingKeyed) return
+  const sig = phoneMarksSig(); if (sig === cs.phoneMarksSig) return
+  await writeBytes(io, 'phone-marks.json', new TextEncoder().encode(JSON.stringify(await marksPayload())))
+  cs.phoneMarksSig = sig; save()
+}
+async function backupToCard() {
+  const cs = st.cardSync; if (!cs || !hasBackup()) return
+  await backupState()
+  await Native.syncCopy({ uri: cs.uri, dirId: cs.dirId, name: 'phone-state.bin', backup: 'state.bin', toCard: true }).catch(() => null)
+  const size = (await Native.backupRead({ name: ARCHIVE, offset: 0, length: 0 }).catch(() => null))?.size ?? 0
+  if (size && size !== cs.archiveSize) {
+    const c = await Native.syncCopy({ uri: cs.uri, dirId: cs.dirId, name: 'phone-analysis.jsonl', backup: ARCHIVE, toCard: true }).catch(() => null)
+    if (c?.copied) cs.archiveSize = size
+  }
+}
+let cardMarksT: number | undefined
+const scheduleCardMarks = () => { if (!st.cardSync) return; window.clearTimeout(cardMarksT); cardMarksT = window.setTimeout(() => { void writePhoneMarksToCard().catch(() => {}) }, 20000) }
 
 /* --------------------------------- ספרייה --------------------------------- */
 let raw: RawTrack[] = []
@@ -1275,6 +1383,11 @@ const api: Record<string, any> = {
   openWith: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path })).ok },
   shareTrack: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path, share: true })).ok },
   showInFolder: async (path: string) => { try { return (await Native.openFolder({ path: path.slice(0, path.lastIndexOf('/')) })).ok } catch { return false } },
+  // סנכרון דרך כרטיס הזיכרון (אותם שמות כמו במחשב; התוצאה שונה במבנה)
+  cardSyncStatus: async () => cardStatus(),
+  cardSyncChoose: async () => setupCardSync(),
+  cardSyncOff: async () => { st.cardSync = undefined; save(); return cardStatus() },
+  cardSyncNow: async () => ({ status: await checkCardSync(true) }),
   // מחיקת שיר מהטלפון (אנדרואיד מבקש אישור). אחרי מחיקה השיר יוצא מהספרייה
   deleteTrack: async (trackId: number) => {
     const t = byId.get(trackId); if (!t) return { deleted: false }
@@ -1320,7 +1433,12 @@ export async function installAndroidApi() {
   await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
   await loadBig()
   try { void (navigator as any).storage?.persist?.() } catch { /* ignore */ } // מבקשים מהמערכת לא למחוק את האחסון
-  document.addEventListener('visibilitychange', () => { if (document.hidden) void backupState() })
+  let visT: number | undefined
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { void backupState(); void writePhoneMarksToCard().catch(() => {}); return }
+    // חזרה לאפליקציה: אולי הכרטיס עודכן במחשב בינתיים
+    window.clearTimeout(visT); visT = window.setTimeout(() => { void checkCardSync() }, 1500)
+  })
   ;(window as any).electronAPI = api
   ;(window as any).__kauto = {
     isAndroid: true,
@@ -1342,6 +1460,8 @@ export async function installAndroidApi() {
   await restorePhoneAnalysis()
   // ברקע: גיבוי ראשון לנתונים שנוצרו לפני שהיה גיבוי
   window.setTimeout(() => { void (async () => { try { await backupPc(true); await seedArchive(); await backupState() } catch { /* ננסה בפתיחה הבאה */ } })() }, 8000)
+  // סנכרון דרך הכרטיס (אם הוגדר): בדיקה כמה שניות אחרי הפתיחה
+  window.setTimeout(() => { void checkCardSync() }, 3000)
   // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)
   try { nativeState = await Native.analysisStatus(); await drainNow(); await pushAutoTodo(true) } catch { /* בלי ניתוח בטלפון */ }
 }

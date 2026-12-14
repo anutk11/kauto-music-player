@@ -678,6 +678,143 @@ public class MediaLibraryPlugin extends Plugin {
         call.resolve(r);
     }
 
+    /* ------------------- סנכרון דרך כרטיס הזיכרון: תיקיית kauto-sync ------------------- */
+    // המשתמש בוחר פעם אחת את תיקיית המוזיקה בכרטיס (הרשאה קבועה לתיקייה). כאן: מציאת/יצירת kauto-sync בתוכה, וקריאה/כתיבה של קבצים בה.
+    // כל הפעולות על תיקייה שנבחרה עם הרשאה קבועה, כך שאין צורך בהרשאת אחסון כללית
+    private static final String SYNC_DIR = "kauto-sync";
+
+    private String childId(Uri tree, String parentId, String name) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+        String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME };
+        try (Cursor c = getContext().getContentResolver().query(children, cols, null, null, null)) {
+            while (c != null && c.moveToNext()) if (name.equalsIgnoreCase(c.getString(1))) return c.getString(0);
+        }
+        return null;
+    }
+
+    private Uri syncFile(PluginCall call, String name, boolean create) throws Exception {
+        if (name == null || !name.matches("[a-zA-Z0-9._-]+")) throw new IllegalArgumentException("שם קובץ לא תקין");
+        Uri tree = Uri.parse(call.getString("uri"));
+        String dirId = call.getString("dirId");
+        String id = childId(tree, dirId, name);
+        if (id != null) return DocumentsContract.buildDocumentUriUsingTree(tree, id);
+        if (!create) return null;
+        return DocumentsContract.createDocument(getContext().getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, dirId), "application/octet-stream", name);
+    }
+
+    /** אחרי בחירת התיקייה: מוצא את kauto-sync בתוכה (או שהיא עצמה kauto-sync), ויוצר אותה אם אין */
+    @PluginMethod
+    public void syncSetup(PluginCall call) {
+        new Thread(() -> {
+            try {
+                Uri tree = Uri.parse(call.getString("uri"));
+                String rootId = DocumentsContract.getTreeDocumentId(tree);
+                String dirId = null, rootName = null;
+                try (Cursor c = getContext().getContentResolver().query(DocumentsContract.buildDocumentUriUsingTree(tree, rootId), new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null)) {
+                    if (c != null && c.moveToFirst()) rootName = c.getString(0);
+                }
+                if (SYNC_DIR.equalsIgnoreCase(rootName)) dirId = rootId;
+                if (dirId == null) dirId = childId(tree, rootId, SYNC_DIR);
+                if (dirId == null) {
+                    Uri made = DocumentsContract.createDocument(getContext().getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, rootId), DocumentsContract.Document.MIME_TYPE_DIR, SYNC_DIR);
+                    if (made == null) throw new IllegalStateException("לא ניתן ליצור את התיקייה kauto-sync");
+                    dirId = DocumentsContract.getDocumentId(made);
+                }
+                JSObject r = new JSObject(); r.put("dirId", dirId); r.put("path", pathFromDocId(dirId)); call.resolve(r);
+            } catch (Exception e) { call.reject("syncSetup: " + e.getMessage()); }
+        }).start();
+    }
+
+    /** גודל וזמן שינוי של קובץ בתיקיית הסנכרון. exists=false גם כשהכרטיס לא מחובר */
+    @PluginMethod
+    public void syncStat(PluginCall call) {
+        new Thread(() -> {
+            JSObject r = new JSObject();
+            try {
+                Uri f = syncFile(call, call.getString("name"), false);
+                if (f == null) { r.put("exists", false); call.resolve(r); return; }
+                try (Cursor c = getContext().getContentResolver().query(f, new String[] { DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED }, null, null, null)) {
+                    if (c != null && c.moveToFirst()) { r.put("exists", true); r.put("size", c.getLong(0)); r.put("modified", c.getLong(1)); }
+                    else r.put("exists", false);
+                }
+            } catch (Exception e) { r.put("exists", false); r.put("error", String.valueOf(e.getMessage())); }
+            call.resolve(r);
+        }).start();
+    }
+
+    /** קריאה של גוש מקובץ בתיקיית הסנכרון (base64), עם קפיצה ישירה למיקום */
+    @PluginMethod
+    public void syncRead(PluginCall call) {
+        final long offset = call.getData().optLong("offset", 0L);
+        final int length = call.getInt("length", 3 * 1024 * 1024);
+        new Thread(() -> {
+            JSObject r = new JSObject();
+            try {
+                Uri f = syncFile(call, call.getString("name"), false);
+                if (f == null) { r.put("exists", false); r.put("size", 0); r.put("data", ""); call.resolve(r); return; }
+                try (android.os.ParcelFileDescriptor pfd = getContext().getContentResolver().openFileDescriptor(f, "r");
+                     java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                    long size = pfd.getStatSize();
+                    java.nio.channels.FileChannel ch = in.getChannel();
+                    ch.position(offset);
+                    int n = (int) Math.max(0, Math.min(length, size - offset));
+                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(n);
+                    while (buf.hasRemaining() && ch.read(buf) > 0) { /* ממשיכים לקרוא */ }
+                    r.put("exists", true); r.put("size", size);
+                    r.put("data", android.util.Base64.encodeToString(buf.array(), 0, buf.position(), android.util.Base64.NO_WRAP));
+                }
+                call.resolve(r);
+            } catch (Exception e) { call.reject("syncRead: " + e.getMessage()); }
+        }).start();
+    }
+
+    /** כתיבה לקובץ בתיקיית הסנכרון (נוצר אם אין). append=false מחליף את התוכן */
+    @PluginMethod
+    public void syncWrite(PluginCall call) {
+        final String data = call.getString("data", "");
+        final boolean append = Boolean.TRUE.equals(call.getBoolean("append", false));
+        new Thread(() -> {
+            try {
+                Uri f = syncFile(call, call.getString("name"), true);
+                if (f == null) throw new IllegalStateException("לא ניתן ליצור קובץ בכרטיס");
+                byte[] bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+                try (OutputStream o = getContext().getContentResolver().openOutputStream(f, append ? "wa" : "wt")) {
+                    if (o == null) throw new IllegalStateException("לא ניתן לכתוב לכרטיס");
+                    o.write(bytes);
+                }
+                call.resolve();
+            } catch (Exception e) { call.reject("syncWrite: " + e.getMessage()); }
+        }).start();
+    }
+
+    /** העתקה ישירה (בלי לעבור דרך הממשק) בין קובץ גיבוי של האפליקציה לבין קובץ בתיקיית הסנכרון. toCard=true: מהאפליקציה לכרטיס */
+    @PluginMethod
+    public void syncCopy(PluginCall call) {
+        final boolean toCard = Boolean.TRUE.equals(call.getBoolean("toCard", true));
+        final String backupName = call.getString("backup");
+        new Thread(() -> {
+            try {
+                File local = backupFile(backupName);
+                Uri f = syncFile(call, call.getString("name"), toCard);
+                if (f == null) { JSObject r = new JSObject(); r.put("copied", false); call.resolve(r); return; }
+                long n = 0;
+                synchronized (AnalysisService.LOCK) {
+                    if (toCard) {
+                        if (!local.exists()) { JSObject r = new JSObject(); r.put("copied", false); call.resolve(r); return; }
+                        try (InputStream in = new java.io.FileInputStream(local); OutputStream o = getContext().getContentResolver().openOutputStream(f, "wt")) {
+                            byte[] buf = new byte[1 << 16]; int k; while ((k = in.read(buf)) > 0) { o.write(buf, 0, k); n += k; }
+                        }
+                    } else {
+                        try (InputStream in = getContext().getContentResolver().openInputStream(f); OutputStream o = new FileOutputStream(local)) {
+                            byte[] buf = new byte[1 << 16]; int k; while ((k = in.read(buf)) > 0) { o.write(buf, 0, k); n += k; }
+                        }
+                    }
+                }
+                JSObject r = new JSObject(); r.put("copied", true); r.put("bytes", n); call.resolve(r);
+            } catch (Exception e) { call.reject("syncCopy: " + e.getMessage()); }
+        }).start();
+    }
+
     /* ------------------- קובץ שנפתח מבחוץ ("פתח באמצעות") ------------------- */
     /**
      * מזהה את הקובץ: מספר ב-MediaStore, נתיב בכרטיס, או שם וגודל. אם אי אפשר לדעת איפה הוא (למשל קובץ מוואטסאפ),

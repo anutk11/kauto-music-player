@@ -83,6 +83,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   recImportMarks: () => ipcRenderer.invoke('rec-import-marks'),
   recExportMarks: () => ipcRenderer.invoke('rec-export-marks'),
   onRecProgress: listen('rec-progress'),
+  cardSyncStatus: () => ipcRenderer.invoke('card-sync-status'),
+  cardSyncChoose: () => ipcRenderer.invoke('card-sync-choose'),
+  cardSyncOff: () => ipcRenderer.invoke('card-sync-off'),
+  cardSyncNow: () => ipcRenderer.invoke('card-sync-now'),
+  onCardSync: listen('card-sync'),
 
   moveTrack: (trackId: number, artistId: number | null, newName?: string) => ipcRenderer.invoke('move-track', trackId, artistId, newName),
 })

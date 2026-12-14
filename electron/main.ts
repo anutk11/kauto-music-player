@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 import * as mm from 'music-metadata'
 import { setupDB } from './db'
 import { createScanner } from './rec/scanner'
+import { createCardSync } from './cardSync'
 import { fingerprintFile } from './rec/fingerprint'
 import { findDuplicateGroups } from './artistDupes'
 import { cleanName } from './rec/marks'
@@ -312,6 +313,18 @@ app.whenReady().then(() => {
   // אינדקס התיקיות לחיפוש (ראו search-library). מתאפס בכל שינוי בספרייה, כולל קבצים שהוזזו (אותו מספר שירים, נתיבים אחרים)
   let dirIdx: { key: string; dirs: Map<string, number> } | null = null
   setTimeout(() => scanner.warm(), 4000) // בניית אינדקס התור החכם ברקע, אחרי שהחלון עלה
+  // סנכרון עם הטלפון דרך כרטיס הזיכרון
+  const cardSync = createCardSync(db, scanner, (s) => win?.webContents.send('card-sync', s))
+  cardSync.start()
+  ipcMain.handle('card-sync-status', () => cardSync.status())
+  ipcMain.handle('card-sync-choose', async () => {
+    if (!win) return null
+    const r = await dialog.showOpenDialog(win, { title: 'בחר את תיקיית המוזיקה בכרטיס הזיכרון', properties: ['openDirectory'] })
+    if (r.canceled || !r.filePaths[0]) return null
+    return cardSync.setRoot(r.filePaths[0])
+  })
+  ipcMain.handle('card-sync-off', () => cardSync.setRoot(null))
+  ipcMain.handle('card-sync-now', async () => { await cardSync.importPhoneMarks().catch(() => null); const r = await cardSync.exportNow(true); return { ...r, status: await cardSync.status() } })
   ipcMain.handle('rec-summary', () => scanner.summary())
   ipcMain.handle('rec-set-auto-scan', (_e, on: boolean) => scanner.setAutoScan(!!on))
   ipcMain.handle('rec-start', (_e, limit: number) => scanner.start(limit || 0))

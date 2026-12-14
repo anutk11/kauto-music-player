@@ -866,6 +866,27 @@ export default function App() {
     const t = window.setTimeout(() => setImportOpen(true), 350);
     return () => window.clearTimeout(t);
   }, [settingsOn]);
+  // סנכרון דרך כרטיס הזיכרון: מצב (נטען כשההגדרות פתוחות), ועדכונים מהמחשב / הודעות מהטלפון
+  const [cardSt, setCardSt] = useState<any>(null);
+  const [cardBusy, setCardBusy] = useState(false);
+  useEffect(() => { if (settingsOn) (api as any).cardSyncStatus?.().then(setCardSt).catch(() => {}); }, [settingsOn]);
+  useEffect(() => {
+    if (!isAndroid) { (window as any).electronAPI.onCardSync?.((s0: any) => setCardSt(s0)); return; }
+    const on = (e: any) => { showToastRef.current(String(e.detail || '')); (api as any).cardSyncStatus?.().then(setCardSt).catch(() => {}); };
+    window.addEventListener('kauto-sync', on);
+    return () => window.removeEventListener('kauto-sync', on);
+  }, []);
+  const cardAct = async (what: 'choose' | 'now' | 'off') => {
+    const a = api as any;
+    setCardBusy(true);
+    try {
+      if (what === 'choose') { const s0 = await a.cardSyncChoose(); if (s0) setCardSt(s0); }
+      else if (what === 'off') setCardSt(await a.cardSyncOff());
+      else { const r = await a.cardSyncNow(); if (r?.status) setCardSt(r.status); if (r?.ok === false && r.reason === 'notConnected') showToastRef.current('הכרטיס לא מחובר כרגע'); else if (!isAndroid && r?.ok) showToastRef.current(`נכתב לכרטיס: ${r.count ?? ''} שירים מנותחים`); }
+    } catch (e: any) { showToastRef.current(String(e?.message || e)); }
+    finally { setCardBusy(false); }
+  };
+  const fmtTime = (t?: number | null) => (t ? new Date(t).toLocaleString('he-IL', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'עוד לא');
   /** בטלפון: דף שכבה מעל הדף הנוכחי; במחשב: דף רגיל */
   const openSettings = () => { if (window.innerWidth < 768) { setShowNow(false); setShowQueue(false); setPage('settings'); } else goTo('settings'); };
   const goTo = (v: View) => { setView(v); setPage(null); setShowNow(false); setShowQueue(false); mainRef.current?.scrollTo(0, 0); };
@@ -1618,7 +1639,7 @@ export default function App() {
             <div className="p-3 sm:p-6 max-w-[760px] mx-auto space-y-4 pb-10">
               <h1 className="text-2xl sm:text-3xl font-black">הגדרות</h1>
               <div className="flex flex-wrap gap-2 text-sm">
-                {[['set-play', 'נגינה'], ['set-view', 'תצוגה'], ['set-manage', 'ניהול'], ['set-smart', 'תור חכם'], ...(isAndroid ? [['set-analysis', 'ניתוח שירים']] : [])].map(([id, l]) => (
+                {[['set-play', 'נגינה'], ['set-view', 'תצוגה'], ['set-manage', 'ניהול'], ['set-sync', 'סנכרון'], ['set-smart', 'תור חכם'], ...(isAndroid ? [['set-analysis', 'ניתוח שירים']] : [])].map(([id, l]) => (
                   <button key={id} onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })} className="px-3 py-1.5 rounded-full bg-[#2a2a2a] hover:bg-[#333]">{l}</button>
                 ))}
               </div>
@@ -1685,6 +1706,35 @@ export default function App() {
                     <Sparkles size={16} className="text-[#b3b3b3]" /> מעבדה (ניסיוני)
                   </button>
                 )}
+              </section>
+              <section id="set-sync" className="bg-[#181818] rounded-xl p-4 text-sm">
+                <div className="font-bold text-base mb-1">סנכרון דרך כרטיס הזיכרון</div>
+                <div className="text-[#b3b3b3] mb-3">{isAndroid
+                  ? 'הטלפון קולט לבד את הניתוח והסימונים שהמחשב כותב לכרטיס, ושולח אליו את הסימונים שלו. הניתוח וההגדרות של הטלפון מגובים בכרטיס (שורדים גם הסרה של האפליקציה). בחר את תיקיית המוזיקה בכרטיס, אותה תיקייה שבחרת במחשב.'
+                  : 'המחשב כותב לכרטיס את הניתוח והסימונים (בתיקייה kauto-sync) אחרי כל ניתוח ושינוי, והטלפון קולט אותם לבד. הסימונים מהטלפון חוזרים למחשב באותה דרך. בחר את תיקיית המוזיקה בכרטיס.'}</div>
+                {(cardSt?.root || cardSt?.configured) && (
+                  <div className="space-y-1 text-xs text-[#b3b3b3] mb-3 bg-[#1f1f1f] rounded-lg p-3">
+                    <div className="truncate">תיקייה: <span dir="ltr">{cardSt.root || cardSt.path || 'נבחרה'}</span></div>
+                    {isAndroid ? (
+                      <>
+                        <div>ייבוא אחרון מהמחשב: {fmtTime(cardSt.pcAt)}</div>
+                        <div>בדיקה אחרונה: {fmtTime(cardSt.lastCheck)}{cardSt.lastMsg ? ` · ${cardSt.lastMsg}` : ''}</div>
+                        {cardSt.lastError && <div className="text-[#f3727f]">שגיאה: {cardSt.lastError}</div>}
+                      </>
+                    ) : (
+                      <>
+                        <div className={cardSt.connected ? 'text-[#1ed760]' : ''}>{cardSt.connected ? 'הכרטיס מחובר' : 'הכרטיס לא מחובר כרגע: הסנכרון יקרה לבד כשיחובר'}</div>
+                        <div>נכתב לכרטיס: {fmtTime(cardSt.lastExport)}{cardSt.count ? ` (${cardSt.count} שירים)` : ''}{cardSt.needsExport ? ' · יש שינויים שעוד לא נכתבו' : ''}</div>
+                        <div>סימונים מהטלפון: {fmtTime(cardSt.lastPhoneMarks)}{cardSt.phoneApplied ? ` (${cardSt.phoneApplied} עודכנו)` : ''}</div>
+                      </>
+                    )}
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <button disabled={cardBusy} onClick={() => cardAct('choose')} className="bg-white text-black font-bold px-4 py-1.5 rounded-full disabled:opacity-50">{cardSt?.root || cardSt?.configured ? 'החלף תיקייה' : 'בחר תיקייה בכרטיס'}</button>
+                  {(cardSt?.root || cardSt?.configured) && <button disabled={cardBusy} onClick={() => cardAct('now')} className="bg-[#3a3a3a] hover:bg-[#444] px-4 py-1.5 rounded-full disabled:opacity-50">{cardBusy ? 'מסנכרן…' : 'סנכרן עכשיו'}</button>}
+                  {(cardSt?.root || cardSt?.configured) && <button disabled={cardBusy} onClick={() => cardAct('off')} className="text-[#b3b3b3] underline px-2 disabled:opacity-50">הפסק סנכרון</button>}
+                </div>
               </section>
               <section id="set-smart" className="bg-[#181818] rounded-xl p-4">
             <div className="font-black text-xl mb-1">הגדרות תור חכם</div>
