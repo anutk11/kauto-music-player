@@ -8,6 +8,7 @@ import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, scoreBySession, dropCopies, RECENT_SEEDS, SESSION_MAX, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { fuzzyFilter, prepCache, queryVariants, matchScore } from '../../electron/rec/fuzzy'
 import { FLOW_DIMS, flowOf, orderByFlow, type Flow } from '../../electron/rec/flow'
 import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
@@ -374,6 +375,7 @@ let cardMarksT: number | undefined
 const scheduleCardMarks = () => { if (!st.cardSync) return; window.clearTimeout(cardMarksT); cardMarksT = window.setTimeout(() => { void writePhoneMarksToCard().catch(() => {}) }, 20000) }
 
 /* --------------------------------- ספרייה --------------------------------- */
+const P = prepCache() // שדות מנורמלים לחיפוש
 let raw: RawTrack[] = []
 let tracks: Track[] = []
 let byId = new Map<number, Track>()
@@ -1338,9 +1340,10 @@ const api: Record<string, any> = {
   getArtistTracks: async (id: number) => tracks.filter((t) => t.artist_id === id).sort(sortArtistTracks),
   getTracksByArtists: async (ids: number[]) => { const s = new Set(ids || []); return tracks.filter((t) => s.has(t.artist_id)) },
   getAllTracks: async () => shuffled(tracks).slice(0, 3000),
+  // חיפוש סלחני (ניקוד, אותיות סופיות, שגיאות הקלדה, מקלדת בשפה הלא נכונה)
   search: async (query: string) => {
-    const q = (query || '').trim().toLowerCase(); if (!q) return { artists: [], tracks: [] }
-    return { artists: artists.filter((a) => a.name.toLowerCase().includes(q)).slice(0, 60), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q) || t.album.toLowerCase().includes(q)).slice(0, 300) }
+    const q = (query || '').trim(); if (!q) return { artists: [], tracks: [] }
+    return { artists: fuzzyFilter(q, artists, (a) => [P(a.name)], 60), tracks: fuzzyFilter(q, tracks, (t) => [P(t.title), P(t.artist_name), P(t.album)], 300) }
   },
   // גיבוי כשאין שיר מנותח: אקראי, אמן אחד לכל היותר במקבץ, ובלי האמנים שכרגע בתור
   getRadioTracks: async (avoidArtistIds: number[], excludeIds: number[], limit = 20, opts?: { analyzedOnly?: boolean; lastArtistId?: number | null }) => {
@@ -1386,16 +1389,19 @@ const api: Record<string, any> = {
   getPlaylistTracks: async (id: number) => { const p = st.playlists.find((x) => x.id === id); if (!p) return []; const s = new Set(p.artist_ids); return tracks.filter((t) => s.has(t.artist_id)).sort((a, b) => collator.compare(a.artist_name, b.artist_name) || sortArtistTracks(a, b)) },
 
   searchLibrary: async (query: string) => {
-    const q = (query || '').trim().toLowerCase(); if (!q) return { folders: [], tracks: [] }
-    const tokens = q.split(/\s+/).filter(Boolean)
+    const q = (query || '').trim(); if (!q) return { folders: [], tracks: [] }
+    const variants = queryVariants(q)
     const folders: any[] = []
-    for (const [d, n] of getDirIndex()) {
-      const name = baseName(d) || d, low = name.toLowerCase()
-      if (!tokens.every((t) => low.includes(t))) continue
-      folders.push({ path: d, name, parent: baseName(d.slice(0, d.lastIndexOf('/'))), track_count: n, rank: low === q ? 0 : low.startsWith(tokens[0]) ? 1 : 2 })
+    for (const typos of [false, true]) {
+      for (const [d, n] of getDirIndex()) {
+        const name = baseName(d) || d, sc = matchScore(variants, [P(name)], typos)
+        if (sc > 0) folders.push({ path: d, name, parent: baseName(d.slice(0, d.lastIndexOf('/'))), track_count: n, rank: -sc })
+      }
+      if (folders.length >= 5) break
+      folders.length = 0
     }
     folders.sort((a, b) => a.rank - b.rank || b.track_count - a.track_count || a.path.length - b.path.length)
-    return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q)).slice(0, 150) }
+    return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks: fuzzyFilter(q, tracks, (t) => [P(t.title), P(t.artist_name)], 150) }
   },
   browseFolder: async (dir: string | null) => {
     const rs = roots()

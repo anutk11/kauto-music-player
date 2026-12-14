@@ -12,6 +12,7 @@ import { createCardSync } from './cardSync'
 import { fingerprintFile } from './rec/fingerprint'
 import { findDuplicateGroups } from './artistDupes'
 import { cleanName } from './rec/marks'
+import { fuzzyFilter, prepCache, queryVariants, matchScore } from './rec/fuzzy'
 
 // שגיאה לא-מטופלת בתהליך הראשי (למשל net.fetch שנתקל בכותרת HTTP עם עברית גולמית) לא תקפיץ חלון שגיאה שחוסם הכול,
 // כי החלון הזה עצר את כל כתיבת תוצאות הסריקה. במקום זה נרשמת שורה בקובץ errors.log בתיקיית הנתונים של האפליקציה.
@@ -787,17 +788,23 @@ app.whenReady().then(() => {
 
   ipcMain.handle('get-all-tracks', () => db.prepare(`${TRACK_SELECT} ORDER BY RANDOM() LIMIT 3000`).all())
 
+  // חיפוש סלחני (ניקוד, אותיות סופיות, שגיאות הקלדה, מקלדת בשפה הלא נכונה). הספרייה נשמרת בזיכרון כמה שניות בזמן הקלדה
+  const P = prepCache()
+  let searchRows: { at: number; artists: any[]; tracks: any[] } | null = null
+  const searchData = () => {
+    if (searchRows && Date.now() - searchRows.at < 8000) return searchRows
+    return (searchRows = {
+      at: Date.now(),
+      artists: db.prepare('SELECT a.*, (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = a.id) AS track_count FROM artists a').all() as any[],
+      tracks: db.prepare(TRACK_SELECT).all() as any[],
+    })
+  }
   ipcMain.handle('search', (_e, query: string) => {
     const raw = (query || '').trim()
     if (!raw) return { artists: [], tracks: [] }
-    const q = `%${likeEsc(raw)}%`
-    const artists = db
-      .prepare(
-        `SELECT a.*, (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = a.id) AS track_count
-         FROM artists a WHERE a.name LIKE ? ESCAPE '!' ORDER BY a.name COLLATE NOCASE LIMIT 60`,
-      )
-      .all(q)
-    const tracks = db.prepare(`${TRACK_SELECT} WHERE t.title LIKE ? ESCAPE '!' OR a.name LIKE ? ESCAPE '!' OR t.album LIKE ? ESCAPE '!' LIMIT 300`).all(q, q, q)
+    const d = searchData()
+    const artists = fuzzyFilter(raw, d.artists, (a) => [P(a.name)], 60)
+    const tracks = fuzzyFilter(raw, d.tracks, (t) => [P(t.title), P(t.artist_name), P(t.album)], 300)
     return { artists, tracks }
   })
 
@@ -897,17 +904,19 @@ app.whenReady().then(() => {
   ipcMain.handle('search-library', (_e, query: string) => {
     const q = (query || '').trim().toLowerCase()
     if (!q) return { folders: [], tracks: [] }
-    const tokens = q.split(/\s+/).filter(Boolean)
+    const variants = queryVariants(q)
     const folders: { path: string; name: string; parent: string; track_count: number; rank: number }[] = []
-    for (const [d, n] of getDirIndex()) {
-      const name = path.basename(d) || d
-      const low = name.toLowerCase()
-      if (!tokens.every((t) => low.includes(t))) continue
-      folders.push({ path: d, name, parent: path.basename(path.dirname(d)), track_count: n, rank: low === q ? 0 : low.startsWith(tokens[0]) ? 1 : 2 })
+    for (const typos of [false, true]) {
+      for (const [d, n] of getDirIndex()) {
+        const name = path.basename(d) || d
+        const sc = matchScore(variants, [P(name)], typos)
+        if (sc > 0) folders.push({ path: d, name, parent: path.basename(path.dirname(d)), track_count: n, rank: -sc })
+      }
+      if (folders.length >= 5) break
+      folders.length = 0
     }
     folders.sort((a, b) => a.rank - b.rank || b.track_count - a.track_count || a.path.length - b.path.length)
-    const like = `%${likeEsc(q)}%`
-    const tracks = db.prepare(`${TRACK_SELECT} WHERE t.title LIKE ? ESCAPE '!' OR a.name LIKE ? ESCAPE '!' LIMIT 150`).all(like, like)
+    const tracks = fuzzyFilter(q, searchData().tracks, (t) => [P(t.title), P(t.artist_name)], 150)
     return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks }
   })
 
