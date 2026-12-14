@@ -381,6 +381,35 @@ app.whenReady().then(() => {
     }
     return out
   })
+  /* ------------------------- השמעות ודף הבית ------------------------- */
+  // נקרא כשעוברים משיר: כמה שניות הושמעו בפועל ואיזה חלק מהשיר
+  ipcMain.handle('record-play', (_e, trackId: number, secs: number, frac: number) => {
+    const id = Number(trackId); if (!Number.isFinite(id) || !(secs >= 0)) return false
+    const played = secs >= 30 || frac >= 0.5, full = frac >= 0.8, quick = !played && secs < 30
+    if (!played && !quick) return false
+    db.prepare(`INSERT INTO play_stats (track_id, plays, full_plays, quick_skips, last_played) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET plays = plays + excluded.plays, full_plays = full_plays + excluded.full_plays, quick_skips = quick_skips + excluded.quick_skips,
+      last_played = COALESCE(excluded.last_played, last_played)`).run(id, played ? 1 : 0, full ? 1 : 0, quick ? 1 : 0, played ? Date.now() : null)
+    return true
+  })
+  ipcMain.handle('home-data', () => {
+    const sel = `${TRACK_SELECT} JOIN play_stats p ON p.track_id = t.id`
+    const recent = db.prepare(`${sel} WHERE p.plays > 0 AND p.last_played IS NOT NULL ORDER BY p.last_played DESC LIMIT 16`).all()
+    const most = db.prepare(`${sel} WHERE p.plays >= 2 ORDER BY p.plays DESC, p.last_played DESC LIMIT 16`).all()
+    const old = db.prepare(`${sel} WHERE p.plays >= 3 AND p.last_played < ? ORDER BY p.plays DESC LIMIT 60`).all(Date.now() - 30 * 86400e3) as any[]
+    const forgotten = old.sort(() => Math.random() - 0.5).slice(0, 16)
+    // תחנות: קבוצות הסגנון שסימנת לאמנים, עם עד 5 שירים מנותחים אקראיים מכל אחת (לתחילת התור החכם)
+    const stations = scanner.getStyles().map((g: any) => {
+      const ids = g.artists.map((a: any) => a.id)
+      if (!ids.length) return null
+      const ph = ids.map(() => '?').join(',')
+      const n = (db.prepare(`SELECT COUNT(*) n FROM tracks t JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' WHERE t.artist_id IN (${ph})`).get(...ids) as any).n
+      if (n < 5) return null
+      const seeds = db.prepare(`${TRACK_SELECT} JOIN track_analysis an ON an.track_id = t.id AND an.status = 'done' AND an.exclude_radio = 0 WHERE t.artist_id IN (${ph}) ORDER BY RANDOM() LIMIT 5`).all(...ids)
+      return { name: g.name, count: n, artists: ids.length, seeds }
+    }).filter(Boolean).sort((a: any, b: any) => b.count - a.count).slice(0, 12)
+    return { recent, most, forgotten, stations }
+  })
   ipcMain.handle('rec-flow', (_e, ids: number[]) => scanner.getFlow(Array.isArray(ids) ? ids.map(Number) : []))
   ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number, opts?: { anchors?: number[] }) => {
     try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20, opts || {}) }

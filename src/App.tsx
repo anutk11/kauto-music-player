@@ -5,6 +5,7 @@ import {
   ArrowRight, ListMusic, ImageDown, Shuffle, Repeat, Repeat1, X, Trash2, GripVertical, RefreshCw, Upload,
   Pencil, Sparkles, Download, Clock, Check, Music, Folder, FolderPlus, Users, ChevronLeft, ChevronDown, Settings, ThumbsDown, Heart, MoreVertical,
   FolderOpen, ExternalLink, Share2, ScanLine,
+  Moon, Radio,
 } from 'lucide-react';
 
 /* ------------------------------- טיפוסים ------------------------------- */
@@ -1175,6 +1176,18 @@ export default function App() {
     showToast('רדיו מהשיר');
   };
 
+  // תחנה לפי סגנון: מתחילים מאחד השירים, והתור החכם ממשיך לפי כל השירים שנבחרו לתחנה
+  const startStation = async (st0: { name: string; seeds: Track[] }) => {
+    const seeds = st0.seeds; if (!seeds.length) return;
+    const ids = seeds.map((x) => x.id);
+    let more: Track[] = [];
+    try { more = (await (window as any).electronAPI.recRadio(ids, ids, [...ids, ...history.map((h) => h.id)], 25, { anchors: ids })).tracks; } catch { /* ignore */ }
+    for (const x of more) radioIdsRef.current.add(x.id);
+    playList([seeds[0], ...more], 0);
+    radioSeeds.current = ids;
+    showToast(`תחנה: ${st0.name}`);
+  };
+
   const addToQueue = (t: Track) => {
     if (!queue.length) { playList([t]); return; }
     setQueue((q) => [...q, mk(t)]);
@@ -1311,6 +1324,64 @@ export default function App() {
   const togglePlayRef = useRef(togglePlay); togglePlayRef.current = togglePlay;
   const goPrevRef = useRef(goPrev); goPrevRef.current = goPrev;
   const curUidRef = useRef<number | undefined>(undefined); curUidRef.current = curItem?.uid;
+
+  // מעקב האזנה: כמה שניות השיר הושמע בפועל (בלי קפיצות), נרשם כשעוברים לשיר אחר. משמש לדף הבית וללמידת הטעם
+  const listen = useRef<{ id?: number; secs: number; last: number; dur: number }>({ secs: 0, last: -1, dur: 0 });
+  const flushListen = () => {
+    const l = listen.current;
+    if (l.id != null && l.secs > 1) (api as any).recordPlay?.(l.id, l.secs, l.dur > 0 ? Math.min(1, l.secs / l.dur) : 0)?.catch?.(() => {});
+    listen.current = { secs: 0, last: -1, dur: 0 };
+  };
+  useEffect(() => {
+    flushListen();
+    listen.current.id = curItem?.track.id;
+    homeAt.current = 0; // דף הבית יתעדכן בכניסה הבאה
+  }, [curItem?.uid]);
+  useEffect(() => {
+    const a = audioRef.current; if (!a) return;
+    const h = () => {
+      const l = listen.current, t = a.currentTime;
+      if (!a.paused && l.last >= 0) { const d = t - l.last; if (d > 0 && d < 1.5) l.secs += d; }
+      l.last = t;
+      if (Number.isFinite(a.duration)) l.dur = a.duration;
+    };
+    const off = () => flushListen();
+    a.addEventListener('timeupdate', h); window.addEventListener('pagehide', off);
+    return () => { a.removeEventListener('timeupdate', h); window.removeEventListener('pagehide', off); };
+  }, []);
+
+  // דף הבית "חי": המשך להאזין, הכי מושמעים, מזמן לא שמעת, תחנות לפי סגנון
+  type HomeData = { recent: Track[]; most: Track[]; forgotten: Track[]; stations: { name: string; count: number; artists: number; seeds: Track[] }[] };
+  const [home, setHome] = useState<HomeData | null>(null);
+  const homeAt = useRef(0);
+  useEffect(() => {
+    if (view !== 'home' || !(api as any).homeData || Date.now() - homeAt.current < 30000) return;
+    homeAt.current = Date.now();
+    (api as any).homeData().then(setHome).catch(() => {});
+  }, [view, page, artists.length]);
+
+  // טיימר שינה: אחרי זמן שנבחר (או בסוף השיר) המוזיקה נחלשת לאט ונעצרת
+  const [sleepAt, setSleepAt] = useState<number | 'end' | null>(null);
+  const [sleepMenu, setSleepMenu] = useState(false);
+  const [, setSleepTick] = useState(0);
+  const sleepFade = useRef<number | undefined>(undefined);
+  const stopForSleep = () => {
+    const a = audioRef.current; if (!a) { setSleepAt(null); return; }
+    const v0 = a.volume, t0 = performance.now();
+    window.clearInterval(sleepFade.current);
+    sleepFade.current = window.setInterval(() => {
+      const k = Math.min(1, (performance.now() - t0) / 8000);
+      a.volume = Math.max(0, v0 * (1 - k));
+      if (k >= 1) { window.clearInterval(sleepFade.current); a.pause(); a.volume = targetVolRef.current(); showToastRef.current('טיימר השינה עצר את הנגינה'); }
+    }, 100);
+    setSleepAt(null);
+  };
+  useEffect(() => {
+    if (typeof sleepAt !== 'number') return;
+    const t = window.setInterval(() => { if (Date.now() >= sleepAt) stopForSleep(); else setSleepTick((x) => x + 1); }, 5000);
+    return () => window.clearInterval(t);
+  }, [sleepAt]);
+  const sleepLeft = typeof sleepAt === 'number' ? Math.max(1, Math.ceil((sleepAt - Date.now()) / 60000)) : null;
 
   // תמונת האלבום של השיר המתנגן (מהקובץ או מהתיקייה), ואם אין - תמונת האמן
   const artCache = useRef(new Map<string, string>());
@@ -1454,7 +1525,7 @@ export default function App() {
   const xfTick = useRef(() => {});
   xfTick.current = () => {
     const a = audioRef.current, x = xf.current;
-    if (!a || !curItem || repeat === 'one' || a.paused) return;
+    if (!a || !curItem || repeat === 'one' || a.paused || sleepAt === 'end') return; // טיימר "סוף השיר": בלי מעבר לשיר הבא
     const d = a.duration;
     if (!Number.isFinite(d)) return;
     const tail = tailOf(a);
@@ -1541,6 +1612,7 @@ export default function App() {
 
   const handleEnded = () => {
     const a = audioRef.current;
+    if (sleepAt === 'end') { setSleepAt(null); showToast('טיימר השינה עצר את הנגינה בסוף השיר'); return; }
     if (repeat === 'one' && a) { a.currentTime = 0; a.play().catch(() => undefined); return; }
     goNext();
   };
@@ -2141,6 +2213,44 @@ export default function App() {
               <div className="absolute inset-x-0 top-0 h-[300px] bg-gradient-to-b from-[#2d4a3a] to-[#121212] pointer-events-none" />
               <div className="relative p-3 sm:p-6">
                 <h1 className="text-2xl sm:text-3xl font-black mb-4 sm:mb-6">{greeting()}</h1>
+                {home && (
+                  <>
+                    {[
+                      { k: 'recent', title: 'המשך להאזין', list: home.recent },
+                      { k: 'most', title: 'הכי מושמעים אצלך', list: home.most },
+                      { k: 'forgotten', title: 'מזמן לא שמעת', list: home.forgotten },
+                    ].filter((r) => r.list.length >= 3).map((r) => (
+                      <section key={r.k} className="mb-6">
+                        <div className="flex items-center justify-between mb-2">
+                          <h2 className="text-lg sm:text-xl font-bold">{r.title}</h2>
+                          <button onClick={() => playList(r.list, 0)} title="נגן את כולם" className="w-9 h-9 rounded-full bg-[#1ed760] text-black flex items-center justify-center hover:scale-105 transition"><Play size={16} fill="currentColor" /></button>
+                        </div>
+                        <div className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1 snap-x">
+                          {r.list.map((t, i) => (
+                            <div key={t.id} onClick={() => playList(r.list, i)} onContextMenu={(e) => openMenuAt(e, t)} className="snap-start shrink-0 w-[120px] sm:w-[150px] p-2 rounded-lg bg-white/5 hover:bg-white/10 cursor-pointer transition">
+                              <ArtistImg artist={artistsById.get(t.artist_id)} className="w-full aspect-square rounded-md mb-2" />
+                              <div className={`text-sm font-medium truncate ${curTrack?.id === t.id ? 'text-[#1ed760]' : ''}`}>{t.title}</div>
+                              <div className="text-xs text-[#b3b3b3] truncate">{t.artist_name}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                    {home.stations.length > 0 && (
+                      <section className="mb-6">
+                        <h2 className="text-lg sm:text-xl font-bold mb-2">תחנות לפי סגנון</h2>
+                        <div className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1 snap-x">
+                          {home.stations.map((st0) => (
+                            <div key={st0.name} onClick={() => startStation(st0)} title="תחנה: התור החכם לפי הסגנון" className="snap-start shrink-0 w-[150px] h-[90px] sm:w-[180px] rounded-lg p-3 cursor-pointer hover:scale-[1.03] transition flex flex-col justify-between" style={{ background: `linear-gradient(135deg, hsl(${hueOf(st0.name)} 55% 38%), hsl(${(hueOf(st0.name) + 40) % 360} 50% 22%))` }}>
+                              <div className="font-bold leading-tight line-clamp-2">{st0.name}</div>
+                              <div className="flex items-center justify-between text-xs text-white/80"><span>{st0.count} שירים</span><Radio size={16} /></div>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )}
+                  </>
+                )}
                 {artists.length > 0 && (
                   <>
                     <div className={`grid ${artistSize === 'normal' ? 'gap-3 mb-8' : 'gap-1.5 mb-4'} [grid-template-columns:repeat(auto-fill,minmax(200px,1fr))]`}>
@@ -2556,6 +2666,24 @@ export default function App() {
                   <button onClick={() => toggleLike(curTrack)} title="אהבתי" className={`w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center transition ${curLiked ? 'text-[#1ed760]' : 'text-white/80'}`}><Heart size={20} fill={curLiked ? 'currentColor' : 'none'} /></button>
                   <button onClick={(e) => openMenuAt(e, curTrack, curItem?.uid)} title="עוד אפשרויות" className="w-10 h-10 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center text-white/80 transition"><MoreVertical size={20} /></button>
                   <button onClick={() => setShowQueue(true)} title="תור" className="md:hidden w-10 h-10 rounded-full bg-black/30 flex items-center justify-center text-white/80"><ListMusic size={20} /></button>
+                  <div className="relative">
+                    <button onClick={() => setSleepMenu((v) => !v)} title="טיימר שינה" className={`h-10 min-w-10 px-2 rounded-full bg-black/30 hover:bg-black/50 flex items-center justify-center gap-1 transition ${sleepAt ? 'text-[#1ed760]' : 'text-white/80'}`}>
+                      <Moon size={19} />{sleepAt === 'end' ? <span className="text-xs font-bold">סוף</span> : sleepLeft ? <span className="text-xs font-bold">{sleepLeft}′</span> : null}
+                    </button>
+                    {sleepMenu && (
+                      <>
+                        <div className="fixed inset-0 z-[5]" onClick={() => setSleepMenu(false)} />
+                        <div className="absolute bottom-12 left-1/2 -translate-x-1/2 z-[6] bg-[#282828] rounded-lg shadow-2xl p-1 w-44 text-sm text-right">
+                          <div className="px-3 py-1.5 text-xs text-[#b3b3b3]">עצור את הנגינה בעוד…</div>
+                          {[15, 30, 45, 60, 90].map((m) => (
+                            <button key={m} onClick={() => { setSleepAt(Date.now() + m * 60000); setSleepMenu(false); showToast(`הנגינה תיעצר בעוד ${m} דקות`); }} className="w-full text-right px-3 py-2 rounded hover:bg-white/10">{m} דקות</button>
+                          ))}
+                          <button onClick={() => { setSleepAt('end'); setSleepMenu(false); showToast('הנגינה תיעצר בסוף השיר'); }} className="w-full text-right px-3 py-2 rounded hover:bg-white/10">בסוף השיר הזה</button>
+                          {sleepAt && <button onClick={() => { setSleepAt(null); setSleepMenu(false); showToast('טיימר השינה בוטל'); }} className="w-full text-right px-3 py-2 rounded hover:bg-white/10 text-[#f3727f]">בטל טיימר</button>}
+                        </div>
+                      </>
+                    )}
+                  </div>
                 </div>
                 {/* בטלפון: כל הבקרות כאן (בנגן המוקטן יש רק נגן/השהה) */}
                 <div className="md:hidden mt-4 [@media(max-height:560px)]:mt-2 w-full max-w-[440px] mx-auto">

@@ -115,6 +115,15 @@ export function setupDB() {
       version INTEGER NOT NULL,
       feats BLOB
     );
+    CREATE TABLE IF NOT EXISTS play_stats (  -- השמעות: כמה פעמים (30 שניות או חצי שיר), עד הסוף, דילוגים מהירים, ומתי לאחרונה
+      track_id INTEGER PRIMARY KEY,
+      plays INTEGER NOT NULL DEFAULT 0,
+      full_plays INTEGER NOT NULL DEFAULT 0,
+      quick_skips INTEGER NOT NULL DEFAULT 0,
+      last_played INTEGER
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_plays AFTER DELETE ON tracks
+      BEGIN DELETE FROM play_stats WHERE track_id = OLD.id; END;
     CREATE TABLE IF NOT EXISTS track_flow (  -- "זרימה": התחלה/סוף אמיתיים, דעיכה, קצב ועוצמה (8 מספרים); NULL = נבדק ואין
       track_id INTEGER PRIMARY KEY,
       version INTEGER NOT NULL,

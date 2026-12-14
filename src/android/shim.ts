@@ -114,6 +114,8 @@ const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage
  * כשהשמירה נכשלת (למשל אין מקום) נשלח אירוע kauto-save-error, והממשק מציג אזהרה.
  */
 const BIG = 'state-big'
+/** השמעות לפי מפתח "גודל|נתיב": [השמעות, עד הסוף, דילוגים מהירים, מתי לאחרונה] */
+let plays: Record<string, [number, number, number, number]> = {}
 let legacyIds = false
 let pendingKeyed: KeyedData | null = null
 let orphans: KeyedData | null = null            // נתונים של שירים שלא נמצאו בספרייה כרגע (למשל כרטיס זיכרון שהוצא)
@@ -144,7 +146,7 @@ async function persist() {
     if (legacyIds) { localStorage.setItem(KEY, JSON.stringify(st)); return } // עוד לא הומר: נשמר כמו בגרסה הקודמת
     const keyed = pendingKeyed ?? currentKeyed(raw)
     // קודם IndexedDB, ורק אם הצליח - localStorage (שלא יימחקו הנתונים מהישן לפני שנשמרו בחדש)
-    await idbSet(BIG, { v: 2, keyed, artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {} })
+    await idbSet(BIG, { v: 2, keyed, artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {}, plays })
     localStorage.setItem(KEY, JSON.stringify(smallState()))
     scheduleFps()
     scheduleStateBackup()
@@ -157,7 +159,7 @@ async function loadBig() {
   try { big = await idbGet(BIG) } catch { big = null }
   if (big?.v === 2 && big.keyed) {
     pendingKeyed = big.keyed
-    st.artImg = big.artImg || {}; st.localSkip = big.localSkip || {}; st.localErr = big.localErr || {}
+    st.artImg = big.artImg || {}; st.localSkip = big.localSkip || {}; st.localErr = big.localErr || {}; plays = big.plays || {}
     applyIdData({ likes: [], disT: [], liveMarks: {}, skips: {}, picks: {}, fb: {}, trackArtist: {}, rowOf: {}, markTs: {} })
   } else legacyIds = true
 }
@@ -272,6 +274,38 @@ async function backupState() {
     const big = { v: 2, keyed: pendingKeyed ?? currentKeyed(raw), artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {} }
     await writeBytes(io, 'state.bin', pack({ small: smallState(), big }))
   } catch (e) { saveError(e) }
+}
+
+/* ----------------------------- השמעות ודף הבית ----------------------------- */
+function recordPlay(trackId: number, secs: number, frac: number) {
+  const r = raw.find((x) => x.id === trackId); if (!r || !(secs >= 0)) return false
+  const played = secs >= 30 || frac >= 0.5, full = frac >= 0.8, quick = !played && secs < 30
+  if (!played && !quick) return false
+  const k = localKey(r), p = plays[k] || [0, 0, 0, 0]
+  if (played) { p[0]++; p[3] = Date.now() }
+  if (full) p[1]++
+  if (quick) p[2]++
+  plays[k] = p; save()
+  return true
+}
+const playsById = () => { const m = new Map<number, [number, number, number, number]>(); for (const r of raw) { const p = plays[localKey(r)]; if (p && byId.has(r.id)) m.set(r.id, p) } return m }
+async function homeData() {
+  const pm = [...playsById().entries()]
+  const T = (id: number) => byId.get(id)!
+  const recent = pm.filter(([, p]) => p[0] > 0 && p[3]).sort((a, b) => b[1][3] - a[1][3]).slice(0, 16).map(([id]) => T(id))
+  const most = pm.filter(([, p]) => p[0] >= 2).sort((a, b) => b[1][0] - a[1][0] || b[1][3] - a[1][3]).slice(0, 16).map(([id]) => T(id))
+  const old = pm.filter(([, p]) => p[0] >= 3 && p[3] < Date.now() - 30 * 86400e3).sort((a, b) => b[1][0] - a[1][0]).slice(0, 60)
+  const forgotten = shuffled(old).slice(0, 16).map(([id]) => T(id))
+  // תחנות לפי קבוצות הסגנון של האמנים
+  const ix = await getIndex()
+  const groups = new Map<string, number[]>()
+  for (const [aid, g] of Object.entries(st.styles)) if (g) (groups.get(g) || groups.set(g, []).get(g)!).push(Number(aid))
+  const stations = [...groups.entries()].map(([name, aids]) => {
+    const set = new Set(aids)
+    const ok = tracks.filter((t) => set.has(t.artist_id) && ix?.rowOfId.has(t.id) && !ix.excl[ix.rowOfId.get(t.id)!])
+    return ok.length >= 5 ? { name, count: ok.length, artists: aids.length, seeds: shuffled(ok).slice(0, 5) } : null
+  }).filter(Boolean).sort((a: any, b: any) => b.count - a.count).slice(0, 12)
+  return { recent, most, forgotten, stations }
 }
 
 /* ----------------------------- סנכרון דרך כרטיס הזיכרון ----------------------------- */
@@ -1261,7 +1295,11 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   let taste = false
   if (th.relative) {
     const likeIdx = (st.likes || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
-    const disIdx = st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+    // למידה מההאזנה עצמה: שירים ששמעת עד הסוף כמה פעמים = כמו לייק חלש; שירים שדילגת עליהם שוב ושוב ולא שמעת אף פעם = ההפך
+    const inLike = new Set(likeIdx), pl = [...playsById().entries()]
+    for (const [id] of pl.filter(([, p]) => p[1] >= 2 && p[1] > p[2]).sort((a, b) => b[1][3] - a[1][3]).slice(0, 200)) { const i = ix.rowOfId.get(id); if (i !== undefined && !inLike.has(i)) likeIdx.push(i) }
+    const playDis = pl.filter(([, p]) => p[2] >= 3 && p[1] === 0).slice(0, 200).map(([id]) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined && !inLike.has(i))
+    const disIdx = [...st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined), ...playDis]
     taste = personalize(cands, space, likeIdx, disIdx, (i) => st.skips?.[ix.ids[i]]?.length || 0, opts, th.unit).taste
     harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
   }
@@ -1440,6 +1478,8 @@ const api: Record<string, any> = {
     if (ix) for (const id of ids) { const i = ix.rowOfId.get(id); if (i !== undefined && ix.hasFlow[i]) { const f = flowOf(ix.flow, i * FLOW_DIMS); if (f) out[id] = f } }
     return out
   },
+  recordPlay: async (trackId: number, secs: number, frac: number) => recordPlay(trackId, secs, frac),
+  homeData: async () => homeData(),
   cardSyncStatus: async () => cardStatus(),
   cardSyncChoose: async () => setupCardSync(),
   cardSyncOff: async () => { st.cardSync = undefined; save(); return cardStatus() },

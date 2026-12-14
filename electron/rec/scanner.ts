@@ -776,6 +776,10 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
       const likeIdx: number[] = [], disIdx: number[] = []
       for (const r of db.prepare('SELECT track_id FROM rec_likes').all() as any[]) { const i = idxOf.get(r.track_id); if (i !== undefined) likeIdx.push(i) }
       for (const id of disT) { const i = idxOf.get(id); if (i !== undefined) disIdx.push(i) }
+      // למידה מההאזנה עצמה: שירים ששמעת עד הסוף כמה פעמים = כמו לייק חלש; שירים שדילגת עליהם שוב ושוב ולא שמעת אף פעם = ההפך
+      const inLike = new Set(likeIdx)
+      for (const r of db.prepare('SELECT track_id FROM play_stats WHERE full_plays >= 2 AND full_plays > quick_skips ORDER BY last_played DESC LIMIT 200').all() as any[]) { const i = idxOf.get(r.track_id); if (i !== undefined && !inLike.has(i)) likeIdx.push(i) }
+      for (const r of db.prepare('SELECT track_id FROM play_stats WHERE quick_skips >= 3 AND full_plays = 0 LIMIT 200').all() as any[]) { const i = idxOf.get(r.track_id); if (i !== undefined && !inLike.has(i)) disIdx.push(i) }
       const skipCnt = new Map<number, number>()
       for (const r of db.prepare('SELECT track_id, COUNT(*) n FROM rec_skips GROUP BY track_id').all() as any[]) skipCnt.set(r.track_id, r.n)
       taste = personalize(cands, space, likeIdx, disIdx, (i) => skipCnt.get(ix.ids[i]) || 0, opts, th.unit).taste
