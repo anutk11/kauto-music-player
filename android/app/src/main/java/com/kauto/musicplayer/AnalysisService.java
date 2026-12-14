@@ -238,6 +238,12 @@ public class AnalysisService extends Service {
             r.put("dur", seconds);
             r.put("decodeMs", System.currentTimeMillis() - t0);
             if (seconds > maxSeconds) { r.put("status", "skipped_long"); return r; }
+            if (t.optBoolean("flowOnly")) {
+                float[] fl = AudioCore.flowFeatures(d.samples, d.n);
+                r.put("status", "flow");
+                if (fl != null) r.put("flow", b64(fl));
+                return r;
+            }
             int[] starts = AudioCore.patchStarts(AudioCore.frameCount(d.n), patches);
             if (starts.length == 0) { r.put("status", "skipped_short"); return r; }
             float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
@@ -246,6 +252,8 @@ public class AnalysisService extends Service {
             try { float[] h = AudioCore.harmonyProfile(d.samples, d.n, starts); if (h != null) r.put("harm", b64(h)); } catch (Throwable ignored) { }
             // מאפייני הופעה חיה (רעש קהל בקצוות וכו'), זהה ל-live.ts
             try { float[] lv = AudioCore.liveFeatures(d.samples, d.n); if (lv != null) r.put("live", b64(lv)); } catch (Throwable ignored) { }
+            // זרימה: התחלה וסוף אמיתיים, דעיכה, קצב ועוצמה (למעבר רך חכם ולסידור התור), זהה ל-flow.ts
+            try { float[] fl = AudioCore.flowFeatures(d.samples, d.n); if (fl != null) r.put("flow", b64(fl)); } catch (Throwable ignored) { }
             d = null; // משחררים את השמע לפני הרצת המודל
             float[][] out = embed(env, session, melBuf, starts.length);
             r.put("status", "done");

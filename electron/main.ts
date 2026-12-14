@@ -345,6 +345,7 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-reset-feedback', () => scanner.resetFeedback())
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
+  ipcMain.handle('rec-flow', (_e, ids: number[]) => scanner.getFlow(Array.isArray(ids) ? ids.map(Number) : []))
   ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number, opts?: { anchors?: number[] }) => {
     try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20, opts || {}) }
     catch (e: any) { console.error('rec-radio failed', e); return { tracks: [], seeds: [], reason: 'error', error: String(e?.message || e) } } // השגיאה מוצגת למשתמש במקום לדלג בשקט לשירים אקראיים

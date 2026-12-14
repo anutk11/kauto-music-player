@@ -115,6 +115,13 @@ export function setupDB() {
       version INTEGER NOT NULL,
       feats BLOB
     );
+    CREATE TABLE IF NOT EXISTS track_flow (  -- "זרימה": התחלה/סוף אמיתיים, דעיכה, קצב ועוצמה (8 מספרים); NULL = נבדק ואין
+      track_id INTEGER PRIMARY KEY,
+      version INTEGER NOT NULL,
+      feats BLOB
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_flow AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_flow WHERE track_id = OLD.id; END;
     CREATE TABLE IF NOT EXISTS rec_live (  -- סימון ידני: 1 = הופעה, 0 = לא הופעה (גובר על הזיהוי האוטומטי)
       track_id INTEGER PRIMARY KEY,
       live INTEGER NOT NULL

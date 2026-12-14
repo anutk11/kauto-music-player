@@ -8,6 +8,7 @@ import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
 import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, scoreBySession, dropCopies, RECENT_SEEDS, SESSION_MAX, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
 import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { FLOW_DIMS, flowOf, orderByFlow, type Flow } from '../../electron/rec/flow'
 import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
@@ -30,7 +31,7 @@ interface MediaLibraryPlugin {
   addListener(name: 'openFile', cb: (e: OpenedFile) => void): Promise<unknown>
   // ניתוח בטלפון (AnalysisService)
   analysisStatus(): Promise<NativeAnalysis>
-  startAnalysis(o: { tracks: { id: number; key: string; path: string; title: string }[]; maxSeconds: number; patches: number; threads?: number }): Promise<NativeAnalysis>
+  startAnalysis(o: { tracks: { id: number; key: string; path: string; title: string; flowOnly?: boolean }[]; maxSeconds: number; patches: number; threads?: number }): Promise<NativeAnalysis>
   stopAnalysis(): Promise<NativeAnalysis>
   drainAnalysis(): Promise<{ lines: string[] }>
   pickModel(): Promise<{ ok?: boolean; cancelled?: boolean; size?: number; error?: string; activations?: boolean }>
@@ -190,7 +191,7 @@ const io: BackupIO = {
   read: (name, offset, length) => Native.backupRead({ name, offset, length }),
 }
 const hasBackup = () => typeof (Native as any).backupRead === 'function'
-const PC_KEYS = ['vectors', 'acts', 'harmony', 'live']
+const PC_KEYS = ['vectors', 'acts', 'harmony', 'live', 'flow']
 const ARCHIVE = 'analysis-archive.jsonl'
 let restoredMsg = ''
 const exists = async (name: string) => { try { return (await Native.backupRead({ name, offset: 0, length: 0 })).exists } catch { return false } }
@@ -528,13 +529,14 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
   named: Uint8Array                // השם מעיד על הופעה
   liveP: Float32Array | null       // הסתברות הופעה (מהמחשב, או מהמודל של המחשב/הטלפון); null = עוד לא חושב
   liveF: Float32Array; hasLF: Uint8Array // מאפייני השמע (לשירים שנותחו בטלפון)
+  flow: Float32Array; hasFlow: Uint8Array // זרימה: התחלה/סוף, דעיכה, קצב ועוצמה
 }
 
 /* ----------------------------- ניתוח בטלפון: אחסון ----------------------------- */
 // כל שיר שנותח בטלפון נשמר ב-IndexedDB בגושים של 512 שירים (וקטור f32 + סגנונות גולמיים), לפי מפתח "גודל|נתיב".
 // כך אין צורך לכתוב מחדש את כל הנתונים אחרי כל שיר, ושיר שעבר מספר ב-MediaStore עדיין מזוהה.
 const CHUNK = 512
-interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array; lf?: ArrayBuffer; lh?: Uint8Array }
+interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array; lf?: ArrayBuffer; lh?: Uint8Array; ff?: ArrayBuffer; fh?: Uint8Array }
 let localIdx: Map<string, { c: number; r: number }> | null = null
 let localChunkCount = 0
 let lastChunk: { c: number; data: LocalChunk } | null = null
@@ -554,6 +556,14 @@ async function ensureLocal() {
   return (localIdx = m)
 }
 const b64ToF32 = (b: string) => { const bin = atob(b), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Float32Array(u.buffer) }
+/** זרימה בגוש: fh = 1 יש, 2 = נבדק ואין (שיר קצר/שקט), 0 = עוד לא נבדק */
+function setFlow(ch: LocalChunk, r: number, b64: string | undefined) {
+  if (!ch.ff || !ch.fh) { ch.ff = new ArrayBuffer(CHUNK * FLOW_DIMS * 4); ch.fh = new Uint8Array(CHUNK) }
+  const fv = b64 ? b64ToF32(b64) : null
+  if (fv && fv.length === FLOW_DIMS) { new Float32Array(ch.ff, r * FLOW_DIMS * 4, FLOW_DIMS).set(fv); ch.fh[r] = 1 } else ch.fh[r] = 2
+}
+/** שירים שנותחו בטלפון לפני שהייתה "זרימה": מפתח -> נשלחים להשלמה (בסוף תור הניתוח) */
+const flowTodo = new Set<string>()
 /** שומר תוצאות ניתוח מהשירות. תוצאות של בדיקת התאמה למחשב ("cmp:") לא נשמרות, רק נמדדות */
 async function storeResults(lines: string[]) {
   if (!lines.length) return 0
@@ -565,6 +575,14 @@ async function storeResults(lines: string[]) {
     let r: any; try { r = JSON.parse(line) } catch { continue }
     const key: string = r.key || ''
     if (key.startsWith('cmp:')) { compareResult(r); continue }
+    // השלמת זרימה לשיר שכבר נותח בטלפון (רק פענוח, בלי המודל)
+    if (r.status === 'flow') {
+      const p0 = m.get(key); flowTodo.delete(key); if (!p0) continue
+      const c0: LocalChunk = dirty.get(p0.c) || (lastChunk?.c === p0.c ? lastChunk.data : await idbGet('local-' + p0.c))
+      if (!c0) continue
+      setFlow(c0, p0.r, r.flow); dirty.set(p0.c, c0); stored++
+      continue
+    }
     if (r.status !== 'done') {
       st.localSkip[key] = r.status === 'skipped_long' ? 'l' : r.status === 'skipped_short' ? 's' : 'e'
       if (r.status === 'error') { st.localErr[key] = String(r.error || '').slice(0, 200); const ks = Object.keys(st.localErr); if (ks.length > 200) delete st.localErr[ks[0]] }
@@ -592,6 +610,8 @@ async function storeResults(lines: string[]) {
     if (!ch.lf || !ch.lh) { ch.lf = new ArrayBuffer(CHUNK * LIVE_DIMS * 4); ch.lh = new Uint8Array(CHUNK) } // גוש ישן, מלפני זיהוי ההופעות
     const lv = r.live ? b64ToF32(r.live) : null
     if (lv && lv.length === LIVE_DIMS) { new Float32Array(ch.lf, pos.r * LIVE_DIMS * 4, LIVE_DIMS).set(lv); ch.lh[pos.r] = 1 } else ch.lh[pos.r] = 0
+    // בלי זרימה בשורה = גרסה ישנה של האפליקציה: נשאר "לא נבדק" ויושלם
+    if (r.flow) { setFlow(ch, pos.r, r.flow); flowTodo.delete(key) } else if (ch.fh) ch.fh[pos.r] = 0
     dirty.set(pos.c, ch)
     stored++
   }
@@ -652,6 +672,10 @@ async function buildIndex(): Promise<Index | null> {
   const lsrc: Float32Array | null = lrec?.prob ? new Float32Array(lrec.prob) : null
   const liveF = new Float32Array(n * LIVE_DIMS), hasLF = new Uint8Array(n)
   const liveP = new Float32Array(n)
+  // זרימה: מהמחשב (בייבוא) ומהטלפון (בניתוח)
+  const frec = rec ? await idbGet('flow').catch(() => null) : null
+  const fsrc: Float32Array | null = frec?.buf ? new Float32Array(frec.buf) : null
+  const flow = new Float32Array(n * FLOW_DIMS), hasFlow = new Uint8Array(n)
   let anyAct = !!arec
   pcRows.forEach((row, i) => {
     const o = i * DIMS, s0 = row * DIMS
@@ -662,6 +686,7 @@ async function buildIndex(): Promise<Index | null> {
     if (grp) grp[i] = rec.grp[row]
     if (hsrc && hrec.has[row]) { harm.set(hsrc.subarray(row * HARM, (row + 1) * HARM), i * HARM); hasHarm[i] = 1 }
     if (lsrc) liveP[i] = lsrc[row] ?? 0
+    if (fsrc && fsrc[row * FLOW_DIMS + 1] > 0) { flow.set(fsrc.subarray(row * FLOW_DIMS, (row + 1) * FLOW_DIMS), i * FLOW_DIMS); hasFlow[i] = 1 }
   })
   // גושי הטלפון: טוענים אחד אחד ומעתיקים
   const byChunk = new Map<number, number[]>()
@@ -676,6 +701,8 @@ async function buildIndex(): Promise<Index | null> {
       if (ch.has[r]) { rawLocAct.set(ca.subarray(r * ACTS, (r + 1) * ACTS), j * ACTS); hasLoc[j] = 1; anyAct = true }
       if (ch.harm && ch.hh?.[r]) { harm.set(new Float32Array(ch.harm, r * HARM * 4, HARM), i * HARM); hasHarm[i] = 1 }
       if (ch.lf && ch.lh?.[r]) { liveF.set(new Float32Array(ch.lf, r * LIVE_DIMS * 4, LIVE_DIMS), i * LIVE_DIMS); hasLF[i] = 1 }
+      if (ch.ff && ch.fh?.[r] === 1) { flow.set(new Float32Array(ch.ff, r * FLOW_DIMS * 4, FLOW_DIMS), i * FLOW_DIMS); hasFlow[i] = 1 }
+      else if (!ch.fh?.[r] && ch.keys[r]) flowTodo.add(ch.keys[r])
       excl[i] = looksLikeMix(byId.get(loc[j].id)?.title || '') ? 1 : 0
     }
   }
@@ -704,7 +731,7 @@ async function buildIndex(): Promise<Index | null> {
   let ready = !!lsrc || !loc.length
   if (pcModel && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = liveProb(pcModel, vecs, i * DIMS, liveF, i * LIVE_DIMS, !!hasLF[i]); ready = true }
   else if (lrec?.heuristic && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = hasLF[i] ? heuristicLive(liveF, i * LIVE_DIMS) : 0; ready = true }
-  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF, flow, hasFlow }
 }
 
 /* ----------------------------- הופעות ----------------------------- */
@@ -801,6 +828,13 @@ function phoneTodo(maxSec: number) {
   }
   return { todo, long }
 }
+/** השלמות "זרימה" לשירים שנותחו בטלפון לפני שהייתה (רק פענוח, מהיר), בסוף התור */
+function flowJobs() {
+  if (!flowTodo.size) return []
+  const out: { id: number; key: string; path: string; title: string; flowOnly: boolean }[] = []
+  for (const r of raw) { const k = localKey(r); if (flowTodo.has(k) && byId.has(r.id)) out.push({ id: r.id, key: k, path: r.path, title: byId.get(r.id)!.title, flowOnly: true }) }
+  return out
+}
 async function phoneStatus() {
   const lm = await ensureLocal()
   try { nativeState = await Native.analysisStatus() } catch { /* ignore */ }
@@ -820,10 +854,10 @@ async function pushAutoTodo(force = false) {
   await ensureLocal()
   const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
   const { todo } = phoneTodo(maxSec)
-  const sig = todo.length + '|' + (todo[0]?.key || '') + '|' + (todo[todo.length - 1]?.key || '')
+  const sig = todo.length + '|' + flowTodo.size + '|' + (todo[0]?.key || '') + '|' + (todo[todo.length - 1]?.key || '')
   if (!force && sig === autoSig) return
   autoSig = sig
-  try { await Native.setAutoAnalyze({ on: true, tracks: shuffled(todo), maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES }) } catch { autoSig = '' }
+  try { await Native.setAutoAnalyze({ on: true, tracks: [...shuffled(todo), ...flowJobs()], maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES }) } catch { autoSig = '' }
 }
 async function phoneSetAuto(on: boolean) {
   if (on) { nativeState = { ...nativeState, auto: true }; await drainNow(); await pushAutoTodo(true) }
@@ -835,9 +869,11 @@ async function phoneStart() {
   await ensureLocal(); await drainNow()
   const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
   const { todo } = phoneTodo(maxSec)
-  if (!todo.length) return { ...(await phoneStatus()), message: 'כל השירים כבר נותחו' }
+  await getIndex() // ממלא את רשימת ההשלמות
+  const extra = flowJobs()
+  if (!todo.length && !extra.length) return { ...(await phoneStatus()), message: 'כל השירים כבר נותחו' }
   // סדר אקראי, כמו במחשב: התור החכם משתפר בכל הספרייה במקביל
-  nativeState = await Native.startAnalysis({ tracks: shuffled(todo), maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
+  nativeState = await Native.startAnalysis({ tracks: [...shuffled(todo), ...extra], maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
   emitAnalysis()
   return phoneStatus()
 }
@@ -1071,6 +1107,8 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   }
   st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
   // פרופילים הרמוניים של המחשב (בתוך manifest, חצי דיוק): נשמרים כ-f32 לפי סדר השורות
+  if (man.flow?.b64 && man.flow.dims === FLOW_DIMS) await idbSet('flow', { buf: b64ToF32(man.flow.b64).slice().buffer })
+  else await idbSet('flow', null)
   if (man.harmony?.b64 && man.harmony.dims === HARM) {
     const hb = Uint8Array.from(atob(man.harmony.b64), (c) => c.charCodeAt(0)), h16 = new Uint16Array(hb.buffer), L2 = lut()
     const hf = new Float32Array(man.count * HARM); for (let i = 0; i < hf.length && i < h16.length; i++) hf[i] = L2[h16[i]]
@@ -1227,7 +1265,10 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   const hist = historyIds.map((id) => artistKey(ix, id))
   const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax, (i) => keyOfId(ix.ids[i]) || null)
   try { recordPicks(ix, seedIdx, cands.map((c) => c.idx), picked, actW) } catch { /* הלמידה לא קריטית לניגון */ }
-  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
+  // סידור לפי חלקות המעברים (קצב ועוצמה), החל מהשיר האחרון בתור
+  const fl = (i: number | undefined) => (i !== undefined && ix.hasFlow[i] ? flowOf(ix.flow, i * FLOW_DIMS) : null)
+  const ordered = orderByFlow(picked, fl(ix.rowOfId.get(seedIds[seedIds.length - 1])), fl)
+  return { tracks: ordered.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
 }
 
 const stylesList = () => {
@@ -1384,6 +1425,12 @@ const api: Record<string, any> = {
   shareTrack: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path, share: true })).ok },
   showInFolder: async (path: string) => { try { return (await Native.openFolder({ path: path.slice(0, path.lastIndexOf('/')) })).ok } catch { return false } },
   // סנכרון דרך כרטיס הזיכרון (אותם שמות כמו במחשב; התוצאה שונה במבנה)
+  // זרימה (התחלה/סוף אמיתיים, דעיכה, קצב, עוצמה) לרשימת שירים
+  recFlow: async (ids: number[]) => {
+    const ix = await getIndex(), out: Record<number, Flow> = {}
+    if (ix) for (const id of ids) { const i = ix.rowOfId.get(id); if (i !== undefined && ix.hasFlow[i]) { const f = flowOf(ix.flow, i * FLOW_DIMS); if (f) out[id] = f } }
+    return out
+  },
   cardSyncStatus: async () => cardStatus(),
   cardSyncChoose: async () => setupCardSync(),
   cardSyncOff: async () => { st.cardSync = undefined; save(); return cardStatus() },

@@ -3,6 +3,7 @@
  * רץ בתהליך נפרד כדי שהסריקה (CPU כבד) לא תקפיץ את הניגון ולא תקפיא את האפליקציה.
  * אין כאן גישה ל-DB: התהליך הראשי כותב את התוצאות.
  */
+import { flowFeatures } from './flow'
 import { spawn } from 'node:child_process'
 import os from 'node:os'
 import fs from 'node:fs'
@@ -67,7 +68,7 @@ async function embed(batches: Float32Array[]) {
   return { vector: finalizeEmbedding(embSum, count), activations: Float32Array.from(actSum, (v) => v / count), count }
 }
 
-async function handleJob(job: { trackId: number; filePath: string; limitSec: number; rejectLonger: boolean; hintSec: number; patches: number; extras?: { harmony: boolean; live: boolean } }) {
+async function handleJob(job: { trackId: number; filePath: string; limitSec: number; rejectLonger: boolean; hintSec: number; patches: number; extras?: { harmony: boolean; live: boolean; flow?: boolean } }) {
   const t0 = Date.now()
   try {
     const samples = await decode(job.filePath, job.limitSec + (job.rejectLonger ? 1 : 0), job.hintSec)
@@ -84,7 +85,9 @@ async function handleJob(job: { trackId: number; filePath: string; limitSec: num
     let harmony: Float32Array | null | undefined, live: Float32Array | null | undefined
     if (!job.extras || job.extras.harmony) { harmony = null; try { harmony = harmonyProfile(samples, starts) } catch { /* לא קריטי */ } }
     if (!job.extras || job.extras.live) { live = null; try { live = liveFeatures(samples) } catch { /* לא קריטי */ } }
-    if (job.extras) return port.postMessage({ type: 'result', trackId: job.trackId, status: 'extras', harmony, live, durationSec: seconds, decodeMs })
+    let flow: Float32Array | null | undefined
+    if (!job.extras || job.extras.flow) { flow = null; try { flow = flowFeatures(samples) } catch { /* לא קריטי */ } }
+    if (job.extras) return port.postMessage({ type: 'result', trackId: job.trackId, status: 'extras', harmony, live, flow, durationSec: seconds, decodeMs })
     const t1 = Date.now()
     const patches = starts.map((s) => buildPatch(samples, s, mel))
     const melMs = Date.now() - t1
@@ -92,7 +95,7 @@ async function handleJob(job: { trackId: number; filePath: string; limitSec: num
     const { vector, activations, count } = await embed(patches)
     port.postMessage({
       type: 'result', trackId: job.trackId, status: 'done', durationSec: seconds, patches: count,
-      vector, activations, harmony, live, decodeMs, melMs, inferMs: Date.now() - t2,
+      vector, activations, harmony, live, flow, decodeMs, melMs, inferMs: Date.now() - t2,
     })
   } catch (e: any) {
     port.postMessage({ type: 'result', trackId: job.trackId, status: 'error', error: String(e?.message || e).slice(0, 300) })

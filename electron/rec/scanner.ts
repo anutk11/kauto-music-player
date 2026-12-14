@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fingerprintFile } from './fingerprint'
+import { FLOW_DIMS, FLOW_VERSION, flowOf, orderByFlow, type Flow } from './flow'
 import { LIVE_DIMS, LIVE_VERSION, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from './live'
 import { shouldApply, refIndex, fpSize, songKey, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from './marks'
 import { learnWeight, shareOf, MIN_EVENTS, type FeedbackEvent } from './feedback'
@@ -451,6 +452,21 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
 
   /* ----------------- ייצוא לאפליקציית האנדרואיד ----------------- */
   // כותב לתיקייה: manifest.json (מטא-דאטה לפי סדר הווקטורים), vectors.bin (שורה לשיר, little-endian) ו-README.txt עם המפרט.
+  /** מאפייני הזרימה לרשימת שירים (רק מה שיש) */
+  function flowMap(ids: number[]): Map<number, Flow> {
+    const m = new Map<number, Flow>()
+    const u = [...new Set(ids.filter((x) => Number.isFinite(x)))]
+    for (let k = 0; k < u.length; k += 500) {
+      const part = u.slice(k, k + 500)
+      for (const r of db.prepare(`SELECT track_id, feats FROM track_flow WHERE version = ? AND feats IS NOT NULL AND track_id IN (${part.map(() => '?').join(',')})`).all(FLOW_VERSION, ...part) as any[]) {
+        const f = flowOf(bytesToF32(new Uint8Array(r.feats.buffer, r.feats.byteOffset, r.feats.byteLength)))
+        if (f) m.set(r.track_id, f)
+      }
+    }
+    return m
+  }
+  const getFlow = (ids: number[]) => Object.fromEntries(flowMap(ids))
+
   async function exportAnalysis(dir: string, half: boolean) {
     const rows: any[] = db.prepare(`SELECT a.track_id, a.vector, a.fingerprint, a.exclude_radio, a.duration_sec, t.title, t.album, t.file_path, t.artist_id, ar.name AS artist, st.grp AS style_group
       FROM track_analysis a JOIN tracks t ON t.id = a.track_id LEFT JOIN artists ar ON ar.id = t.artist_id LEFT JOIN artist_style st ON st.artist_id = t.artist_id
@@ -504,6 +520,14 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         const pb = new Float32Array(rows.length)
         rows.forEach((r, ri) => { const i = posA.get(r.track_id); pb[ri] = i !== undefined ? c.prob![i] : 0 })
         return { version: LIVE_VERSION, dtype: 'f16', prob: Buffer.from(f32ToF16Bytes(pb)).toString('base64'), model: c.model, heuristic: !c.model }
+      })(),
+      // זרימה (התחלה/סוף, דעיכה, קצב, עוצמה) לכל שורה; שורה בלי = אפסים
+      flow: (() => {
+        const fm = flowMap(rows.map((r) => r.track_id))
+        if (!fm.size) return null
+        const fb = new Float32Array(rows.length * FLOW_DIMS)
+        rows.forEach((r, ri) => { const f = fm.get(r.track_id); if (f) fb.set([f.start, f.end, f.fade, f.bpm, f.conf, f.energy, f.introRel, f.outroRel], ri * FLOW_DIMS) })
+        return { dims: FLOW_DIMS, version: FLOW_VERSION, b64: Buffer.from(fb.buffer).toString('base64') }
       })(),
       space: (() => { const c = simCtx(); return c.center ? { center: Array.from(c.center, (v) => Math.round(v * 1e7) / 1e7), kc: c.kc, mean: c.stats.mean, std: c.stats.std, legacyStd: c.legacyStd } : null })(),
     }
@@ -761,7 +785,10 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const keyOf = (i: number) => info.get(ix.ids[i])?.key || null
     const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix).groupOf, th.relax, keyOf)
     recordPicks(ix, seedIdx, top.map((t) => t.idx), picked, getActWeight())
-    return { tracks: picked.map((i) => trackRow(ix.ids[i])).filter(Boolean), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
+    // סידור לפי חלקות המעברים (קצב ועוצמה), החל מהשיר האחרון בתור
+    const fm = flowMap([...picked.map((i) => ix.ids[i]), seedIds[seedIds.length - 1]])
+    const ordered = orderByFlow(picked, fm.get(seedIds[seedIds.length - 1]) ?? null, (i) => fm.get(ix.ids[i]) ?? null)
+    return { tracks: ordered.map((i) => trackRow(ix.ids[i])).filter(Boolean), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
   }
 
   function neighbors(trackId: number, k = 5) {
@@ -886,13 +913,18 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     upsertHarm.run(trackId, HARMONY_VERSION, h && h.length === HARM_DIMS ? Buffer.from(f32ToBytes(h)) : null)
   }
   const upsertLive = db.prepare('INSERT INTO track_live (track_id, version, feats) VALUES (?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET version = excluded.version, feats = excluded.feats')
+  const upsertFlow = db.prepare('INSERT INTO track_flow (track_id, version, feats) VALUES (?, ?, ?) ON CONFLICT(track_id) DO UPDATE SET version = excluded.version, feats = excluded.feats')
+  function saveFlow(trackId: number, f: Float32Array | null | undefined) {
+    upsertFlow.run(trackId, FLOW_VERSION, f && f.length === FLOW_DIMS ? Buffer.from(f32ToBytes(f)) : null)
+  }
   function saveLive(trackId: number, f: Float32Array | null | undefined) {
     upsertLive.run(trackId, LIVE_VERSION, f && f.length === LIVE_DIMS ? Buffer.from(f32ToBytes(f)) : null)
   }
   function save(t: any, r: any) {
-    if (r.status === 'extras') { if (r.harmony !== undefined) saveHarmony(t.id, r.harmony); if (r.live !== undefined) saveLive(t.id, r.live); return } // השלמה לשיר שכבר נותח
+    if (r.status === 'extras') { if (r.harmony !== undefined) saveHarmony(t.id, r.harmony); if (r.live !== undefined) saveLive(t.id, r.live); if (r.flow !== undefined) saveFlow(t.id, r.flow); return } // השלמה לשיר שכבר נותח
     if (r.harmony !== undefined) saveHarmony(t.id, r.harmony)
     if (r.live !== undefined) saveLive(t.id, r.live)
+    if (r.flow !== undefined) saveFlow(t.id, r.flow)
     const done = r.status === 'done'
     upsert.run({
       track_id: t.id, status: r.status, algo_version: ALGO_VERSION,
@@ -920,14 +952,16 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
     const harmRows: any[] = limit > 0 ? [] : db.prepare(`
       SELECT t.id, t.title, t.file_path, t.duration,
         (h.track_id IS NULL OR h.version != ?) AS needHarm,
-        (? = 1 AND (l.track_id IS NULL OR l.version != ?)) AS needLive
+        (? = 1 AND (l.track_id IS NULL OR l.version != ?)) AS needLive,
+        (f.track_id IS NULL OR f.version != ?) AS needFlow
       FROM tracks t
       JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' AND a.algo_version = ?
       LEFT JOIN track_harmony h ON h.track_id = t.id
       LEFT JOIN track_live l ON l.track_id = t.id
-      WHERE (h.track_id IS NULL OR h.version != ?) OR (? = 1 AND (l.track_id IS NULL OR l.version != ?))
-      ORDER BY RANDOM()`).all(HARMONY_VERSION, liveScan ? 1 : 0, LIVE_VERSION, ALGO_VERSION, HARMONY_VERSION, liveScan ? 1 : 0, LIVE_VERSION)
-    for (const r of harmRows) r.extras = { harmony: !!r.needHarm, live: !!r.needLive }
+      LEFT JOIN track_flow f ON f.track_id = t.id
+      WHERE (h.track_id IS NULL OR h.version != ?) OR (? = 1 AND (l.track_id IS NULL OR l.version != ?)) OR (f.track_id IS NULL OR f.version != ?)
+      ORDER BY RANDOM()`).all(HARMONY_VERSION, liveScan ? 1 : 0, LIVE_VERSION, FLOW_VERSION, ALGO_VERSION, HARMONY_VERSION, liveScan ? 1 : 0, LIVE_VERSION, FLOW_VERSION)
+    for (const r of harmRows) r.extras = { harmony: !!r.needHarm, live: !!r.needLive, flow: !!r.needFlow }
     rows.push(...harmRows)
     if (!fs.existsSync(ffmpegBin())) {
       stats.message = 'ffmpeg.exe לא נמצא. הרץ בתיקיית הפרויקט: node node_modules\\ffmpeg-static\\install.js'
@@ -942,13 +976,13 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         const limitSec = maxSeconds()
         for (const t of rows) {
           if (stopRequested) break
-          stats.current = (t.extras ? (t.extras.live && !t.extras.harmony ? 'בדיקת הופעה: ' : 'השלמת הרמוניה: ') : '') + t.title
+          stats.current = (t.extras ? (t.extras.harmony ? 'השלמת הרמוניה: ' : t.extras.live ? 'בדיקת הופעה: ' : 'קצב ומעברים: ') : '') + t.title
           let r: any
           if (t.extras) {
             r = await runJob({ trackId: t.id, filePath: t.file_path, limitSec, rejectLonger: true, hintSec: t.duration || 0, patches: DEFAULT_PATCHES, extras: t.extras })
             if (r.status === 'error' && /ENOENT|EACCES|נעצר באמצע/.test(r.error || '')) { stats.message = 'הסריקה נעצרה: ' + r.error; break }
             if (r.status === 'extras') { save(t, r); stats.done++; invalidateIndex() }
-            else { if (t.extras.harmony) saveHarmony(t.id, null); if (t.extras.live) saveLive(t.id, null); stats.skipped++ } // שגיאה/ארוך: מסמנים כדי לא לנסות שוב בכל סריקה
+            else { if (t.extras.harmony) saveHarmony(t.id, null); if (t.extras.live) saveLive(t.id, null); if (t.extras.flow) saveFlow(t.id, null); stats.skipped++ } // שגיאה/ארוך: מסמנים כדי לא לנסות שוב בכל סריקה
             emit(); continue
           }
           if (isTooLong(t.duration, limitSec)) r = { status: 'skipped_long', durationSec: t.duration } // תגית אומרת שארוך: לא מפענחים בכלל
@@ -1011,6 +1045,8 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
         // שירים שנותחו אבל עוד בלי פרופיל הרמוני: הסריקה הבאה משלימה אותם (רק פענוח, בלי המודל)
         harmony: db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_harmony h ON h.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (h.track_id IS NULL OR h.version != ?)").get(ALGO_VERSION, HARMONY_VERSION).n,
         // בדיקת הופעות לשירים שכבר נותחו (רק אם האפשרות פעילה)
+        // קצב, עוצמה והתחלה/סוף אמיתיים (למעבר רך חכם ולסידור התור)
+        flow: db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_flow f ON f.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (f.track_id IS NULL OR f.version != ?)").get(ALGO_VERSION, FLOW_VERSION).n,
         live: getSetting('live_scan', '0') === '1' ? db.prepare("SELECT COUNT(*) n FROM track_analysis a LEFT JOIN track_live l ON l.track_id = a.track_id WHERE a.status = 'done' AND a.algo_version = ? AND (l.track_id IS NULL OR l.version != ?)").get(ALGO_VERSION, LIVE_VERSION).n : 0,
       },
       liveScan: getSetting('live_scan', '0') === '1',
@@ -1037,7 +1073,7 @@ export function createScanner(db: any, send: (channel: string, data: any) => voi
   return {
     start, scanOne, smoke, summary, radio, artistsChanged, mergeArtistPrefs, forgetArtist,
     /** שיר נמחק: האינדקס של התור החכם נבנה מחדש (ברקע) */
-    trackRemoved: () => invalidateIndex(), getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
+    trackRemoved: () => invalidateIndex(), getFlow, getRadioOpts, setRadioOpts, radioStats, recordSkip, exportAnalysis, computeClusters, clusterSummary, maybeClusters, getStyles, setArtistStyle, styleOfArtist, progress, neighbors, diagnose, findAnalyzed, getWeights, setWeights, warm, toggleDislike, toggleLike, importMarks, liveSummary, setLive, setLiveScan, marksPayload, setAutoScan, maybeAutoScan, feedbackSummary, setActAuto, resetFeedback, getPrefs,
     stop: () => { stopRequested = true },
     setMaxSeconds: (s: number) => setSetting('max_seconds', String(Math.max(60, Math.floor(s)))),
     listSkippedLong: () => listByStatus('skipped_long'),

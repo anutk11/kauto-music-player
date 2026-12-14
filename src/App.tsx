@@ -577,6 +577,9 @@ export default function App() {
   // מעבר רך בין שירים (שניות; 0 = כבוי): סוף השיר נחלש בזמן שהבא מתחזק
   const [crossfade, setCrossfade] = useState<number>(() => loadSetting('crossfade', 0));
   useEffect(() => saveSetting('crossfade', crossfade), [crossfade]);
+  // מעבר חכם: לפי הסוף האמיתי של השיר ותחילת הדעיכה שלו (מהניתוח), ובלי השקט שבהתחלה
+  const [smartXf, setSmartXf] = useState<boolean>(() => loadSetting('smartXf', true));
+  useEffect(() => saveSetting('smartXf', smartXf), [smartXf]);
   const fadeMul = useRef(1);
   // תור חכם: שירי המקור נשמרים בין הרחבות, כדי שהתור לא יסחף רחוק מהשיר שממנו התחלנו. ננעלים מחדש כשמשמיעים משהו אחר בעצמנו
   const radioSeeds = useRef<number[] | null>(null);
@@ -1309,12 +1312,45 @@ export default function App() {
   const goPrevRef = useRef(goPrev); goPrevRef.current = goPrev;
   const curUidRef = useRef<number | undefined>(undefined); curUidRef.current = curItem?.uid;
 
+  // זרימה (מהניתוח): התחלה וסוף אמיתיים ותחילת הדעיכה, לשיר הנוכחי ולבא אחריו (נטען מראש)
+  type FlowInfo = { start: number; end: number; fade: number; bpm: number; conf: number } | null;
+  const flowRef = useRef(new Map<number, FlowInfo>());
+  const fetchFlow = async (ids: number[]) => {
+    const need = ids.filter((id) => id != null && !flowRef.current.has(id));
+    if (!need.length || !(api as any).recFlow) return;
+    need.forEach((id) => flowRef.current.set(id, null));
+    try { const r = await (api as any).recFlow(need); for (const [k, v] of Object.entries(r || {})) flowRef.current.set(Number(k), v as FlowInfo); } catch { /* בלי */ }
+    if (flowRef.current.size > 3000) flowRef.current.clear();
+  };
+  const flowOfId = (id?: number): FlowInfo => (id != null ? flowRef.current.get(id) ?? null : null);
+  /** הסוף האמיתי (בלי שקט בסוף) */
+  const tailOf = (a: HTMLAudioElement): number => {
+    const d = a.duration, f = smartXf ? flowOfId(curItem?.track.id) : null;
+    if (!Number.isFinite(d)) return d;
+    return f && f.end > 10 && f.end < d - 0.3 && f.end > d - 30 ? f.end + 0.05 : d;
+  };
+  // דילוג על השקט שבהתחלה (רק כשהשיר מתחיל מההתחלה)
+  const skipLead = (a: HTMLAudioElement, id: number) => {
+    const f = smartXf ? flowOfId(id) : null;
+    if (!f || !(f.start > 0.4 && f.start < 20) || a.currentTime >= 0.5) return;
+    a.currentTime = f.start - 0.05;
+    // אם הקובץ עוד לא מוכן לקפיצה, מנסים שוב רגע אחר כך
+    window.setTimeout(() => { if (a.currentTime < 0.5 && curItemRef.current?.track.id === id) a.currentTime = f.start - 0.05; }, 400);
+  };
+  useEffect(() => {
+    const id = curItem?.track.id, nx = queue[idx + 1]?.track.id;
+    void fetchFlow([id, nx].filter((x): x is number => x != null));
+  }, [curItem?.uid, queue[idx + 1]?.uid]);
+
   // טעינת השיר הנוכחי - תלוי רק במזהה הפריט, כך שהוספה/סידור של התור לא מאתחלים את השיר
   useEffect(() => {
     const a = audioRef.current;
     if (!a || !curItem) return;
     setDuration(curItem.track.duration || 0);
     a.src = mediaUrl(curItem.track.file_path);
+    const tid = curItem.track.id;
+    const onMeta = () => { if (flowRef.current.has(tid) && flowRef.current.get(tid) !== null) skipLead(a, tid); else void fetchFlow([tid]).then(() => skipLead(a, tid)); };
+    a.addEventListener('canplay', onMeta, { once: true });
     a.play().catch((e) => console.error('Playback error', e));
     setHistory((h) => [curItem.track, ...h.filter((t) => t.id !== curItem.track.id)].slice(0, 50));
   }, [curItem?.uid]);
@@ -1346,7 +1382,7 @@ export default function App() {
     const a = audioRef.current; if (a) a.volume = targetVolRef.current();
   };
   /** fadeSecs = אורך המעבר. מתחיל XF_SYNC_SECS לפני כן (סנכרון שקט), והמעבר עצמו מתחיל כשנשארו fadeSecs */
-  const startCrossfade = (a: HTMLAudioElement, fadeSecs: number) => {
+  const startCrossfade = (a: HTMLAudioElement, fadeSecs: number, tail: number) => {
     const g = new Audio();
     g.preload = 'auto';
     g.src = a.currentSrc || a.src;
@@ -1380,7 +1416,7 @@ export default function App() {
         const t0 = performance.now();
         xf.current.timer = window.setInterval(() => {
           if (!alive()) return;
-          const left = a.duration - a.currentTime;
+          const left = tail - a.currentTime;
           const drift = a.currentTime - g.currentTime; // חיובי: הצל מאחור
           const synced = Math.abs(drift) < XF_SYNC_OK;
           g.playbackRate = synced ? 1 : drift > 0 ? Math.min(1.5, 1 + Math.max(0.01, drift * 2)) : Math.max(0.6, 1 - Math.max(0.01, -drift * 2));
@@ -1395,16 +1431,27 @@ export default function App() {
   const xfTick = useRef(() => {});
   xfTick.current = () => {
     const a = audioRef.current, x = xf.current;
-    if (!a || !curItem || crossfade <= 0 || repeat === 'one' || a.paused) return;
+    if (!a || !curItem || repeat === 'one' || a.paused) return;
     const d = a.duration;
-    if (!Number.isFinite(d) || d < crossfade * 3 + 10) return;
-    const left = d - a.currentTime;
+    if (!Number.isFinite(d)) return;
+    const tail = tailOf(a);
+    // בלי מעבר רך: שקט ארוך בסוף השיר מדולג (עוברים לבא כשהצליל נגמר)
+    if (crossfade <= 0) {
+      if (tail < d - 1 && a.currentTime >= tail && x.uid !== curItem.uid) { x.uid = curItem.uid; handleEndedRef.current(); }
+      return;
+    }
+    if (d < crossfade * 3 + 10) return;
+    const left = tail - a.currentTime;
+    // מעבר חכם: אם השיר דועך בסוף, המעבר מתחיל בתחילת הדעיכה (עד 12 שניות)
+    const f = smartXf ? flowOfId(curItem.track.id) : null;
+    const natural = f && f.fade < f.end - 1.5 && Math.abs(f.end + 0.05 - tail) < 0.5 ? f.end - f.fade : 0;
+    const len = natural > crossfade ? Math.min(12, natural) : crossfade;
     // התור החכם: מרחיבים מעט לפני הסוף, כדי שיהיה שיר הבא למעבר
-    if (left < crossfade + 15 && idx >= queue.length - 1 && autoplay && repeat === 'off' && x.prefetched !== curItem.uid) { x.prefetched = curItem.uid; void extendQueue(true); }
-    if (left > crossfade + XF_SYNC_SECS || x.uid === curItem.uid || x.ghost) return;
+    if (left < len + 15 && idx >= queue.length - 1 && autoplay && repeat === 'off' && x.prefetched !== curItem.uid) { x.prefetched = curItem.uid; void extendQueue(true); }
+    if (left > len + XF_SYNC_SECS || x.uid === curItem.uid || x.ghost) return;
     if (!(idx < queue.length - 1 || (repeat === 'all' && queue.length > 1))) return;
     x.uid = curItem.uid;
-    startCrossfade(a, Math.min(crossfade, Math.max(1, left - XF_SYNC_SECS)));
+    startCrossfade(a, Math.min(len, Math.max(1, left - XF_SYNC_SECS)), tail);
   };
   useEffect(() => {
     const a = audioRef.current; if (!a) return;
@@ -1474,6 +1521,7 @@ export default function App() {
     if (repeat === 'one' && a) { a.currentTime = 0; a.play().catch(() => undefined); return; }
     goNext();
   };
+  const handleEndedRef = useRef(handleEnded); handleEndedRef.current = handleEnded;
 
   // שגיאות ברצף (למשל כונן שנותק): אחרי כמה שירים שלא נוגנו עוצרים, במקום לדלג בלי סוף על כל התור
   const audioErrRun = useRef(0);
@@ -1661,6 +1709,10 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+                <label className="flex items-center justify-between gap-3 py-2.5 border-b border-white/5 cursor-pointer" title="לפי הניתוח: המעבר מתחיל כשהשיר מתחיל לדעוך, ושקט בתחילת שיר ובסופו מדולג">
+                  <span>מעבר חכם (לפי הסוף האמיתי והדעיכה של השיר)</span>
+                  <input type="checkbox" checked={smartXf} onChange={(e) => setSmartXf(e.target.checked)} className="accent-[#1ed760] w-4 h-4 shrink-0" />
+                </label>
                 {isAndroid && (
                   <label className="flex items-center justify-between gap-3 py-2.5 cursor-pointer" title="לחיצה ארוכה: עוצמה למעלה = השיר הבא, למטה = הקודם. כשהאפליקציה פתוחה על המסך">
                     <span>לחיצה ארוכה על עוצמה מעבירה שיר</span>

@@ -24,7 +24,9 @@ export function createCardSync(db: any, scanner: Scanner, notify: (s: any) => vo
     const a = db.prepare("SELECT COUNT(*) n, COALESCE(MAX(analyzed_at), 0) m FROM track_analysis WHERE status = 'done'").get() as any
     const s = db.prepare('SELECT COUNT(*) n, COALESCE(MAX(rowid), 0) m FROM artist_style').get() as any
     const t = db.prepare('SELECT COUNT(*) n, COALESCE(MAX(id), 0) m FROM tracks').get() as any
-    return `${a.n}|${a.m}|${s.n}|${s.m}|${t.n}|${t.m}`
+    // השלמות (זרימה) לשירים שכבר נותחו לא משנות את זמן הניתוח, לכן נספרות לחוד
+    const f = db.prepare('SELECT COUNT(*) n FROM track_flow WHERE feats IS NOT NULL').get() as any
+    return `${a.n}|${a.m}|${s.n}|${s.m}|${t.n}|${t.m}|${f.n}`
   }
   const marksSig = () => String((db.prepare('SELECT COALESCE(MAX(ts), 0) m, COUNT(*) n FROM rec_mark_state').get() as any)?.m ?? 0)
 
