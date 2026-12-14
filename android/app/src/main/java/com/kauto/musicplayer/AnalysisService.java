@@ -155,27 +155,36 @@ public class AnalysisService extends Service {
             MediaLibraryPlugin.emitAnalysis();
 
             OrtEnvironment env = OrtEnvironment.getEnvironment();
-            session = openSession(env, modelFile(this), job.optInt("threads", 2));
-            AudioCore.Mel mel = new AudioCore.Mel();
-            long lastUi = 0, began = System.currentTimeMillis();
-            boolean timeUp = false;
-            for (int i = 0; i < list.length() && !stopRequested; i++) {
-                if (System.currentTimeMillis() - began > MAX_RUN_MS) { timeUp = true; break; }
-                JSONObject t = list.getJSONObject(i);
-                current = t.optString("title", "");
-                JSONObject r = analyzeOne(env, session, mel, t, maxSeconds, patches);
-                appendResult(r);
-                if (!"done".equals(r.optString("status"))) failed++;
-                done = i + 1;
-                long now = System.currentTimeMillis();
-                if (now - lastUi > 1500 || done == total) {
-                    lastUi = now;
-                    updateNotif(done + " מתוך " + total + (current.isEmpty() ? "" : " · " + current));
-                    MediaLibraryPlugin.emitAnalysis();
-                }
+            final OrtSession[] ses = { openBestSession(this, env) };
+            List<JSONObject> items = new ArrayList<>();
+            for (int i = 0; i < list.length(); i++) items.add(list.getJSONObject(i));
+            final long began = System.currentTimeMillis();
+            final long[] lastUi = { 0 };
+            final boolean[] timeUp = { false };
+            try {
+                analyzeAll(this, env, ses, items, maxSeconds, patches, new Sink() {
+                    public boolean stop() {
+                        if (System.currentTimeMillis() - began > MAX_RUN_MS) timeUp[0] = true;
+                        return stopRequested || timeUp[0];
+                    }
+                    public void result(JSONObject t, JSONObject r) {
+                        appendResult(r);
+                        String st = r.optString("status");
+                        if (!"done".equals(st) && !"flow".equals(st)) failed++;
+                        done++;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi[0] > 1500 || done == total) {
+                            lastUi[0] = now;
+                            updateNotif(done + " מתוך " + total + (current.isEmpty() ? "" : " · " + current));
+                            MediaLibraryPlugin.emitAnalysis();
+                        }
+                    }
+                });
+            } finally {
+                session = ses[0];
             }
-            state = stopRequested || timeUp ? "stopped" : "done";
-            if (timeUp) lastError = "הניתוח נעצר אחרי 5.5 שעות (מגבלה של אנדרואיד). לחץ שוב כדי להמשיך מאיפה שעצר";
+            state = stopRequested || timeUp[0] ? "stopped" : "done";
+            if (timeUp[0]) lastError = "הניתוח נעצר אחרי 5.5 שעות (מגבלה של אנדרואיד). לחץ שוב כדי להמשיך מאיפה שעצר";
         } catch (Throwable e) {
             state = "error";
             lastError = String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString());
@@ -191,11 +200,28 @@ public class AnalysisService extends Service {
     }
 
     static OrtSession openSession(OrtEnvironment env, File model, int threads) throws Exception {
+        return openSession(env, model, threads, false);
+    }
+    static OrtSession openSession(OrtEnvironment env, File model, int threads, boolean xnnpack) throws Exception {
         if (!model.exists()) throw new IllegalStateException("קובץ המודל לא נמצא. בחר את effnet.onnx בהגדרות הניתוח");
         OrtSession.SessionOptions so = new OrtSession.SessionOptions();
-        so.setIntraOpNumThreads(Math.max(1, Math.min(4, threads)));
+        int n = Math.max(1, Math.min(4, threads));
+        if (xnnpack) {
+            java.util.Map<String, String> o = new java.util.HashMap<>();
+            o.put("intra_op_num_threads", String.valueOf(n));
+            so.addXnnpack(o);
+            so.setIntraOpNumThreads(1); // לפי ההמלצה: XNNPACK מנהל את התהליכים שלו
+            so.addConfigEntry("session.intra_op.allow_spinning", "0");
+        } else so.setIntraOpNumThreads(n);
         so.setInterOpNumThreads(1);
         return env.createSession(model.getAbsolutePath(), so);
+    }
+    /** פתיחת המודל עם המנוע שנבחר בבדיקה (אם כבר נבדק במכשיר הזה) */
+    static OrtSession openBestSession(Context c, OrtEnvironment env) throws Exception {
+        File model = modelFile(c);
+        boolean xnn = "xnn".equals(c.getSharedPreferences("kauto", MODE_PRIVATE).getString("ortEp-" + model.length(), ""));
+        if (xnn) { try { return openSession(env, model, bestThreads(), true); } catch (Throwable ignored) { /* חוזרים לרגיל */ } }
+        return openSession(env, model, bestThreads(), false);
     }
 
     /** הרצת המודל על קטעים, ממוצע ונרמול: כמו embed() ב-scan-worker.ts (8 קטעים בכל הרצה) */
@@ -224,9 +250,13 @@ public class AnalysisService extends Service {
         return new float[][] { vec, act };
     }
 
-    static JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+    /** שלב א של שיר (בלי המודל): פענוח, קטעים, ומאפייני הרמוניה/הופעה/זרימה. mel = null אם אין צורך במודל (דילוג, שגיאה, "רק זרימה") */
+    static final class Prepared { JSONObject r; float[] mel; int count; long t0; }
+
+    static Prepared prepare(AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+        Prepared p = new Prepared();
         JSONObject r = new JSONObject();
-        long t0 = System.currentTimeMillis();
+        p.r = r; p.t0 = System.currentTimeMillis();
         try {
             r.put("id", t.optLong("id"));
             r.put("key", t.optString("key"));
@@ -236,16 +266,16 @@ public class AnalysisService extends Service {
             Decoded d = decode(path, maxSeconds + 1);
             float seconds = d.n / (float) AudioCore.SAMPLE_RATE;
             r.put("dur", seconds);
-            r.put("decodeMs", System.currentTimeMillis() - t0);
-            if (seconds > maxSeconds) { r.put("status", "skipped_long"); return r; }
+            r.put("decodeMs", System.currentTimeMillis() - p.t0);
+            if (seconds > maxSeconds) { r.put("status", "skipped_long"); return p; }
             if (t.optBoolean("flowOnly")) {
                 float[] fl = AudioCore.flowFeatures(d.samples, d.n);
                 r.put("status", "flow");
                 if (fl != null) r.put("flow", b64(fl));
-                return r;
+                return p;
             }
             int[] starts = AudioCore.patchStarts(AudioCore.frameCount(d.n), patches);
-            if (starts.length == 0) { r.put("status", "skipped_short"); return r; }
+            if (starts.length == 0) { r.put("status", "skipped_short"); return p; }
             float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
             for (int i = 0; i < starts.length; i++) AudioCore.buildPatch(d.samples, d.n, starts[i], mel, melBuf, i * AudioCore.PATCH * AudioCore.BANDS);
             // פרופיל הרמוני (רבעי טונים) מאותם קטעים, זהה ל-core.ts
@@ -254,18 +284,103 @@ public class AnalysisService extends Service {
             try { float[] lv = AudioCore.liveFeatures(d.samples, d.n); if (lv != null) r.put("live", b64(lv)); } catch (Throwable ignored) { }
             // זרימה: התחלה וסוף אמיתיים, דעיכה, קצב ועוצמה (למעבר רך חכם ולסידור התור), זהה ל-flow.ts
             try { float[] fl = AudioCore.flowFeatures(d.samples, d.n); if (fl != null) r.put("flow", b64(fl)); } catch (Throwable ignored) { }
-            d = null; // משחררים את השמע לפני הרצת המודל
-            float[][] out = embed(env, session, melBuf, starts.length);
-            r.put("status", "done");
-            r.put("patches", starts.length);
-            r.put("vec", b64(out[0]));
-            if (out[1] != null) r.put("act", b64(out[1]));
-            r.put("ms", System.currentTimeMillis() - t0);
+            p.mel = melBuf; p.count = starts.length;
         } catch (Throwable e) {
             try { r.put("status", "error"); r.put("error", String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString())); } catch (Exception ignored) { }
         }
+        return p;
+    }
+
+    /** שלב ב: הרצת המודל על הקטעים שהוכנו */
+    static JSONObject finish(OrtEnvironment env, OrtSession session, Prepared p) {
+        JSONObject r = p.r;
+        if (p.mel == null) return r;
+        try {
+            float[][] out = embed(env, session, p.mel, p.count);
+            r.put("status", "done");
+            r.put("patches", p.count);
+            r.put("vec", b64(out[0]));
+            if (out[1] != null) r.put("act", b64(out[1]));
+            r.put("ms", System.currentTimeMillis() - p.t0);
+        } catch (Throwable e) {
+            try { r.put("status", "error"); r.put("error", String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString())); } catch (Exception ignored) { }
+        }
+        p.mel = null;
         return r;
     }
+
+    static JSONObject analyzeOne(OrtEnvironment env, OrtSession session, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+        return finish(env, session, prepare(mel, t, maxSeconds, patches));
+    }
+
+    /** מה עושים עם כל תוצאה, ומתי לעצור */
+    interface Sink { boolean stop(); void result(JSONObject t, JSONObject r); }
+
+    /**
+     * ניתוח רשימה "בצנרת": בזמן שהמודל רץ על שיר אחד, תהליך נוסף כבר מפענח ומכין את השיר הבא.
+     * כך הזמן לשיר הוא בערך הארוך מבין הפענוח וההרצה (ולא הסכום שלהם). התוצאות זהות לניתוח רגיל.
+     */
+    static void analyzeAll(Context c, OrtEnvironment env, OrtSession[] session, List<JSONObject> items, int maxSeconds, int patches, Sink sink) throws Exception {
+        java.util.concurrent.ExecutorService ex = java.util.concurrent.Executors.newSingleThreadExecutor((Runnable job) -> new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+            job.run();
+        }, "kauto-decode"));
+        final AudioCore.Mel mel = new AudioCore.Mel();
+        try {
+            java.util.concurrent.Future<Prepared> next = items.isEmpty() ? null : submitPrepare(ex, mel, items.get(0), maxSeconds, patches);
+            for (int i = 0; i < items.size() && next != null; i++) {
+                if (sink.stop()) break;
+                JSONObject t = items.get(i);
+                Prepared p = next.get();
+                next = i + 1 < items.size() && !sink.stop() ? submitPrepare(ex, mel, items.get(i + 1), maxSeconds, patches) : null;
+                current = t.optString("title", "");
+                if (p.mel != null) maybeCalibrate(c, env, session, p);
+                sink.result(t, finish(env, session[0], p));
+            }
+        } finally {
+            ex.shutdownNow();
+        }
+    }
+    private static java.util.concurrent.Future<Prepared> submitPrepare(java.util.concurrent.ExecutorService ex, AudioCore.Mel mel, JSONObject t, int maxSeconds, int patches) {
+        return ex.submit(() -> prepare(mel, t, maxSeconds, patches));
+    }
+
+    /** מספר התהליכים למודל: חצי מהליבות (השאר לפענוח ולשאר הטלפון), בין 2 ל-4 */
+    static int bestThreads() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        return Math.max(2, Math.min(4, cores / 2));
+    }
+
+    /**
+     * פעם אחת לכל מודל: בודקים אם מנוע XNNPACK (מותאם למעבדי טלפון) מהיר יותר במכשיר הזה ונותן אותה תוצאה.
+     * רק אם הוא מהיר ב-15% לפחות ומתאים כמעט לחלוטין (דמיון 0.9995) - עוברים אליו. ההחלטה נשמרת.
+     */
+    private static void maybeCalibrate(Context c, OrtEnvironment env, OrtSession[] session, Prepared p) {
+        android.content.SharedPreferences sp = c.getSharedPreferences("kauto", MODE_PRIVATE);
+        File model = modelFile(c);
+        String key = "ortEp-" + model.length();
+        String ep = sp.getString(key, "");
+        if (!ep.isEmpty()) return;
+        OrtSession x = null;
+        String decision = "cpu";
+        try {
+            int n = Math.min(8, p.count);
+            x = openSession(env, model, bestThreads(), true);
+            float[] a = embed(env, session[0], p.mel, n)[0]; // חימום
+            long t1 = System.nanoTime(); a = embed(env, session[0], p.mel, n)[0]; long cpu = System.nanoTime() - t1;
+            float[] b = embed(env, x, p.mel, n)[0];
+            long t2 = System.nanoTime(); b = embed(env, x, p.mel, n)[0]; long xnn = System.nanoTime() - t2;
+            double dot = 0; for (int d = 0; d < a.length; d++) dot += a[d] * b[d];
+            if (dot >= 0.9995 && xnn < cpu * 0.85) decision = "xnn";
+            lastCalibration = "cpu " + cpu / 1000000 + "ms, xnnpack " + xnn / 1000000 + "ms, דמיון " + String.format(java.util.Locale.US, "%.5f", dot);
+        } catch (Throwable e) {
+            lastCalibration = "xnnpack לא זמין: " + e.getMessage();
+        }
+        if ("xnn".equals(decision)) { try { session[0].close(); } catch (Exception ignored) { } session[0] = x; }
+        else if (x != null) { try { x.close(); } catch (Exception ignored) { } }
+        sp.edit().putString(key, decision).putString("ortCalib", lastCalibration).apply();
+    }
+    static volatile String lastCalibration = "";
 
     static final class Decoded { float[] samples; int n; }
 

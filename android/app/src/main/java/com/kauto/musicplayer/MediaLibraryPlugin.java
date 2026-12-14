@@ -102,6 +102,11 @@ public class MediaLibraryPlugin extends Plugin {
         File m = AnalysisService.modelFile(c);
         o.put("model", m.exists());
         o.put("modelSize", m.exists() ? m.length() : 0);
+        // המנוע שנבחר להרצת המודל במכשיר הזה (אחרי בדיקה חד-פעמית), ותוצאות הבדיקה
+        android.content.SharedPreferences sp = c.getSharedPreferences("kauto", android.content.Context.MODE_PRIVATE);
+        o.put("engine", sp.getString("ortEp-" + m.length(), ""));
+        o.put("engineInfo", sp.getString("ortCalib", ""));
+        o.put("threads", AnalysisService.bestThreads());
         return o;
     }
 

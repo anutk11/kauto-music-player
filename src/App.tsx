@@ -2024,6 +2024,7 @@ export default function App() {
                   </div>
                 )}
                 {!phoneInfo.running && phoneInfo.state === 'waiting' && <div className="text-xs text-[#b3b3b3] mb-2">ממתין שהניתוח האוטומטי יסיים את השיר הנוכחי…</div>}
+                {phoneInfo.engine && <div className="text-[11px] text-[#7f7f7f] mb-2" title={phoneInfo.engineInfo || ''}>מנוע: {phoneInfo.engine === 'xnn' ? 'מואץ (XNNPACK)' : 'רגיל'} · {phoneInfo.threads} תהליכים</div>}
                 {(phoneInfo.state === 'error' || phoneInfo.state === 'stopped') && phoneInfo.error && <div className={`text-xs mb-2 ${phoneInfo.state === 'error' ? 'text-[#f3727f]' : 'text-[#b3b3b3]'}`}>{phoneInfo.error}</div>}
                 {!phoneInfo.model ? (
                   <>
