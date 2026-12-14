@@ -12,6 +12,9 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 
 import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -52,13 +55,25 @@ import java.util.concurrent.TimeUnit;
     permissions = {
         @Permission(alias = "audio", strings = { Manifest.permission.READ_MEDIA_AUDIO }),
         @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE }),
-        @Permission(alias = "images", strings = { Manifest.permission.READ_MEDIA_IMAGES })
+        @Permission(alias = "images", strings = { Manifest.permission.READ_MEDIA_IMAGES }),
+        // אנדרואיד 9 ומטה: כתיבה לתיקיית ההורדות (ייצוא הסימונים) דורשת הרשאה
+        @Permission(alias = "write", strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE })
     }
 )
 public class MediaLibraryPlugin extends Plugin {
     private static MediaLibraryPlugin instance;
 
-    @Override public void load() { instance = this; }
+    private ActivityResultLauncher<IntentSenderRequest> deleteLauncher;
+    private PluginCall deleteCall;
+    private Uri deleteUri;
+
+    @Override public void load() {
+        instance = this;
+        // אישור המערכת למחיקת קובץ (אנדרואיד 10 ומעלה): נרשם כאן, כשהמסך נוצר
+        try {
+            deleteLauncher = getActivity().registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), (ActivityResult res) -> onDeleteConfirmed(res.getResultCode() == Activity.RESULT_OK));
+        } catch (Exception ignored) { deleteLauncher = null; }
+    }
 
     /** כפתור מדיה (אוזניות / מסך נעילה) -> הממשק */
     static void emit(String action) {
@@ -106,20 +121,13 @@ public class MediaLibraryPlugin extends Plugin {
             job.put("patches", call.getInt("patches", AudioCore.DEFAULT_PATCHES));
             job.put("threads", call.getInt("threads", 2));
             try (OutputStream o = new FileOutputStream(AnalysisService.jobFile(getContext()))) { o.write(job.toString().getBytes(StandardCharsets.UTF_8)); }
+            // אם הניתוח האוטומטי (בטעינה) רץ, השירות עצמו מבקש ממנו לעצור אחרי השיר הנוכחי ומחכה לו לפני שהוא מתחיל
+            if (AutoAnalyzeWorker.active) AnalysisService.stopRequested = true;
             final android.content.Context ctx = getContext();
-            Runnable go = () -> {
-                AnalysisService.state = "starting";
-                Intent i = new Intent(ctx, AnalysisService.class);
-                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
-                call.resolve(analysisState(ctx));
-            };
-            if (!AutoAnalyzeWorker.active) { go.run(); return; }
-            // הניתוח האוטומטי (בטעינה) רץ: עוצרים אותו אחרי השיר הנוכחי ואז מתחילים את הניתוח הרגיל
-            AnalysisService.stopRequested = true;
-            new Thread(() -> {
-                for (int k = 0; k < 600 && AnalysisService.running; k++) { try { Thread.sleep(100); } catch (InterruptedException ignored) { } }
-                if (getActivity() != null) getActivity().runOnUiThread(go); else go.run();
-            }).start();
+            AnalysisService.state = "starting";
+            Intent i = new Intent(ctx, AnalysisService.class);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+            call.resolve(analysisState(ctx));
         } catch (Exception e) {
             call.reject("startAnalysis failed: " + e.getMessage());
         }
@@ -272,6 +280,70 @@ public class MediaLibraryPlugin extends Plugin {
         }).start();
     }
 
+    /** תמונת האלבום של שיר: התמונה המוטמעת בקובץ, ואם אין - cover/folder/front בתיקייה. נשמרת בעותק קטן; "" = אין */
+    @PluginMethod
+    public void trackArt(PluginCall call) {
+        final android.content.Context ctx = getContext();
+        new Thread(() -> {
+            JSObject art = new JSObject();
+            try {
+                JSONArray paths = call.getData().getJSONArray("paths");
+                File dir = new File(ctx.getFilesDir(), "art");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                for (int i = 0; i < paths.length(); i++) {
+                    String p = paths.getString(i), found = "";
+                    try { found = findTrackArt(dir, p); } catch (Throwable ignored) { }
+                    art.put(p, found);
+                }
+            } catch (Exception ignored) { }
+            JSObject r = new JSObject(); r.put("art", art); call.resolve(r);
+        }).start();
+    }
+
+    private static String findTrackArt(File outDir, String path) throws Exception {
+        File src = new File(path);
+        MessageDigest md = MessageDigest.getInstance("SHA-1");
+        StringBuilder safe = new StringBuilder();
+        for (byte x : md.digest((path + "|" + src.lastModified()).getBytes(StandardCharsets.UTF_8))) { if (safe.length() >= 24) break; safe.append(String.format("%02x", x)); }
+        File out = new File(outDir, safe + ".jpg"), none = new File(outDir, safe + ".none");
+        if (out.exists()) return out.getAbsolutePath();
+        if (none.exists()) return "";
+        android.media.MediaMetadataRetriever mr = new android.media.MediaMetadataRetriever();
+        try {
+            mr.setDataSource(path);
+            byte[] pic = mr.getEmbeddedPicture();
+            if (pic != null && pic.length > 0) {
+                android.graphics.Bitmap b = decodeScaled(pic, null);
+                if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { mr.release(); } catch (Exception ignored) { }
+        }
+        File d = src.getParentFile();
+        File[] files = d != null ? d.listFiles() : null;
+        if (files != null) {
+            File best = null; int bestRank = 99;
+            for (File f : files) {
+                String fn = f.getName().toLowerCase();
+                int dot = fn.lastIndexOf('.');
+                if (dot <= 0) continue;
+                String ext = fn.substring(dot + 1), base = fn.substring(0, dot);
+                if (!ext.equals("jpg") && !ext.equals("jpeg") && !ext.equals("png") && !ext.equals("webp")) continue;
+                // תמונת אלבום: cover/folder/front/albumart (לא תמונת אמן)
+                for (int k = 1; k < FOLDER_NAMES.length; k++) if (base.equals(FOLDER_NAMES[k]) || base.startsWith(FOLDER_NAMES[k] + "_") || base.startsWith(FOLDER_NAMES[k] + " ")) { if (k < bestRank) { bestRank = k; best = f; } break; }
+            }
+            if (best != null) {
+                android.graphics.Bitmap b = decodeScaled(null, best.getAbsolutePath());
+                if (b != null && saveJpeg(b, out)) return out.getAbsolutePath();
+            }
+        }
+        try { //noinspection ResultOfMethodCallIgnored
+            none.createNewFile(); } catch (Exception ignored) { }
+        return "";
+    }
+
     private static String findArtistImage(File outDir, String key, String name, JSONArray paths) throws Exception {
         if (paths == null || paths.length() == 0) return "";
         MessageDigest md = MessageDigest.getInstance("SHA-1");
@@ -342,6 +414,20 @@ public class MediaLibraryPlugin extends Plugin {
     /* ------------------- שמירת קובץ טקסט בתיקיית ההורדות (סנכרון סימונים למחשב) ------------------- */
     @PluginMethod
     public void saveDownload(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 29 && getPermissionState("write") != PermissionState.GRANTED) {
+            requestPermissionForAlias("write", call, "saveDownloadPerm");
+            return;
+        }
+        doSaveDownload(call);
+    }
+
+    @PermissionCallback
+    private void saveDownloadPerm(PluginCall call) {
+        if (getPermissionState("write") != PermissionState.GRANTED) { call.reject("צריך הרשאה לשמירת קבצים כדי לייצא לתיקיית ההורדות"); return; }
+        doSaveDownload(call);
+    }
+
+    private void doSaveDownload(PluginCall call) {
         String name = call.getString("name", "kauto.json");
         String text = call.getString("text", "");
         try {
@@ -578,6 +664,400 @@ public class MediaLibraryPlugin extends Plugin {
             r.put("fp", out);
             call.resolve(r);
         }).start();
+    }
+
+    /* ------------------- פתיחת שיר באפליקציה אחרת, שיתוף, ופתיחת התיקייה שלו ------------------- */
+    /** כתובת התוכן של שיר (לפי המספר ב-MediaStore): כך אפליקציות אחרות מקבלות גישה לקריאה בלי הרשאות קבצים */
+    private Uri trackUri(PluginCall call) {
+        long id = call.getData().optLong("id", -1L);
+        if (id >= 0) return android.content.ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
+        String path = call.getString("path");
+        if (path == null) return null;
+        // בלי מספר: מחפשים את השיר ב-MediaStore לפי הנתיב
+        try (Cursor c = getContext().getContentResolver().query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, new String[] { MediaStore.Audio.Media._ID }, MediaStore.Audio.Media.DATA + "=?", new String[] { path }, null)) {
+            if (c != null && c.moveToFirst()) return android.content.ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, c.getLong(0));
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    /** "פתח באמצעות": רשימת האפליקציות שיודעות לנגן את הקובץ. share=true: "שתף" (וואטסאפ, מייל וכו') */
+    @PluginMethod
+    public void openWith(PluginCall call) {
+        try {
+            Uri uri = trackUri(call);
+            if (uri == null) { call.reject("השיר לא נמצא במכשיר"); return; }
+            String mime = null;
+            try { mime = getContext().getContentResolver().getType(uri); } catch (Exception ignored) { }
+            if (mime == null) mime = "audio/*";
+            boolean share = Boolean.TRUE.equals(call.getBoolean("share", false));
+            Intent i;
+            if (share) {
+                i = new Intent(Intent.ACTION_SEND);
+                i.setType(mime);
+                i.putExtra(Intent.EXTRA_STREAM, uri);
+            } else {
+                i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, mime);
+            }
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(i, share ? "שתף" : "פתח באמצעות");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (getActivity() != null) getActivity().startActivity(chooser);
+            else { chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(chooser); }
+            JSObject r = new JSObject(); r.put("ok", true); call.resolve(r);
+        } catch (Exception e) {
+            call.reject("לא הצלחתי לפתוח: " + e.getMessage());
+        }
+    }
+
+    /** פתיחת התיקייה של שיר בסייר הקבצים של המערכת. ok=false אם אין במכשיר סייר שיודע לפתוח תיקייה ישירות (אז הממשק פותח אותה בנגן) */
+    @PluginMethod
+    public void openFolder(PluginCall call) {
+        JSObject r = new JSObject();
+        String path = call.getString("path", "");
+        try {
+            String dir = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
+            String docId = null;
+            String primary = "/storage/emulated/0";
+            if (dir.equals(primary) || dir.startsWith(primary + "/")) docId = "primary:" + dir.substring(Math.min(dir.length(), primary.length() + 1));
+            else if (dir.startsWith("/storage/")) {
+                String rest = dir.substring("/storage/".length());
+                int s = rest.indexOf('/');
+                String vol = s < 0 ? rest : rest.substring(0, s);
+                docId = vol + ":" + (s < 0 ? "" : rest.substring(s + 1));
+            }
+            if (docId == null) { r.put("ok", false); call.resolve(r); return; }
+            Uri doc = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", docId);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(doc, DocumentsContract.Document.MIME_TYPE_DIR);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (Build.VERSION.SDK_INT >= 26) i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, doc);
+            if (getActivity() != null) getActivity().startActivity(i);
+            else { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(i); }
+            r.put("ok", true);
+        } catch (Exception e) {
+            r.put("ok", false);
+            r.put("error", String.valueOf(e.getMessage()));
+        }
+        call.resolve(r);
+    }
+
+    /* ------------------- סנכרון דרך כרטיס הזיכרון: תיקיית kauto-sync ------------------- */
+    // המשתמש בוחר פעם אחת את תיקיית המוזיקה בכרטיס (הרשאה קבועה לתיקייה). כאן: מציאת/יצירת kauto-sync בתוכה, וקריאה/כתיבה של קבצים בה.
+    // כל הפעולות על תיקייה שנבחרה עם הרשאה קבועה, כך שאין צורך בהרשאת אחסון כללית
+    private static final String SYNC_DIR = "kauto-sync";
+
+    private String childId(Uri tree, String parentId, String name) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+        String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME };
+        try (Cursor c = getContext().getContentResolver().query(children, cols, null, null, null)) {
+            while (c != null && c.moveToNext()) if (name.equalsIgnoreCase(c.getString(1))) return c.getString(0);
+        }
+        return null;
+    }
+
+    private Uri syncFile(PluginCall call, String name, boolean create) throws Exception {
+        if (name == null || !name.matches("[a-zA-Z0-9._-]+")) throw new IllegalArgumentException("שם קובץ לא תקין");
+        Uri tree = Uri.parse(call.getString("uri"));
+        String dirId = call.getString("dirId");
+        String id = childId(tree, dirId, name);
+        if (id != null) return DocumentsContract.buildDocumentUriUsingTree(tree, id);
+        if (!create) return null;
+        return DocumentsContract.createDocument(getContext().getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, dirId), "application/octet-stream", name);
+    }
+
+    /** אחרי בחירת התיקייה: מוצא את kauto-sync בתוכה (או שהיא עצמה kauto-sync), ויוצר אותה אם אין */
+    @PluginMethod
+    public void syncSetup(PluginCall call) {
+        new Thread(() -> {
+            try {
+                Uri tree = Uri.parse(call.getString("uri"));
+                String rootId = DocumentsContract.getTreeDocumentId(tree);
+                String dirId = null, rootName = null;
+                try (Cursor c = getContext().getContentResolver().query(DocumentsContract.buildDocumentUriUsingTree(tree, rootId), new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null)) {
+                    if (c != null && c.moveToFirst()) rootName = c.getString(0);
+                }
+                if (SYNC_DIR.equalsIgnoreCase(rootName)) dirId = rootId;
+                if (dirId == null) dirId = childId(tree, rootId, SYNC_DIR);
+                if (dirId == null) {
+                    Uri made = DocumentsContract.createDocument(getContext().getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, rootId), DocumentsContract.Document.MIME_TYPE_DIR, SYNC_DIR);
+                    if (made == null) throw new IllegalStateException("לא ניתן ליצור את התיקייה kauto-sync");
+                    dirId = DocumentsContract.getDocumentId(made);
+                }
+                JSObject r = new JSObject(); r.put("dirId", dirId); r.put("path", pathFromDocId(dirId)); call.resolve(r);
+            } catch (Exception e) { call.reject("syncSetup: " + e.getMessage()); }
+        }).start();
+    }
+
+    /** גודל וזמן שינוי של קובץ בתיקיית הסנכרון. exists=false גם כשהכרטיס לא מחובר */
+    @PluginMethod
+    public void syncStat(PluginCall call) {
+        new Thread(() -> {
+            JSObject r = new JSObject();
+            try {
+                Uri f = syncFile(call, call.getString("name"), false);
+                if (f == null) { r.put("exists", false); call.resolve(r); return; }
+                try (Cursor c = getContext().getContentResolver().query(f, new String[] { DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED }, null, null, null)) {
+                    if (c != null && c.moveToFirst()) { r.put("exists", true); r.put("size", c.getLong(0)); r.put("modified", c.getLong(1)); }
+                    else r.put("exists", false);
+                }
+            } catch (Exception e) { r.put("exists", false); r.put("error", String.valueOf(e.getMessage())); }
+            call.resolve(r);
+        }).start();
+    }
+
+    /** קריאה של גוש מקובץ בתיקיית הסנכרון (base64), עם קפיצה ישירה למיקום */
+    @PluginMethod
+    public void syncRead(PluginCall call) {
+        final long offset = call.getData().optLong("offset", 0L);
+        final int length = call.getInt("length", 3 * 1024 * 1024);
+        new Thread(() -> {
+            JSObject r = new JSObject();
+            try {
+                Uri f = syncFile(call, call.getString("name"), false);
+                if (f == null) { r.put("exists", false); r.put("size", 0); r.put("data", ""); call.resolve(r); return; }
+                try (android.os.ParcelFileDescriptor pfd = getContext().getContentResolver().openFileDescriptor(f, "r");
+                     java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                    long size = pfd.getStatSize();
+                    java.nio.channels.FileChannel ch = in.getChannel();
+                    ch.position(offset);
+                    int n = (int) Math.max(0, Math.min(length, size - offset));
+                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(n);
+                    while (buf.hasRemaining() && ch.read(buf) > 0) { /* ממשיכים לקרוא */ }
+                    r.put("exists", true); r.put("size", size);
+                    r.put("data", android.util.Base64.encodeToString(buf.array(), 0, buf.position(), android.util.Base64.NO_WRAP));
+                }
+                call.resolve(r);
+            } catch (Exception e) { call.reject("syncRead: " + e.getMessage()); }
+        }).start();
+    }
+
+    /** כתיבה לקובץ בתיקיית הסנכרון (נוצר אם אין). append=false מחליף את התוכן */
+    @PluginMethod
+    public void syncWrite(PluginCall call) {
+        final String data = call.getString("data", "");
+        final boolean append = Boolean.TRUE.equals(call.getBoolean("append", false));
+        new Thread(() -> {
+            try {
+                Uri f = syncFile(call, call.getString("name"), true);
+                if (f == null) throw new IllegalStateException("לא ניתן ליצור קובץ בכרטיס");
+                byte[] bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+                try (OutputStream o = getContext().getContentResolver().openOutputStream(f, append ? "wa" : "wt")) {
+                    if (o == null) throw new IllegalStateException("לא ניתן לכתוב לכרטיס");
+                    o.write(bytes);
+                }
+                call.resolve();
+            } catch (Exception e) { call.reject("syncWrite: " + e.getMessage()); }
+        }).start();
+    }
+
+    /** העתקה ישירה (בלי לעבור דרך הממשק) בין קובץ גיבוי של האפליקציה לבין קובץ בתיקיית הסנכרון. toCard=true: מהאפליקציה לכרטיס */
+    @PluginMethod
+    public void syncCopy(PluginCall call) {
+        final boolean toCard = Boolean.TRUE.equals(call.getBoolean("toCard", true));
+        final String backupName = call.getString("backup");
+        new Thread(() -> {
+            try {
+                File local = backupFile(backupName);
+                Uri f = syncFile(call, call.getString("name"), toCard);
+                if (f == null) { JSObject r = new JSObject(); r.put("copied", false); call.resolve(r); return; }
+                long n = 0;
+                synchronized (AnalysisService.LOCK) {
+                    if (toCard) {
+                        if (!local.exists()) { JSObject r = new JSObject(); r.put("copied", false); call.resolve(r); return; }
+                        try (InputStream in = new java.io.FileInputStream(local); OutputStream o = getContext().getContentResolver().openOutputStream(f, "wt")) {
+                            byte[] buf = new byte[1 << 16]; int k; while ((k = in.read(buf)) > 0) { o.write(buf, 0, k); n += k; }
+                        }
+                    } else {
+                        try (InputStream in = getContext().getContentResolver().openInputStream(f); OutputStream o = new FileOutputStream(local)) {
+                            byte[] buf = new byte[1 << 16]; int k; while ((k = in.read(buf)) > 0) { o.write(buf, 0, k); n += k; }
+                        }
+                    }
+                }
+                JSObject r = new JSObject(); r.put("copied", true); r.put("bytes", n); call.resolve(r);
+            } catch (Exception e) { call.reject("syncCopy: " + e.getMessage()); }
+        }).start();
+    }
+
+    /* ------------------- קובץ שנפתח מבחוץ ("פתח באמצעות") ------------------- */
+    /**
+     * מזהה את הקובץ: מספר ב-MediaStore, נתיב בכרטיס, או שם וגודל. אם אי אפשר לדעת איפה הוא (למשל קובץ מוואטסאפ),
+     * מעתיקים אותו לתיקייה זמנית של האפליקציה ומנגנים משם. הממשק מקבל אירוע openFile (נשמר עד שהממשק מוכן לקבל אותו).
+     */
+    static void openRequest(android.content.Context c, Uri uri) {
+        new Thread(() -> {
+            JSObject o = resolveOpen(c.getApplicationContext(), uri);
+            if (instance != null) instance.notifyListeners("openFile", o, true);
+        }).start();
+    }
+
+    private static JSObject resolveOpen(android.content.Context c, Uri uri) {
+        JSObject o = new JSObject();
+        o.put("uri", uri.toString());
+        String path = null, name = null;
+        long size = -1, mediaId = -1;
+        ContentResolver cr = c.getContentResolver();
+        try {
+            if ("file".equals(uri.getScheme())) path = uri.getPath();
+            else {
+                String auth = uri.getAuthority();
+                if ("media".equals(auth)) { try { mediaId = android.content.ContentUris.parseId(uri); } catch (Exception ignored) { } }
+                else if (DocumentsContract.isDocumentUri(c, uri)) {
+                    String doc = DocumentsContract.getDocumentId(uri);
+                    if ("com.android.externalstorage.documents".equals(auth)) path = pathFromDocId(doc);
+                    else if ("com.android.providers.media.documents".equals(auth) && doc.startsWith("audio:")) { try { mediaId = Long.parseLong(doc.substring(6)); } catch (Exception ignored) { } }
+                }
+                try (Cursor cur = cr.query(uri, null, null, null, null)) {
+                    if (cur != null && cur.moveToFirst()) {
+                        int i = cur.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (i >= 0) name = cur.getString(i);
+                        i = cur.getColumnIndex(android.provider.OpenableColumns.SIZE); if (i >= 0 && !cur.isNull(i)) size = cur.getLong(i);
+                        i = cur.getColumnIndex(MediaStore.MediaColumns.DATA); if (path == null && i >= 0) path = cur.getString(i);
+                    }
+                } catch (Exception ignored) { }
+            }
+            if (path != null && !new File(path).canRead()) path = null;
+            if (path != null) { File f = new File(path); if (name == null) name = f.getName(); if (size < 0) size = f.length(); }
+            // לא ידוע איפה הקובץ: עותק זמני (העותקים הקודמים נמחקים)
+            if (path == null) {
+                File dir = new File(c.getCacheDir(), "opened");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                File[] old = dir.listFiles(); if (old != null) for (File f : old) //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                String safe = (name == null ? "audio" : name).replaceAll("[\\\\/:*?\"<>|]", "_");
+                File out = new File(dir, safe);
+                try (InputStream in = cr.openInputStream(uri); OutputStream os = new FileOutputStream(out)) {
+                    if (in == null) throw new IllegalStateException("no stream");
+                    byte[] buf = new byte[1 << 16]; int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                o.put("cachePath", out.getAbsolutePath());
+                if (size < 0) size = out.length();
+            }
+        } catch (Exception e) {
+            o.put("error", String.valueOf(e.getMessage()));
+        }
+        o.put("path", path); o.put("name", name); o.put("size", size); o.put("mediaId", mediaId);
+        return o;
+    }
+
+    /* ------------------- גיבוי באחסון של האפליקציה ------------------- */
+    // קבצים בתיקייה פרטית של האפליקציה (נשמרת בעדכונים, נמחקת רק בהסרת האפליקציה). הממשק שומר כאן עותק של הניתוח והסימונים,
+    // ומשחזר מכאן אם האחסון של הדפדפן הפנימי נמחק. העברה בגושים (base64), כי קבצי הניתוח גדולים
+    private File backupFile(String name) throws Exception {
+        if (name == null || !name.matches("[a-zA-Z0-9._-]+")) throw new IllegalArgumentException("שם קובץ לא תקין");
+        File d = new File(getContext().getFilesDir(), "backup");
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        return new File(d, name);
+    }
+
+    @PluginMethod
+    public void backupWrite(PluginCall call) {
+        final String name = call.getString("name"), data = call.getString("data", "");
+        final boolean append = Boolean.TRUE.equals(call.getBoolean("append", false));
+        new Thread(() -> {
+            try {
+                File f = backupFile(name);
+                byte[] bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+                synchronized (AnalysisService.LOCK) {
+                    try (FileOutputStream o = new FileOutputStream(f, append)) { o.write(bytes); }
+                }
+                JSObject r = new JSObject(); r.put("size", f.length()); call.resolve(r);
+            } catch (Exception e) { call.reject("backupWrite: " + e.getMessage()); }
+        }).start();
+    }
+
+    @PluginMethod
+    public void backupRead(PluginCall call) {
+        final String name = call.getString("name");
+        final long offset = call.getData().optLong("offset", 0L);
+        final int length = call.getInt("length", 3 * 1024 * 1024);
+        new Thread(() -> {
+            try {
+                File f = backupFile(name);
+                JSObject r = new JSObject();
+                if (!f.exists()) { r.put("exists", false); r.put("size", 0); r.put("data", ""); call.resolve(r); return; }
+                long size = f.length();
+                int n = (int) Math.max(0, Math.min(length, size - offset));
+                byte[] buf = new byte[n];
+                synchronized (AnalysisService.LOCK) {
+                    try (RandomAccessFile raf = new RandomAccessFile(f, "r")) { raf.seek(offset); raf.readFully(buf); }
+                }
+                r.put("exists", true); r.put("size", size);
+                r.put("data", android.util.Base64.encodeToString(buf, android.util.Base64.NO_WRAP));
+                call.resolve(r);
+            } catch (Exception e) { call.reject("backupRead: " + e.getMessage()); }
+        }).start();
+    }
+
+    @PluginMethod
+    public void backupDelete(PluginCall call) {
+        try {
+            File f = backupFile(call.getString("name"));
+            synchronized (AnalysisService.LOCK) { //noinspection ResultOfMethodCallIgnored
+                f.delete(); }
+            call.resolve();
+        } catch (Exception e) { call.reject("backupDelete: " + e.getMessage()); }
+    }
+
+    /* ------------------- מחיקת שיר מהמכשיר ------------------- */
+    // אנדרואיד 11 ומעלה: חלון האישור של המערכת. אנדרואיד 10: בקשת הרשאה מהמערכת ואז מחיקה. 9 ומטה: הרשאת כתיבה ומחיקה רגילה
+    @PluginMethod
+    public void deleteTrack(PluginCall call) {
+        try {
+            Uri uri = trackUri(call);
+            if (uri == null) { call.reject("השיר לא נמצא במכשיר"); return; }
+            if (Build.VERSION.SDK_INT >= 30) {
+                if (deleteLauncher == null) { call.reject("לא ניתן לבקש אישור מחיקה"); return; }
+                android.app.PendingIntent pi = MediaStore.createDeleteRequest(getContext().getContentResolver(), java.util.Collections.singletonList(uri));
+                deleteCall = call; deleteUri = null;
+                deleteLauncher.launch(new IntentSenderRequest.Builder(pi.getIntentSender()).build());
+                return;
+            }
+            if (Build.VERSION.SDK_INT < 29 && getPermissionState("write") != PermissionState.GRANTED) {
+                requestPermissionForAlias("write", call, "deleteTrackPerm");
+                return;
+            }
+            deleteNow(call, uri);
+        } catch (Exception e) {
+            call.reject("המחיקה נכשלה: " + e.getMessage());
+        }
+    }
+
+    @PermissionCallback
+    private void deleteTrackPerm(PluginCall call) {
+        if (getPermissionState("write") != PermissionState.GRANTED) { call.reject("צריך הרשאה כדי למחוק קבצים"); return; }
+        Uri uri = trackUri(call);
+        if (uri == null) { call.reject("השיר לא נמצא במכשיר"); return; }
+        deleteNow(call, uri);
+    }
+
+    private void deleteNow(PluginCall call, Uri uri) {
+        String path = call.getString("path");
+        try {
+            int n = getContext().getContentResolver().delete(uri, null, null);
+            if (path != null) { File f = new File(path); if (f.exists()) //noinspection ResultOfMethodCallIgnored
+                f.delete(); }
+            JSObject r = new JSObject(); r.put("deleted", n > 0 || (path != null && !new File(path).exists())); call.resolve(r);
+        } catch (SecurityException se) {
+            // אנדרואיד 10: קובץ של אפליקציה אחרת. המערכת מבקשת אישור מהמשתמש, ואחריו מוחקים שוב
+            if (Build.VERSION.SDK_INT >= 29 && se instanceof android.app.RecoverableSecurityException && deleteLauncher != null) {
+                deleteCall = call; deleteUri = uri;
+                deleteLauncher.launch(new IntentSenderRequest.Builder(((android.app.RecoverableSecurityException) se).getUserAction().getActionIntent().getIntentSender()).build());
+            } else call.reject("אין הרשאה למחוק את הקובץ");
+        } catch (Exception e) {
+            call.reject("המחיקה נכשלה: " + e.getMessage());
+        }
+    }
+
+    private void onDeleteConfirmed(boolean ok) {
+        PluginCall c = deleteCall; Uri again = deleteUri;
+        deleteCall = null; deleteUri = null;
+        if (c == null) return;
+        if (!ok) { JSObject r = new JSObject(); r.put("deleted", false); r.put("cancelled", true); c.resolve(r); return; }
+        if (again != null) { deleteNow(c, again); return; } // אנדרואיד 10: אחרי האישור מוחקים
+        JSObject r = new JSObject(); r.put("deleted", true); c.resolve(r); // אנדרואיד 11+: המערכת כבר מחקה
     }
 
     /** שירות קדמי שמשאיר את התהליך חי כשהנגינה ברקע. */

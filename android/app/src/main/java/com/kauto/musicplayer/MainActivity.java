@@ -1,5 +1,6 @@
 package com.kauto.musicplayer;
 
+import android.content.Intent;
 import android.media.AudioManager;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -14,6 +15,20 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(MediaLibraryPlugin.class);
         super.onCreate(savedInstanceState);
+        handleOpen(getIntent());
+    }
+
+    // "פתח באמצעות" כשהאפליקציה כבר פתוחה (singleTask: מגיע לכאן ולא פותח חלון חדש)
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleOpen(intent);
+    }
+
+    private void handleOpen(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return;
+        MediaLibraryPlugin.openRequest(this, intent.getData());
     }
 
     // הנגינה ממשיכה כשהאפליקציה ברקע: מונעים מה-WebView להשהות את עצמו

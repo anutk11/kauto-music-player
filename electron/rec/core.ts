@@ -139,7 +139,9 @@ export function isTooLong(durationSec: number | null | undefined, thresholdSec: 
   return !!durationSec && durationSec > thresholdSec
 }
 
-const MIX_RE = /מחרוזת|מדלי|מיקס|\b(medley|mashup|mix|megamix|set|non-?stop)\b/i
+// "set" ו-"mix" לבד הם מילים נפוצות בשירים רגילים ("Set Fire to the Rain", "(Radio Mix)"), לכן רק בצירופים שמעידים על מחרוזת/סט
+// "מיקס" אבל לא "רמיקס" (רמיקס הוא שיר בודד)
+const MIX_RE = /מחרוזת|מדלי|(?<!ר)מיקס|\b(medley|mashup|megamix|mixtape|non-?stop|(?:dj|live|full|continuous) (?:set|mix)|mixed by)\b/i
 /** שם שנראה כמחרוזת/מיקס: יוצא מהרדיו בלבד (עדיין נסרק) */
 export function looksLikeMix(title: string): boolean {
   return MIX_RE.test(title)

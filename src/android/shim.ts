@@ -6,12 +6,18 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
 import { createSimSpace, prepareActsWith, actsMean, calibrate, calibrateCentered, meanVector, spaceStats, type SimSpace } from '../../electron/rec/blend'
-import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
-import { shouldApply, refIndex, fpSize, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { buildRadioAdaptive, assignGroups, RADIO_DEFAULTS, normalizeRadioOpts, thresholdsFor, personalize, harmonize, scoreBySession, dropCopies, RECENT_SEEDS, SESSION_MAX, type RadioOpts, type RadioCandidate } from '../../electron/rec/radio'
+import { shouldApply, refIndex, fpSize, songKey, cleanName, type MarkItem, type MarksPayload, type MarkKind, type TrackRef } from '../../electron/rec/marks'
+import { fuzzyFilter, prepCache, queryVariants, matchScore } from '../../electron/rec/fuzzy'
+import { findDuplicates } from '../../electron/rec/dupes'
+import { FLOW_DIMS, flowOf, orderByFlow, rhythmize, type Flow } from '../../electron/rec/flow'
 import { LIVE_DIMS, nameLooksLive, trainLive, liveProb, heuristicLive, isLiveDecision, type LiveModel } from '../../electron/rec/live'
 import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '../../electron/rec/core'
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
+import { attach, detach, keysOf, isTrackMarkTs, type IdData, type KeyedData } from './keyed'
+import { pack, unpack, writeBytes, readBytes, readLines, bytesToB64, type BackupIO } from './backup'
+import { matchImport, type ExportRow } from './match'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
 interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
@@ -24,9 +30,10 @@ interface MediaLibraryPlugin {
   setPlaying(o: { on: boolean; playing?: boolean; title?: string; artist?: string; art?: string | null; duration?: number; position?: number }): Promise<void>
   addListener(name: 'media', cb: (e: { action: 'play' | 'pause' | 'next' | 'prev' }) => void): Promise<unknown>
   addListener(name: 'analysis', cb: (e: NativeAnalysis) => void): Promise<unknown>
+  addListener(name: 'openFile', cb: (e: OpenedFile) => void): Promise<unknown>
   // ניתוח בטלפון (AnalysisService)
   analysisStatus(): Promise<NativeAnalysis>
-  startAnalysis(o: { tracks: { id: number; key: string; path: string; title: string }[]; maxSeconds: number; patches: number; threads?: number }): Promise<NativeAnalysis>
+  startAnalysis(o: { tracks: { id: number; key: string; path: string; title: string; flowOnly?: boolean }[]; maxSeconds: number; patches: number; threads?: number }): Promise<NativeAnalysis>
   stopAnalysis(): Promise<NativeAnalysis>
   drainAnalysis(): Promise<{ lines: string[] }>
   pickModel(): Promise<{ ok?: boolean; cancelled?: boolean; size?: number; error?: string; activations?: boolean }>
@@ -36,7 +43,21 @@ interface MediaLibraryPlugin {
   artistImages(o: { items: { key: string; name: string; paths: string[] }[] }): Promise<{ img: Record<string, string> }>
   ensureImagePermission(): Promise<{ granted: boolean }>
   setAutoAnalyze(o: { on: boolean; tracks?: { id: number; key: string; path: string; title: string }[]; maxSeconds?: number; patches?: number }): Promise<{ on: boolean }>
+  openWith(o: { id?: number; path?: string; share?: boolean }): Promise<{ ok: boolean }>
+  backupWrite(o: { name: string; data: string; append?: boolean }): Promise<{ size: number }>
+  backupRead(o: { name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
+  backupDelete(o: { name: string }): Promise<void>
+  deleteTrack(o: { id?: number; path?: string }): Promise<{ deleted: boolean; cancelled?: boolean }>
+  trackArt?(o: { paths: string[] }): Promise<{ art: Record<string, string> }>
+  syncSetup(o: { uri: string }): Promise<{ dirId: string; path: string }>
+  syncStat(o: { uri: string; dirId: string; name: string }): Promise<{ exists: boolean; size?: number; modified?: number }>
+  syncRead(o: { uri: string; dirId: string; name: string; offset?: number; length?: number }): Promise<{ exists: boolean; size: number; data: string }>
+  syncWrite(o: { uri: string; dirId: string; name: string; data: string; append?: boolean }): Promise<void>
+  syncCopy(o: { uri: string; dirId: string; name: string; backup: string; toCard: boolean }): Promise<{ copied: boolean; bytes?: number }>
+  openFolder(o: { path: string }): Promise<{ ok: boolean; error?: string }>
 }
+/** קובץ שנפתח מבחוץ ("פתח באמצעות"): מספר ב-MediaStore, נתיב, או עותק זמני */
+interface OpenedFile { uri: string; path: string | null; cachePath?: string; name: string | null; size: number; mediaId: number; error?: string }
 interface NativeAnalysis { auto?: boolean; running: boolean; state: string; done: number; total: number; failed: number; current: string; error: string; model: boolean; modelSize: number }
 // __kautoMockNative: רק לבדיקות בדפדפן (בלי מכשיר)
 const Native: MediaLibraryPlugin = (window as any).__kautoMockNative || registerPlugin<MediaLibraryPlugin>('MediaLibrary')
@@ -73,6 +94,9 @@ interface State {
   artImgPerm?: boolean                       // האם החיפוש נעשה עם הרשאה לתמונות (folder.jpg וכו'); undefined = עוד לא ביקשנו
   showImg?: boolean                          // הצגת תמונות אמנים (ברירת מחדל: כן)
   markTs?: Record<string, number>           // זמן השינוי האחרון של כל סימון ("like:12", "dt:12", "da:3"), לסנכרון עם המחשב
+  archiveSeeded?: boolean                    // הניתוח שנעשה בטלפון לפני שהיה קובץ גיבוי קבוע כבר נכתב אליו
+  // סנכרון דרך כרטיס הזיכרון: התיקייה kauto-sync (הרשאה קבועה), ומה כבר נקלט ממנה / נכתב אליה
+  cardSync?: { uri: string; dirId: string; path?: string; pcAt?: number; pcMarksMtime?: number; phoneMarksSig?: string; archiveSize?: number; lastCheck?: number; lastMsg?: string; lastError?: string }
 }
 const UNKNOWN = 'אמן לא ידוע'
 const KEY = 'kauto_state_v1'
@@ -82,13 +106,311 @@ const defaults = (): State => ({
 })
 let st: State = defaults()
 const loadState = () => { try { st = { ...defaults(), ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { st = defaults() } }
+
+/*
+ * שמירה: הגדרות קטנות ב-localStorage, והנתונים הגדולים (כל מה שקשור לשירים, תמונות אמנים, שירים שדולגו בניתוח) ב-IndexedDB.
+ * הנתונים של השירים נשמרים לפי "גודל|נתיב" ולא לפי המספר ב-MediaStore (ראו keyed.ts).
+ * legacyIds: נתונים מגרסה קודמת (הכול ב-localStorage לפי מספר), עד הסריקה הראשונה שממירה אותם.
+ * pendingKeyed: נתונים שנטענו מ-IndexedDB ועוד לא הותאמו לספרייה (לפני הסריקה הראשונה).
+ * כשהשמירה נכשלת (למשל אין מקום) נשלח אירוע kauto-save-error, והממשק מציג אזהרה.
+ */
+const BIG = 'state-big'
+/** השמעות לפי מפתח "גודל|נתיב": [השמעות, עד הסוף, דילוגים מהירים, מתי לאחרונה] */
+let plays: Record<string, [number, number, number, number]> = {}
+let legacyIds = false
+let pendingKeyed: KeyedData | null = null
+let orphans: KeyedData | null = null            // נתונים של שירים שלא נמצאו בספרייה כרגע (למשל כרטיס זיכרון שהוצא)
+let fpByKey: Record<string, string> = {}         // טביעת אצבע לשירים מסומנים, לזיהוי קובץ שהוזז
+const idData = (): IdData => ({
+  likes: st.likes || [], disT: st.disT, liveMarks: st.liveMarks || {}, skips: st.skips || {}, picks: st.picks || {}, fb: st.fb || {},
+  trackArtist: st.trackArtist, rowOf: st.vec?.rowOf || {}, markTs: Object.fromEntries(Object.entries(st.markTs || {}).filter(([k]) => isTrackMarkTs(k))),
+})
+const applyIdData = (d: IdData) => {
+  st.likes = d.likes; st.disT = d.disT; st.liveMarks = d.liveMarks; st.skips = d.skips; st.picks = d.picks; st.fb = d.fb; st.trackArtist = d.trackArtist
+  if (st.vec) st.vec.rowOf = d.rowOf
+  st.markTs = { ...Object.fromEntries(Object.entries(st.markTs || {}).filter(([k]) => !isTrackMarkTs(k))), ...d.markTs }
+}
+const keyOfIdIn = (list: RawTrack[]) => { const m = new Map(list.map((r) => [r.id, localKey(r)])); return (id: number) => m.get(id) }
+const currentKeyed = (list: RawTrack[]) => detach(idData(), keyOfIdIn(list), orphans, { ...(orphans?.fps || {}), ...fpByKey })
+/** החלק הקטן (ל-localStorage): בלי נתוני השירים ובלי הרשימות הגדולות */
+const smallState = () => {
+  const { likes, disT, liveMarks, skips, picks, fb, trackArtist, artImg, localSkip, localErr, ...rest } = st
+  void likes; void disT; void liveMarks; void skips; void picks; void fb; void trackArtist; void artImg; void localSkip; void localErr
+  return { ...rest, disT: [], trackArtist: {}, vec: st.vec ? { ...st.vec, rowOf: {} } : null, markTs: Object.fromEntries(Object.entries(st.markTs || {}).filter(([k]) => !isTrackMarkTs(k))) }
+}
+const saveError = (e: any) => window.dispatchEvent(new CustomEvent('kauto-save-error', { detail: String(e?.name || e?.message || e || '') }))
 let saveT: number | undefined
-const save = () => { window.clearTimeout(saveT); saveT = window.setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(st)) } catch { /* ignore */ } }, 300) }
+let persisting: Promise<void> = Promise.resolve()
+const save = () => { window.clearTimeout(saveT); saveT = window.setTimeout(() => { persisting = persisting.then(persist) }, 400) }
+async function persist() {
+  try {
+    if (legacyIds) { localStorage.setItem(KEY, JSON.stringify(st)); return } // עוד לא הומר: נשמר כמו בגרסה הקודמת
+    const keyed = pendingKeyed ?? currentKeyed(raw)
+    // קודם IndexedDB, ורק אם הצליח - localStorage (שלא יימחקו הנתונים מהישן לפני שנשמרו בחדש)
+    await idbSet(BIG, { v: 2, keyed, artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {}, plays })
+    localStorage.setItem(KEY, JSON.stringify(smallState()))
+    scheduleFps()
+    scheduleStateBackup()
+    scheduleCardMarks()
+  } catch (e) { saveError(e) }
+}
+/** בפתיחה: הנתונים הגדולים מ-IndexedDB (אם כבר הומרו), אחרת מצב "ישן" עד הסריקה הראשונה */
+async function loadBig() {
+  let big: any = null
+  try { big = await idbGet(BIG) } catch { big = null }
+  if (big?.v === 2 && big.keyed) {
+    pendingKeyed = big.keyed
+    st.artImg = big.artImg || {}; st.localSkip = big.localSkip || {}; st.localErr = big.localErr || {}; plays = big.plays || {}
+    applyIdData({ likes: [], disT: [], liveMarks: {}, skips: {}, picks: {}, fb: {}, trackArtist: {}, rowOf: {}, markTs: {} })
+  } else legacyIds = true
+}
+/** טביעות אצבע לשירים מסומנים שעוד אין להם (ברקע), כדי שיזוהו גם אם הקובץ יוזז */
+let fpT: number | undefined
+const scheduleFps = () => { window.clearTimeout(fpT); fpT = window.setTimeout(() => { void fillFps().catch(() => {}) }, 5000) }
+async function fillFps() {
+  if (pendingKeyed || legacyIds || !Native.fingerprints) return
+  const keyOf = keyOfIdIn(raw), pathById = new Map(raw.map((r) => [r.id, r.path]))
+  const ids = new Set<number>([...(st.likes || []), ...st.disT, ...Object.keys(st.liveMarks || {}).map(Number), ...Object.keys(st.trackArtist).map(Number)])
+  const need: { key: string; path: string }[] = []
+  for (const id of ids) { const k = keyOf(id), p = pathById.get(id); if (k && p && !fpByKey[k]) need.push({ key: k, path: p }) }
+  if (!need.length) return
+  for (let i = 0; i < need.length; i += 100) {
+    const part = need.slice(i, i + 100)
+    const { fp } = await Native.fingerprints({ paths: part.map((x) => x.path) })
+    for (const x of part) if (fp[x.path]) fpByKey[x.key] = fp[x.path]
+  }
+  save()
+}
 
 const normKey = (s: string) => (s || '').normalize('NFKC').toLowerCase().replace(/[֑-ׇ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 const collator = new Intl.Collator('he', { numeric: true, sensitivity: 'base' })
 
+/* ----------------------------- גיבוי באחסון של האפליקציה ----------------------------- */
+// האחסון של הדפדפן הפנימי יכול להימחק במערכת (למשל בעדכון), ואז היה נמחק כל הניתוח. לכן נשמר עותק בתיקייה הפרטית של האפליקציה
+// (נשמרת בעדכונים, נמחקת רק בהסרת האפליקציה), ומשוחזר ממנו אוטומטית בפתיחה:
+//  - הניתוח שיובא מהמחשב: רשומות ה-IndexedDB שלו (idb-*.bin), נכתבות בסוף כל ייבוא
+//  - הניתוח שנעשה בטלפון: השירות כותב כל תוצאה גם לקובץ קבוע (analysis-archive.jsonl)
+//  - ההגדרות, הסימונים וההתאמה לניתוח מהמחשב: state.bin, רבע דקה אחרי כל שינוי וכשהאפליקציה יוצאת לרקע
+const io: BackupIO = {
+  write: (name, data, append) => Native.backupWrite({ name, data, append }),
+  read: (name, offset, length) => Native.backupRead({ name, offset, length }),
+}
+const hasBackup = () => typeof (Native as any).backupRead === 'function'
+const PC_KEYS = ['vectors', 'acts', 'harmony', 'live', 'flow']
+const ARCHIVE = 'analysis-archive.jsonl'
+let restoredMsg = ''
+const exists = async (name: string) => { try { return (await Native.backupRead({ name, offset: 0, length: 0 })).exists } catch { return false } }
+/** שלב א (לפני טעינת המצב): הגדרות וסימונים, והניתוח מהמחשב */
+async function restoreStateAndPc() {
+  if (!hasBackup()) return
+  const parts: string[] = []
+  try {
+    const big = await idbGet(BIG).catch(() => null)
+    if (!localStorage.getItem(KEY) && !big) {
+      const b = await readBytes(io, 'state.bin'), o = b && unpack(b)
+      if (o?.small && o?.big) { localStorage.setItem(KEY, JSON.stringify(o.small)); await idbSet(BIG, o.big); loadState(); parts.push('הסימונים וההגדרות') }
+    }
+    let pc = false
+    for (const k of PC_KEYS) {
+      if (await idbGet(k).catch(() => null)) continue
+      const b = await readBytes(io, `idb-${k}.bin`), o = b && unpack(b)
+      if (o && 'v' in o) { await idbSet(k, o.v); if (o.v) pc = true }
+    }
+    if (pc) parts.push('הניתוח שיובא מהמחשב')
+  } catch { /* בלי גיבוי */ }
+  restoredMsg = parts.join(', ')
+}
+/** שלב ב (אחרי סריקת הספרייה): הניתוח שנעשה בטלפון, אם הוא נמחק */
+async function restorePhoneAnalysis() {
+  if (!hasBackup()) return
+  try {
+    const meta = await idbGet('local-meta').catch(() => null)
+    if (meta?.chunks) return
+    let n = 0
+    await readLines(io, ARCHIVE, async (lines) => { n += await storeResults(lines) })
+    if (n) restoredMsg = [restoredMsg, `הניתוח שנעשה בטלפון (${n} שירים)`].filter(Boolean).join(', ')
+  } catch { /* בלי גיבוי */ }
+}
+/** גיבוי הניתוח מהמחשב (אחרי ייבוא, או בפעם הראשונה לניתוח שיובא לפני שהיה גיבוי) */
+async function backupPc(onlyMissing = false) {
+  if (!hasBackup()) return
+  for (const k of PC_KEYS) {
+    if (onlyMissing && await exists(`idb-${k}.bin`)) continue
+    const v = await idbGet(k).catch(() => null)
+    if (onlyMissing && v == null) continue
+    await writeBytes(io, `idb-${k}.bin`, pack({ v: v ?? null }))
+  }
+}
+/** פעם אחת: הניתוח שנעשה בטלפון לפני שהיה קובץ קבוע נכתב אליו */
+async function seedArchive() {
+  if (!hasBackup() || st.archiveSeeded) return
+  const lm = await ensureLocal()
+  if (lm.size) {
+    let batch: string[] = []
+    const flush = async () => { if (!batch.length) return; await Native.backupWrite({ name: ARCHIVE, data: bytesToB64(new TextEncoder().encode(batch.join('\n') + '\n')), append: true }); batch = []; await new Promise((r) => setTimeout(r, 0)) }
+    const f32 = (buf: ArrayBuffer, r: number, n: number) => bytesToB64(new Uint8Array(buf, r * n * 4, n * 4))
+    for (let c = 0; c < localChunkCount; c++) {
+      const ch: LocalChunk | undefined = lastChunk?.c === c ? lastChunk.data : await idbGet('local-' + c)
+      if (!ch) continue
+      for (let r = 0; r < ch.n; r++) {
+        if (!ch.keys[r]) continue
+        const o: any = { key: ch.keys[r], status: 'done', fp: ch.fps[r] ?? null, vec: f32(ch.vec, r, DIMS) }
+        if (ch.has[r]) o.act = f32(ch.act, r, ACTS)
+        if (ch.harm && ch.hh?.[r]) o.harm = f32(ch.harm, r, HARM)
+        if (ch.lf && ch.lh?.[r]) o.live = f32(ch.lf, r, LIVE_DIMS)
+        batch.push(JSON.stringify(o))
+        if (batch.length >= 250) await flush()
+      }
+    }
+    await flush()
+  }
+  st.archiveSeeded = true; save()
+}
+let stateT: number | undefined
+const scheduleStateBackup = () => { window.clearTimeout(stateT); stateT = window.setTimeout(() => { void backupState() }, 15000) }
+async function backupState() {
+  window.clearTimeout(stateT)
+  if (!hasBackup() || legacyIds) return
+  try {
+    const big = { v: 2, keyed: pendingKeyed ?? currentKeyed(raw), artImg: st.artImg || {}, localSkip: st.localSkip || {}, localErr: st.localErr || {} }
+    await writeBytes(io, 'state.bin', pack({ small: smallState(), big }))
+  } catch (e) { saveError(e) }
+}
+
+/* ----------------------------- השמעות ודף הבית ----------------------------- */
+function recordPlay(trackId: number, secs: number, frac: number) {
+  const r = raw.find((x) => x.id === trackId); if (!r || !(secs >= 0)) return false
+  const played = secs >= 30 || frac >= 0.5, full = frac >= 0.8, quick = !played && secs < 30
+  if (!played && !quick) return false
+  const k = localKey(r), p = plays[k] || [0, 0, 0, 0]
+  if (played) { p[0]++; p[3] = Date.now() }
+  if (full) p[1]++
+  if (quick) p[2]++
+  plays[k] = p; save()
+  return true
+}
+const playsById = () => { const m = new Map<number, [number, number, number, number]>(); for (const r of raw) { const p = plays[localKey(r)]; if (p && byId.has(r.id)) m.set(r.id, p) } return m }
+async function homeData() {
+  const pm = [...playsById().entries()]
+  const T = (id: number) => byId.get(id)!
+  const recent = pm.filter(([, p]) => p[0] > 0 && p[3]).sort((a, b) => b[1][3] - a[1][3]).slice(0, 16).map(([id]) => T(id))
+  const most = pm.filter(([, p]) => p[0] >= 2).sort((a, b) => b[1][0] - a[1][0] || b[1][3] - a[1][3]).slice(0, 16).map(([id]) => T(id))
+  const old = pm.filter(([, p]) => p[0] >= 3 && p[3] < Date.now() - 30 * 86400e3).sort((a, b) => b[1][0] - a[1][0]).slice(0, 60)
+  const forgotten = shuffled(old).slice(0, 16).map(([id]) => T(id))
+  // תחנות לפי קבוצות הסגנון של האמנים
+  const ix = await getIndex()
+  const groups = new Map<string, number[]>()
+  for (const [aid, g] of Object.entries(st.styles)) if (g) (groups.get(g) || groups.set(g, []).get(g)!).push(Number(aid))
+  const stations = [...groups.entries()].map(([name, aids]) => {
+    const set = new Set(aids)
+    const ok = tracks.filter((t) => set.has(t.artist_id) && ix?.rowOfId.has(t.id) && !ix.excl[ix.rowOfId.get(t.id)!])
+    return ok.length >= 5 ? { name, count: ok.length, artists: aids.length, seeds: shuffled(ok).slice(0, 5) } : null
+  }).filter(Boolean).sort((a: any, b: any) => b.count - a.count).slice(0, 12)
+  return { recent, most, forgotten, stations }
+}
+
+/* ----------------------------- סנכרון דרך כרטיס הזיכרון ----------------------------- */
+// המחשב כותב לתיקייה kauto-sync בכרטיס את הניתוח (manifest.json, vectors.bin, acts.bin), את הסימונים (pc-marks.json),
+// ובסוף sync.json עם הגדלים. הטלפון קולט לבד כשיש ייצוא חדש יותר (בפתיחה ובחזרה לאפליקציה), כותב לשם את הסימונים שלו
+// (phone-marks.json, המחשב קולט), ומגבה לשם את הניתוח שלו ואת ההגדרות (שורדים גם הסרה של האפליקציה)
+let cardBusy = false
+const cardIO = (): BackupIO | null => {
+  const cs = st.cardSync; if (!cs) return null
+  return { write: (name, data, append) => Native.syncWrite({ uri: cs.uri, dirId: cs.dirId, name, data, append }), read: (name, offset, length) => Native.syncRead({ uri: cs.uri, dirId: cs.dirId, name, offset, length }) }
+}
+const cardStat = async (name: string) => { const cs = st.cardSync; if (!cs) return { exists: false } as { exists: boolean; size?: number; modified?: number }; try { return await Native.syncStat({ uri: cs.uri, dirId: cs.dirId, name }) } catch { return { exists: false } } }
+const utf8 = (u: Uint8Array) => new TextDecoder().decode(u)
+const fileLike = (name: string, u: Uint8Array) => ({ name, text: async () => utf8(u), arrayBuffer: async () => u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) }) as unknown as File
+const emitSync = (msg: string) => window.dispatchEvent(new CustomEvent('kauto-sync', { detail: msg }))
+function cardStatus() {
+  const cs = st.cardSync
+  return cs ? { configured: true, path: cs.path || null, pcAt: cs.pcAt || null, lastCheck: cs.lastCheck || null, lastMsg: cs.lastMsg || '', lastError: cs.lastError || '' } : { configured: false }
+}
+/** בחירת התיקייה בכרטיס (פעם אחת). אחרי התקנה מחדש: משחזר מהכרטיס את הניתוח וההגדרות של הטלפון */
+async function setupCardSync() {
+  const r = await Native.pickFolder()
+  if (r.cancelled || !r.uri) return cardStatus()
+  const s0 = await Native.syncSetup({ uri: r.uri })
+  st.cardSync = { uri: r.uri, dirId: s0.dirId, path: s0.path }
+  save()
+  await restoreFromCard()
+  await checkCardSync(true)
+  return cardStatus()
+}
+async function restoreFromCard() {
+  const cs = st.cardSync; if (!cs) return
+  const meta = await idbGet('local-meta').catch(() => null)
+  if (!meta?.chunks) {
+    const c = await Native.syncCopy({ uri: cs.uri, dirId: cs.dirId, name: 'phone-analysis.jsonl', backup: ARCHIVE, toCard: false }).catch(() => null)
+    if (c?.copied) { await restorePhoneAnalysis(); if (restoredMsg) emitSync(`שוחזר מהכרטיס: ${restoredMsg}`); restoredMsg = '' }
+  }
+  // התקנה חדשה (אין סימונים ואין ייבוא): ההגדרות והסימונים מהגיבוי בכרטיס, ופתיחה מחדש של הממשק
+  const fresh = !((st.likes || []).length || st.disT.length || st.disA.length || st.vec || Object.keys(st.styles).length || Object.keys(st.liveMarks || {}).length)
+  if (fresh) {
+    const b = await readBytes(cardIO()!, 'phone-state.bin').catch(() => null), o = b && unpack(b)
+    if (o?.small && o?.big) { localStorage.setItem(KEY, JSON.stringify({ ...o.small, cardSync: st.cardSync })); await idbSet(BIG, o.big); location.reload() }
+  }
+}
+/** בדיקה: ייצוא חדש מהמחשב, סימונים מהמחשב, כתיבת הסימונים של הטלפון, וגיבוי לכרטיס */
+async function checkCardSync(force = false) {
+  const cs = st.cardSync, io = cardIO()
+  if (!cs || !io || cardBusy) return cardStatus()
+  cardBusy = true
+  const msgs: string[] = []
+  try {
+    // 1. ניתוח מהמחשב: רק כש-sync.json חדש יותר והגדלים של כל הקבצים תואמים (ייצוא שלם)
+    if ((await cardStat('sync.json')).exists) {
+      const sb = await readBytes(io, 'sync.json'), meta = sb ? JSON.parse(utf8(sb)) : null
+      if (meta?.createdAt && meta.createdAt !== cs.pcAt) {
+        let whole = true
+        for (const [f, sz] of Object.entries(meta.files || {})) { const x = await cardStat(f); if (!x.exists || x.size !== sz) whole = false }
+        if (whole) {
+          const man = await readBytes(io, 'manifest.json'), vec = await readBytes(io, 'vectors.bin'), acts = meta.files?.['acts.bin'] ? await readBytes(io, 'acts.bin') : null
+          if (man && vec) {
+            const r = await importAnalysis(fileLike('manifest.json', man), fileLike('vectors.bin', vec), () => {}, acts ? fileLike('acts.bin', acts) : undefined)
+            cs.pcAt = meta.createdAt
+            msgs.push(`ניתוח מהמחשב (${r.claimed} שירים)`)
+          }
+        }
+      }
+    }
+    // 2. סימונים מהמחשב
+    const pm = await cardStat('pc-marks.json')
+    if (pm.exists && pm.modified !== cs.pcMarksMtime) {
+      const b = await readBytes(io, 'pc-marks.json')
+      if (b) { const r = await applyMarks(JSON.parse(utf8(b))); cs.pcMarksMtime = pm.modified; if (r.applied) msgs.push(`${r.applied} סימונים מהמחשב`) }
+    }
+    // 3-4. הסימונים של הטלפון והגיבוי
+    await writePhoneMarksToCard()
+    await backupToCard()
+    cs.lastCheck = Date.now(); cs.lastError = ''
+    if (msgs.length) cs.lastMsg = msgs.join(', ')
+  } catch (e: any) { cs.lastError = String(e?.message || e) } finally { cardBusy = false; save() }
+  if (msgs.length) emitSync(`סונכרן מהכרטיס: ${msgs.join(', ')}`)
+  return cardStatus()
+}
+const phoneMarksSig = () => `${Object.values(st.markTs || {}).reduce((a, b) => Math.max(a, b), 0)}|${(st.likes || []).length}|${st.disT.length}|${st.disA.length}|${Object.keys(st.liveMarks || {}).length}|${Object.keys(st.styles).length}`
+async function writePhoneMarksToCard() {
+  const cs = st.cardSync, io = cardIO(); if (!cs || !io || legacyIds || pendingKeyed) return
+  const sig = phoneMarksSig(); if (sig === cs.phoneMarksSig) return
+  await writeBytes(io, 'phone-marks.json', new TextEncoder().encode(JSON.stringify(await marksPayload())))
+  cs.phoneMarksSig = sig; save()
+}
+async function backupToCard() {
+  const cs = st.cardSync; if (!cs || !hasBackup()) return
+  await backupState()
+  await Native.syncCopy({ uri: cs.uri, dirId: cs.dirId, name: 'phone-state.bin', backup: 'state.bin', toCard: true }).catch(() => null)
+  const size = (await Native.backupRead({ name: ARCHIVE, offset: 0, length: 0 }).catch(() => null))?.size ?? 0
+  if (size && size !== cs.archiveSize) {
+    const c = await Native.syncCopy({ uri: cs.uri, dirId: cs.dirId, name: 'phone-analysis.jsonl', backup: ARCHIVE, toCard: true }).catch(() => null)
+    if (c?.copied) cs.archiveSize = size
+  }
+}
+let cardMarksT: number | undefined
+const scheduleCardMarks = () => { if (!st.cardSync) return; window.clearTimeout(cardMarksT); cardMarksT = window.setTimeout(() => { void writePhoneMarksToCard().catch(() => {}) }, 20000) }
+
 /* --------------------------------- ספרייה --------------------------------- */
+const P = prepCache() // שדות מנורמלים לחיפוש
 let raw: RawTrack[] = []
 let tracks: Track[] = []
 let byId = new Map<number, Track>()
@@ -133,16 +455,38 @@ function rebuild() {
   artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: imgPathOf(id), image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
   dirIdx = null
   // פלייליסטים שהצביעו על אמן שמוזג: מעבירים ליעד
-  const live = new Set(counts.keys())
-  for (const p of st.playlists) p.artist_ids = [...new Set(p.artist_ids.map((a) => { const k = keyOfId.get(a); const t = k ? st.artistIds[resolve(k)] : a; return t ?? a }))].filter((a) => live.has(a) || true)
+  for (const p of st.playlists) p.artist_ids = [...new Set(p.artist_ids.map((a) => { const k = keyOfId.get(a); const t = k ? st.artistIds[resolve(k)] : a; return t ?? a }))]
   save()
 }
 
-async function scanDevice() {
+/** סריקת המכשיר. לפני החלפת הספרייה הנתונים מומרים למפתחות (לפי הספרייה הקודמת), ואחריה בחזרה למספרים (לפי החדשה),
+ *  כך ששיר שהמספר שלו ב-MediaStore השתנה שומר על הלייקים, הסימונים וההתאמה לניתוח מהמחשב. סריקות לא רצות במקביל */
+let scanChain: Promise<unknown> = Promise.resolve()
+function scanDevice(): Promise<boolean> {
+  const p = scanChain.then(doScanDevice, doScanDevice)
+  scanChain = p.catch(() => false)
+  return p
+}
+async function doScanDevice(): Promise<boolean> {
   const perm = await Native.ensurePermission()
   if (!perm.granted) return false
-  raw = (await Native.scan()).tracks
+  const fresh = (await Native.scan()).tracks
+  // נתונים מגרסה קודמת (לפי מספר): המספרים שלהם שייכים לספרייה הנוכחית, לכן מומרים לפי הסריקה החדשה
+  const keyed = pendingKeyed ?? currentKeyed(legacyIds ? fresh : raw)
+  const fps = async (paths: string[]) => {
+    const out: Record<string, string> = {}
+    for (let i = 0; i < paths.length; i += 100) Object.assign(out, (await Native.fingerprints({ paths: paths.slice(i, i + 100) })).fp)
+    return out
+  }
+  const r = await attach(keyed, fresh.map((t) => ({ id: t.id, key: localKey(t), size: t.size, path: t.path })), fps)
+  raw = fresh
+  applyIdData(r.data)
+  orphans = keysOf(r.orphans).size || Object.keys(r.orphans.fps).length ? r.orphans : null
+  fpByKey = r.fps
+  pendingKeyed = null; legacyIds = false
   rebuild()
+  invalidateIndex(true) // מספרי השירים יכלו להשתנות: האינדקס של התור החכם נבנה מחדש
+  save()
   loadArtistImages().catch(() => {})
   return true
 }
@@ -223,13 +567,14 @@ interface Index { ids: number[]; rowOfId: Map<number, number>; vecs: Float32Arra
   named: Uint8Array                // השם מעיד על הופעה
   liveP: Float32Array | null       // הסתברות הופעה (מהמחשב, או מהמודל של המחשב/הטלפון); null = עוד לא חושב
   liveF: Float32Array; hasLF: Uint8Array // מאפייני השמע (לשירים שנותחו בטלפון)
+  flow: Float32Array; hasFlow: Uint8Array // זרימה: התחלה/סוף, דעיכה, קצב ועוצמה
 }
 
 /* ----------------------------- ניתוח בטלפון: אחסון ----------------------------- */
 // כל שיר שנותח בטלפון נשמר ב-IndexedDB בגושים של 512 שירים (וקטור f32 + סגנונות גולמיים), לפי מפתח "גודל|נתיב".
 // כך אין צורך לכתוב מחדש את כל הנתונים אחרי כל שיר, ושיר שעבר מספר ב-MediaStore עדיין מזוהה.
 const CHUNK = 512
-interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array; lf?: ArrayBuffer; lh?: Uint8Array }
+interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer; act: ArrayBuffer; has: Uint8Array; n: number; harm?: ArrayBuffer; hh?: Uint8Array; lf?: ArrayBuffer; lh?: Uint8Array; ff?: ArrayBuffer; fh?: Uint8Array }
 let localIdx: Map<string, { c: number; r: number }> | null = null
 let localChunkCount = 0
 let lastChunk: { c: number; data: LocalChunk } | null = null
@@ -249,6 +594,14 @@ async function ensureLocal() {
   return (localIdx = m)
 }
 const b64ToF32 = (b: string) => { const bin = atob(b), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Float32Array(u.buffer) }
+/** זרימה בגוש: fh = 1 יש, 2 = נבדק ואין (שיר קצר/שקט), 0 = עוד לא נבדק */
+function setFlow(ch: LocalChunk, r: number, b64: string | undefined) {
+  if (!ch.ff || !ch.fh) { ch.ff = new ArrayBuffer(CHUNK * FLOW_DIMS * 4); ch.fh = new Uint8Array(CHUNK) }
+  const fv = b64 ? b64ToF32(b64) : null
+  if (fv && fv.length === FLOW_DIMS) { new Float32Array(ch.ff, r * FLOW_DIMS * 4, FLOW_DIMS).set(fv); ch.fh[r] = 1 } else ch.fh[r] = 2
+}
+/** שירים שנותחו בטלפון לפני שהייתה "זרימה": מפתח -> נשלחים להשלמה (בסוף תור הניתוח) */
+const flowTodo = new Set<string>()
 /** שומר תוצאות ניתוח מהשירות. תוצאות של בדיקת התאמה למחשב ("cmp:") לא נשמרות, רק נמדדות */
 async function storeResults(lines: string[]) {
   if (!lines.length) return 0
@@ -260,6 +613,14 @@ async function storeResults(lines: string[]) {
     let r: any; try { r = JSON.parse(line) } catch { continue }
     const key: string = r.key || ''
     if (key.startsWith('cmp:')) { compareResult(r); continue }
+    // השלמת זרימה לשיר שכבר נותח בטלפון (רק פענוח, בלי המודל)
+    if (r.status === 'flow') {
+      const p0 = m.get(key); flowTodo.delete(key); if (!p0) continue
+      const c0: LocalChunk = dirty.get(p0.c) || (lastChunk?.c === p0.c ? lastChunk.data : await idbGet('local-' + p0.c))
+      if (!c0) continue
+      setFlow(c0, p0.r, r.flow); dirty.set(p0.c, c0); stored++
+      continue
+    }
     if (r.status !== 'done') {
       st.localSkip[key] = r.status === 'skipped_long' ? 'l' : r.status === 'skipped_short' ? 's' : 'e'
       if (r.status === 'error') { st.localErr[key] = String(r.error || '').slice(0, 200); const ks = Object.keys(st.localErr); if (ks.length > 200) delete st.localErr[ks[0]] }
@@ -287,6 +648,8 @@ async function storeResults(lines: string[]) {
     if (!ch.lf || !ch.lh) { ch.lf = new ArrayBuffer(CHUNK * LIVE_DIMS * 4); ch.lh = new Uint8Array(CHUNK) } // גוש ישן, מלפני זיהוי ההופעות
     const lv = r.live ? b64ToF32(r.live) : null
     if (lv && lv.length === LIVE_DIMS) { new Float32Array(ch.lf, pos.r * LIVE_DIMS * 4, LIVE_DIMS).set(lv); ch.lh[pos.r] = 1 } else ch.lh[pos.r] = 0
+    // בלי זרימה בשורה = גרסה ישנה של האפליקציה: נשאר "לא נבדק" ויושלם
+    if (r.flow) { setFlow(ch, pos.r, r.flow); flowTodo.delete(key) } else if (ch.fh) ch.fh[pos.r] = 0
     dirty.set(pos.c, ch)
     stored++
   }
@@ -347,6 +710,10 @@ async function buildIndex(): Promise<Index | null> {
   const lsrc: Float32Array | null = lrec?.prob ? new Float32Array(lrec.prob) : null
   const liveF = new Float32Array(n * LIVE_DIMS), hasLF = new Uint8Array(n)
   const liveP = new Float32Array(n)
+  // זרימה: מהמחשב (בייבוא) ומהטלפון (בניתוח)
+  const frec = rec ? await idbGet('flow').catch(() => null) : null
+  const fsrc: Float32Array | null = frec?.buf ? new Float32Array(frec.buf) : null
+  const flow = new Float32Array(n * FLOW_DIMS), hasFlow = new Uint8Array(n)
   let anyAct = !!arec
   pcRows.forEach((row, i) => {
     const o = i * DIMS, s0 = row * DIMS
@@ -357,6 +724,7 @@ async function buildIndex(): Promise<Index | null> {
     if (grp) grp[i] = rec.grp[row]
     if (hsrc && hrec.has[row]) { harm.set(hsrc.subarray(row * HARM, (row + 1) * HARM), i * HARM); hasHarm[i] = 1 }
     if (lsrc) liveP[i] = lsrc[row] ?? 0
+    if (fsrc && fsrc[row * FLOW_DIMS + 1] > 0) { flow.set(fsrc.subarray(row * FLOW_DIMS, (row + 1) * FLOW_DIMS), i * FLOW_DIMS); hasFlow[i] = 1 }
   })
   // גושי הטלפון: טוענים אחד אחד ומעתיקים
   const byChunk = new Map<number, number[]>()
@@ -371,6 +739,8 @@ async function buildIndex(): Promise<Index | null> {
       if (ch.has[r]) { rawLocAct.set(ca.subarray(r * ACTS, (r + 1) * ACTS), j * ACTS); hasLoc[j] = 1; anyAct = true }
       if (ch.harm && ch.hh?.[r]) { harm.set(new Float32Array(ch.harm, r * HARM * 4, HARM), i * HARM); hasHarm[i] = 1 }
       if (ch.lf && ch.lh?.[r]) { liveF.set(new Float32Array(ch.lf, r * LIVE_DIMS * 4, LIVE_DIMS), i * LIVE_DIMS); hasLF[i] = 1 }
+      if (ch.ff && ch.fh?.[r] === 1) { flow.set(new Float32Array(ch.ff, r * FLOW_DIMS * 4, FLOW_DIMS), i * FLOW_DIMS); hasFlow[i] = 1 }
+      else if (!ch.fh?.[r] && ch.keys[r]) flowTodo.add(ch.keys[r])
       excl[i] = looksLikeMix(byId.get(loc[j].id)?.title || '') ? 1 : 0
     }
   }
@@ -399,7 +769,7 @@ async function buildIndex(): Promise<Index | null> {
   let ready = !!lsrc || !loc.length
   if (pcModel && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = liveProb(pcModel, vecs, i * DIMS, liveF, i * LIVE_DIMS, !!hasLF[i]); ready = true }
   else if (lrec?.heuristic && loc.length) { for (let i = nPc; i < n; i++) liveP[i] = hasLF[i] ? heuristicLive(liveF, i * LIVE_DIMS) : 0; ready = true }
-  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF }
+  return { ids, rowOfId: new Map(ids.map((id, i) => [id, i])), vecs, excl, cluster, ac, k, pcArtist, grp, grpNames, nPc, clusterCos, harm, hasHarm, named, liveP: ready && (lsrc || pcModel || lrec?.heuristic) ? liveP : null, liveF, hasLF, flow, hasFlow }
 }
 
 /* ----------------------------- הופעות ----------------------------- */
@@ -496,6 +866,13 @@ function phoneTodo(maxSec: number) {
   }
   return { todo, long }
 }
+/** השלמות "זרימה" לשירים שנותחו בטלפון לפני שהייתה (רק פענוח, מהיר), בסוף התור */
+function flowJobs() {
+  if (!flowTodo.size) return []
+  const out: { id: number; key: string; path: string; title: string; flowOnly: boolean }[] = []
+  for (const r of raw) { const k = localKey(r); if (flowTodo.has(k) && byId.has(r.id)) out.push({ id: r.id, key: k, path: r.path, title: byId.get(r.id)!.title, flowOnly: true }) }
+  return out
+}
 async function phoneStatus() {
   const lm = await ensureLocal()
   try { nativeState = await Native.analysisStatus() } catch { /* ignore */ }
@@ -515,10 +892,10 @@ async function pushAutoTodo(force = false) {
   await ensureLocal()
   const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
   const { todo } = phoneTodo(maxSec)
-  const sig = todo.length + '|' + (todo[0]?.key || '') + '|' + (todo[todo.length - 1]?.key || '')
+  const sig = todo.length + '|' + flowTodo.size + '|' + (todo[0]?.key || '') + '|' + (todo[todo.length - 1]?.key || '')
   if (!force && sig === autoSig) return
   autoSig = sig
-  try { await Native.setAutoAnalyze({ on: true, tracks: shuffled(todo), maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES }) } catch { autoSig = '' }
+  try { await Native.setAutoAnalyze({ on: true, tracks: [...shuffled(todo), ...flowJobs()], maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES }) } catch { autoSig = '' }
 }
 async function phoneSetAuto(on: boolean) {
   if (on) { nativeState = { ...nativeState, auto: true }; await drainNow(); await pushAutoTodo(true) }
@@ -530,12 +907,54 @@ async function phoneStart() {
   await ensureLocal(); await drainNow()
   const maxSec = st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS
   const { todo } = phoneTodo(maxSec)
-  if (!todo.length) return { ...(await phoneStatus()), message: 'כל השירים כבר נותחו' }
+  await getIndex() // ממלא את רשימת ההשלמות
+  const extra = flowJobs()
+  if (!todo.length && !extra.length) return { ...(await phoneStatus()), message: 'כל השירים כבר נותחו' }
   // סדר אקראי, כמו במחשב: התור החכם משתפר בכל הספרייה במקביל
-  nativeState = await Native.startAnalysis({ tracks: shuffled(todo), maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
+  nativeState = await Native.startAnalysis({ tracks: [...shuffled(todo), ...extra], maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
   emitAnalysis()
   return phoneStatus()
 }
+/* ----------------------------- "פתח באמצעות" ----------------------------- */
+// הקובץ שנפתח מתורגם לשיר: מהספרייה אם הוא שם (כך עובדים התור החכם, האמן והתמונה), אחרת שיר זמני שמתנגן מהקובץ עצמו
+let openedPending: Track | null = null
+function trackForOpened(o: OpenedFile): Track | null {
+  const base = (p: string) => p.slice(p.lastIndexOf('/') + 1).toLowerCase()
+  let t = o.mediaId >= 0 ? byId.get(o.mediaId) : undefined
+  if (!t && o.path) { const k = np(o.path); t = tracks.find((x) => np(x.file_path) === k) }
+  if (!t && o.name) { const n = o.name.toLowerCase(), sz = new Map(raw.map((r) => [r.id, r.size])); t = tracks.find((x) => base(x.file_path) === n && (o.size < 0 || sz.get(x.id) === o.size)) }
+  if (t) return t
+  // קובץ במכשיר שלא בספרייה (תיקייה שלא נבחרה), או קובץ שהועתק זמנית
+  const r = (o.mediaId >= 0 ? raw.find((x) => x.id === o.mediaId) : undefined) || (o.path ? raw.find((x) => np(x.path) === np(o.path!)) : undefined)
+  const file = r?.path || o.path || o.cachePath
+  if (!file) return null
+  const name = o.name || file.slice(file.lastIndexOf('/') + 1)
+  return { id: r?.id ?? -Date.now(), title: (r?.title || '').trim() || name.replace(/\.[^.]+$/, ''), artist_id: -1, artist_name: r?.artist || 'קובץ שנפתח', album: r?.album || '', file_path: file, duration: r?.durationSec || 0, replay_gain: null, track_no: null, added_at: Date.now() }
+}
+function onOpenedFile(o: OpenedFile) {
+  openedPending = trackForOpened(o)
+  window.dispatchEvent(new CustomEvent('kauto-open', { detail: openedPending ? null : (o.error || 'לא ניתן לפתוח את הקובץ') }))
+}
+
+/** ניתוח של שיר אחד מהתפריט שלו. שיר ארוך מהסף מנותח בכל זאת (עד 20 דקות, כדי לא למלא את הזיכרון) */
+async function analyzeOnePhone(trackId: number): Promise<{ ok: boolean; message: string }> {
+  const r = raw.find((x) => x.id === trackId), t = byId.get(trackId)
+  if (!r || !t) return { ok: false, message: 'השיר לא נמצא' }
+  if (st.vec?.rowOf?.[trackId] !== undefined) return { ok: true, message: 'השיר כבר נותח במחשב' }
+  const lm = await ensureLocal(), key = localKey(r)
+  if (lm.has(key)) return { ok: true, message: 'השיר כבר נותח' }
+  try { nativeState = await Native.analysisStatus() } catch { /* ignore */ }
+  if (!nativeState.model) return { ok: false, message: 'קודם צריך לבחור את קובץ המודל (בהגדרות, ניתוח שירים)' }
+  if (nativeState.running && nativeState.state !== 'auto') return { ok: false, message: 'ניתוח אחר רץ עכשיו. נסה שוב כשהוא יסתיים' }
+  if (st.localSkip) delete st.localSkip[key]
+  if (st.localErr) delete st.localErr[key]
+  save()
+  const maxSec = Math.max(st.pcAnalysis?.maxSeconds ?? DEFAULT_MAX_SECONDS, 1200)
+  nativeState = await Native.startAnalysis({ tracks: [{ id: r.id, key, path: r.path, title: t.title }], maxSeconds: maxSec, patches: st.pcAnalysis?.patches ?? DEFAULT_PATCHES, threads: 2 })
+  emitAnalysis()
+  return { ok: true, message: 'מנתח את השיר… הוא יסומן כמנותח בסיום' }
+}
+
 /** בדיקת התאמה: מנתח בטלפון עד 12 שירים שכבר יובאו מהמחשב ומשווה את הווקטורים (1.0 = זהה) */
 async function phoneCompare() {
   const ix = await getIndex()
@@ -694,41 +1113,12 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   if (buf.byteLength !== man.count * DIMS * bpv) throw new Error('גודל vectors.bin לא תואם ל-manifest')
   const mt: { fp: string | null; title: string; artist: string; durationSec: number | null; excludeRadio: boolean; styleGroup?: string | null; cluster?: number }[] = man.tracks
 
-  // שלב 1: טביעת אצבע, רק לקבצים שגודלם מופיע בייצוא (חוסך קריאת כל הספרייה)
-  const rowByFp = new Map<string, number>(), sizes = new Set<number>()
-  mt.forEach((t, i) => { if (t.fp) { rowByFp.set(t.fp, i); sizes.add(Number(t.fp.split('-')[0])) } })
-  const sizeOf = new Map(raw.map((r) => [r.id, r.size]))
-  const cand = tracks.filter((t) => sizes.has(sizeOf.get(t.id) || -1))
-  const rowOf: Record<number, number> = {}
-  let byFp = 0
-  for (let i = 0; i < cand.length; i += 100) {
-    onStep(`מתאים לפי טביעת אצבע ${Math.min(i + 100, cand.length)}/${cand.length}`)
-    const { fp } = await Native.fingerprints({ paths: cand.slice(i, i + 100).map((t) => t.file_path) })
-    for (const t of cand.slice(i, i + 100)) { const r = fp[t.file_path] !== undefined ? rowByFp.get(fp[t.file_path]) : undefined; if (r !== undefined) { rowOf[t.id] = r; byFp++ } }
-  }
-  // שלב 1ב: אותו שם קובץ ואותו גודל (למקרה שקריאת הקובץ לטביעת אצבע נכשלה)
-  const byFileKey = new Map<string, number>()
-  mt.forEach((t: any, i) => { if (t.file && t.fp) byFileKey.set(Number(t.fp.split('-')[0]) + '|' + np(t.file), i) })
-  let byFile = 0
-  const rawById0 = new Map(raw.map((r) => [r.id, r]))
-  for (const t of tracks) {
-    if (rowOf[t.id] !== undefined) continue
-    const r = rawById0.get(t.id)!, hit = byFileKey.get(r.size + '|' + np(r.path.slice(r.path.lastIndexOf('/') + 1)))
-    if (hit !== undefined) { rowOf[t.id] = hit; byFile++ }
-  }
-  // שלב 2: שאר השירים לפי כותרת+אמן+משך (קובץ שהומר/קודד מחדש)
-  onStep('מתאים לפי שם...')
-  const byKey = new Map<string, number[]>()
-  mt.forEach((t, i) => { const k = normKey(t.title) + '|' + normKey(t.artist); (byKey.get(k) || byKey.set(k, []).get(k)!).push(i) })
-  let byName = 0, unmatched = 0
-  const rawById = new Map(raw.map((r) => [r.id, r]))
-  for (const t of tracks) {
-    if (rowOf[t.id] !== undefined) continue
-    const r = rawById.get(t.id)!
-    const rows = byKey.get(normKey(t.title) + '|' + normKey(r.artist || ''))
-    const hit = rows?.find((i) => Math.abs((mt[i].durationSec ?? 0) - (t.duration || 0)) <= 3)
-    if (hit !== undefined) { rowOf[t.id] = hit; byName++ } else unmatched++
-  }
+  // התאמה לכל השירים במכשיר (לא רק לתיקיות שבספרייה), בכמה שלבים: טביעת אצבע, נתיב, שם קובץ, שם שיר (ראו match.ts)
+  const fpFn = async (paths: string[]) => (await Native.fingerprints({ paths })).fp
+  const m = await matchImport(mt as ExportRow[], raw.map((r) => ({ id: r.id, path: r.path, size: r.size, title: r.title, artist: r.artist, durationSec: r.durationSec })), fpFn, onStep)
+  const rowOf = m.rowOf
+  const byFp = m.byFp, byFile = m.byPath + m.byFile, byName = m.byName
+  const unmatched = tracks.filter((t) => rowOf[t.id] === undefined).length
   // קבוצות סגנון שסומנו במחשב: מועתקות לאמנים בטלפון (בלי לדרוס סימון שנעשה כאן)
   for (const t of tracks) { const row = rowOf[t.id]; const g = row !== undefined ? mt[row].styleGroup : null; if (g && st.styles[t.artist_id] === undefined) st.styles[t.artist_id] = g }
   onStep('שומר...')
@@ -755,6 +1145,8 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   }
   st.pcSpace = man.space && Array.isArray(man.space.center) ? man.space : null
   // פרופילים הרמוניים של המחשב (בתוך manifest, חצי דיוק): נשמרים כ-f32 לפי סדר השורות
+  if (man.flow?.b64 && man.flow.dims === FLOW_DIMS) await idbSet('flow', { buf: b64ToF32(man.flow.b64).slice().buffer })
+  else await idbSet('flow', null)
   if (man.harmony?.b64 && man.harmony.dims === HARM) {
     const hb = Uint8Array.from(atob(man.harmony.b64), (c) => c.charCodeAt(0)), h16 = new Uint16Array(hb.buffer), L2 = lut()
     const hf = new Float32Array(man.count * HARM); for (let i = 0; i < hf.length && i < h16.length; i++) hf[i] = L2[h16[i]]
@@ -769,26 +1161,17 @@ async function importAnalysis(manifestFile: File, vectorsFile: File, onStep: (m:
   } else await idbSet('live', null)
   if (man.weights) st.weights = { ...W, ...man.weights }
   st.stylesLocal = false
-  // אבחון: שורות בייצוא שאף שיר בטלפון לא הותאם אליהן. האם יש בטלפון קובץ באותו גודל (אז הבעיה בהתאמה), או שהשיר בכלל לא בספרייה של הטלפון
-  const claimed = new Set(Object.values(rowOf))
-  const phoneSizes = new Set(raw.map((r) => r.size))
-  let missingOnPhone = 0, sameSizeOnPhone = 0
-  const sample: string[] = []
-  mt.forEach((t, i) => {
-    if (claimed.has(i)) return
-    const size = t.fp ? Number(t.fp.split('-')[0]) : -1
-    if (phoneSizes.has(size)) sameSizeOnPhone++; else missingOnPhone++
-    if (sample.length < 12) sample.push(`${t.title} · ${t.artist}${phoneSizes.has(size) ? ' (יש בטלפון קובץ באותו גודל)' : ''}`)
-  })
   st.vec = { count: man.count, dtype: man.dtype, importedAt: Date.now(), byFp, byName, unmatched, algo: man.algo, rowOf, clusterCos: man.clusterCos ?? null }
   // כללי הניתוח של המחשב: הטלפון מנתח בדיוק באותו אופן (סף אורך, מספר קטעים, ממוצע הסגנונות)
   st.pcAnalysis = { maxSeconds: Number(man.maxSeconds) || DEFAULT_MAX_SECONDS, patches: Number(man.patches) || DEFAULT_PATCHES, actsMean: Array.isArray(man.acts?.mean) && man.acts.mean.length === ACTS ? man.acts.mean : null }
   invalidateIndex(true)
   save()
+  onStep('שומר גיבוי…')
+  try { await backupPc() } catch { /* הגיבוי לא קריטי לייבוא עצמו */ }
   await getIndex()
   let marks: Awaited<ReturnType<typeof applyMarks>> | null = null
   if (man.marks) { onStep('מסנכרן סימונים...'); try { marks = await applyMarks(man.marks) } catch { marks = null } }
-  return { marks, exported: man.count, byFp, byFile, byName, unmatched, total: tracks.length, notClaimed: man.count - claimed.size, missingOnPhone, sameSizeOnPhone, sample, phoneTotal: raw.length }
+  return { marks, exported: man.count, claimed: m.claimedRows, dupOnPc: m.dupOnPc, missingOnPhone: m.missingOnPhone, other: m.other, sample: m.sample, byFp, byPath: m.byPath, byFile: m.byFile, byName, unmatched, total: tracks.length, phoneTotal: raw.length, outsideLibrary: Object.keys(rowOf).filter((id) => !byId.has(Number(id))).length }
 }
 
 /* ---------------------------------- רדיו ---------------------------------- */
@@ -871,25 +1254,33 @@ function groupsFor(ix: Index): Int16Array {
   groupCache = { key, ix, g }
   return g
 }
-async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null; taste?: boolean }> {
+/** כמו scanner.radio במחשב: seedIds = כל מה שהושמע בתור הזה (מהישן לחדש), anchors = שירי ההתחלה של הרדיו */
+async function radio(seedIds: number[], historyIds: number[], excludeIds: number[], count: number, ropts?: { anchors?: number[] }): Promise<{ tracks: Track[]; seeds: number[]; reason?: string; mode?: string; minUsed?: number | null; taste?: boolean }> {
   const ix = await getIndex(); if (!ix) return { tracks: [], seeds: [], reason: 'noIndex' }
-  // מקור: ה-5 האחרונים מהרשימה שכבר נותחו; שירים שלא נותחו מדולגים
-  const usable = seedIds.filter((id) => ix.rowOfId.has(id)).slice(-5)
-  const seedIdx = usable.map((id) => ix.rowOfId.get(id)!)
-  if (!seedIdx.length) return { tracks: [], seeds: [], reason: 'noSeed' }
+  // שירים שלא נותחו מדולגים; שיר שהושמע פעמיים נספר במקום האחרון שלו
+  const seen = new Set<number>(), sess: number[] = []
+  for (let k = seedIds.length - 1; k >= 0 && sess.length < SESSION_MAX; k--) { const id = seedIds[k]; if (ix.rowOfId.has(id) && !seen.has(id)) { seen.add(id); sess.unshift(id) } }
+  if (!sess.length) return { tracks: [], seeds: [], reason: 'noSeed' }
+  const sessIdx = sess.map((id) => ix.rowOfId.get(id)!)
+  const usable = sess.slice(-RECENT_SEEDS)
+  const seedIdx = sessIdx.slice(-RECENT_SEEDS)
   seedIds = usable
+  const anchors = new Set<number>((ropts?.anchors || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined))
   const opts: RadioOpts = normalizeRadioOpts(st.radio)
   const actW = effectiveActWeight()
   const ctx = simCtx(ix, actW), space = ctx.space, w0 = weights()
   const th = thresholdsFor(opts, ctx.stats, ctx.legacyStd), ps = th.penaltyScale
   const w = { sameArtist: w0.sameArtist * ps, dislikeTrack: w0.dislikeTrack * ps, dislikeArtist: w0.dislikeArtist * ps }
-  const q = space.query(seedIdx)
   const skip = new Set<number>([...excludeIds, ...historyIds])
-  const sims: { i: number; s: number }[] = []
-  // הופעות: לא מציעים, אלא אם אחד משירי המקור הוא הופעה
+  // הופעות: לא מציעים, אלא אם אחד משירי המקור האחרונים הוא הופעה
   const liveBlock = opts.liveFilter && !seedIdx.some((i) => liveAt(ix, i, opts.liveThr))
-  for (let i = 0; i < ix.ids.length; i++) { if (ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr))) continue; sims.push({ i, s: space.score(q, i) }) }
-  sims.sort((a, b) => b.s - a.s)
+  const scored = scoreBySession(space, sessIdx, anchors, ctx.stats, (i) => !!ix.excl[i] || skip.has(ix.ids[i]) || (liveBlock && liveAt(ix, i, opts.liveThr)))
+  scored.sort((a, b) => b.s - a.s)
+  // אותו שיר בשם (קובץ אחר) או עותק זהה של משהו שכבר בתור / הושמע: לא יחזור
+  const keyOfId = (id: number) => { const t = byId.get(id); return t ? songKey(t.title, t.artist_name) : '' }
+  const usedKeys = new Set<string>([...excludeIds, ...historyIds, ...sess].map(keyOfId).filter(Boolean))
+  const recentInIx = [...excludeIds, ...historyIds].map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+  const sims = dropCopies(space, scored.slice(0, 800).filter((x) => { const k = keyOfId(ix.ids[x.i]); return !k || !usedKeys.has(k) }).map((x) => ({ idx: x.i, i: x.i, s: x.s })), recentInIx)
   const disT = new Set(st.disT), disA = new Set(st.disA)
   const seedArtists = new Set(seedIds.map((id) => artistKey(ix, id)))
   // סגנון המקור (אשכול רוב) וקנס על מעבר לסגנון רחוק
@@ -905,14 +1296,24 @@ async function radio(seedIds: number[], historyIds: number[], excludeIds: number
   let taste = false
   if (th.relative) {
     const likeIdx = (st.likes || []).map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
-    const disIdx = st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined)
+    // למידה מההאזנה עצמה: שירים ששמעת עד הסוף כמה פעמים = כמו לייק חלש; שירים שדילגת עליהם שוב ושוב ולא שמעת אף פעם = ההפך
+    const inLike = new Set(likeIdx), pl = [...playsById().entries()]
+    for (const [id] of pl.filter(([, p]) => p[1] >= 2 && p[1] > p[2]).sort((a, b) => b[1][3] - a[1][3]).slice(0, 200)) { const i = ix.rowOfId.get(id); if (i !== undefined && !inLike.has(i)) likeIdx.push(i) }
+    const playDis = pl.filter(([, p]) => p[2] >= 3 && p[1] === 0).slice(0, 200).map(([id]) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined && !inLike.has(i))
+    const disIdx = [...st.disT.map((id) => ix.rowOfId.get(id)).filter((i): i is number => i !== undefined), ...playDis]
     taste = personalize(cands, space, likeIdx, disIdx, (i) => st.skips?.[ix.ids[i]]?.length || 0, opts, th.unit).taste
     harmonize(cands, seedIdx, ix.harm, ix.hasHarm, opts, th.unit)
+    // קצב: קרוב לקצב של השירים האחרונים
+    const fl0 = (i: number) => (ix.hasFlow[i] ? flowOf(ix.flow, i * FLOW_DIMS) : null)
+    rhythmize(cands, seedIdx.slice(-3).map(fl0), fl0, th.unit)
   }
   const hist = historyIds.map((id) => artistKey(ix, id))
-  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax)
+  const { picked, minUsed, mode } = buildRadioAdaptive(space, seedIdx, cands, hist, count, { ...opts, minScore: th.minScore }, Math.random, groupsFor(ix), th.relax, (i) => keyOfId(ix.ids[i]) || null)
   try { recordPicks(ix, seedIdx, cands.map((c) => c.idx), picked, actW) } catch { /* הלמידה לא קריטית לניגון */ }
-  return { tracks: picked.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
+  // סידור לפי חלקות המעברים (קצב ועוצמה), החל מהשיר האחרון בתור
+  const fl = (i: number | undefined) => (i !== undefined && ix.hasFlow[i] ? flowOf(ix.flow, i * FLOW_DIMS) : null)
+  const ordered = orderByFlow(picked, fl(ix.rowOfId.get(seedIds[seedIds.length - 1])), fl)
+  return { tracks: ordered.map((i) => byId.get(ix.ids[i])!), seeds: usable, reason: picked.length ? '' : 'noMatch', mode, minUsed: Number.isFinite(minUsed) ? minUsed : null, taste }
 }
 
 const stylesList = () => {
@@ -981,9 +1382,10 @@ const api: Record<string, any> = {
   getArtistTracks: async (id: number) => tracks.filter((t) => t.artist_id === id).sort(sortArtistTracks),
   getTracksByArtists: async (ids: number[]) => { const s = new Set(ids || []); return tracks.filter((t) => s.has(t.artist_id)) },
   getAllTracks: async () => shuffled(tracks).slice(0, 3000),
+  // חיפוש סלחני (ניקוד, אותיות סופיות, שגיאות הקלדה, מקלדת בשפה הלא נכונה)
   search: async (query: string) => {
-    const q = (query || '').trim().toLowerCase(); if (!q) return { artists: [], tracks: [] }
-    return { artists: artists.filter((a) => a.name.toLowerCase().includes(q)).slice(0, 60), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q) || t.album.toLowerCase().includes(q)).slice(0, 300) }
+    const q = (query || '').trim(); if (!q) return { artists: [], tracks: [] }
+    return { artists: fuzzyFilter(q, artists, (a) => [P(a.name)], 60), tracks: fuzzyFilter(q, tracks, (t) => [P(t.title), P(t.artist_name), P(t.album)], 300) }
   },
   // גיבוי כשאין שיר מנותח: אקראי, אמן אחד לכל היותר במקבץ, ובלי האמנים שכרגע בתור
   getRadioTracks: async (avoidArtistIds: number[], excludeIds: number[], limit = 20, opts?: { analyzedOnly?: boolean; lastArtistId?: number | null }) => {
@@ -1002,7 +1404,13 @@ const api: Record<string, any> = {
   findDuplicateArtists: async () => [], markArtistsDifferent: async () => true,
   mergeArtists: async (targetId: number, sourceIds: number[], newName?: string) => {
     const tk = keyOfId.get(targetId); if (!tk) return false
-    for (const s of sourceIds.filter((x) => x !== targetId)) { const sk = keyOfId.get(s); if (sk && sk !== tk) st.merge[sk] = tk }
+    for (const s of sourceIds.filter((x) => x !== targetId)) {
+      const sk = keyOfId.get(s); if (sk && sk !== tk) st.merge[sk] = tk
+      // "פחות אהוב" וקבוצת הסגנון של האמן שמתמזג עוברים ליעד (אם ליעד אין משלו)
+      if (st.disA.includes(s)) { if (!st.disA.includes(targetId)) setMark('da', targetId, true); st.disA = st.disA.filter((x) => x !== s); delete st.markTs?.['da:' + s] }
+      if (st.styles[s] !== undefined) { if (st.styles[targetId] === undefined) st.styles[targetId] = st.styles[s]; delete st.styles[s]; st.stylesLocal = true }
+    }
+    groupCache = null
     if (newName && newName.trim()) st.names[tk] = newName.trim()
     rebuild(); return true
   },
@@ -1023,16 +1431,19 @@ const api: Record<string, any> = {
   getPlaylistTracks: async (id: number) => { const p = st.playlists.find((x) => x.id === id); if (!p) return []; const s = new Set(p.artist_ids); return tracks.filter((t) => s.has(t.artist_id)).sort((a, b) => collator.compare(a.artist_name, b.artist_name) || sortArtistTracks(a, b)) },
 
   searchLibrary: async (query: string) => {
-    const q = (query || '').trim().toLowerCase(); if (!q) return { folders: [], tracks: [] }
-    const tokens = q.split(/\s+/).filter(Boolean)
+    const q = (query || '').trim(); if (!q) return { folders: [], tracks: [] }
+    const variants = queryVariants(q)
     const folders: any[] = []
-    for (const [d, n] of getDirIndex()) {
-      const name = baseName(d) || d, low = name.toLowerCase()
-      if (!tokens.every((t) => low.includes(t))) continue
-      folders.push({ path: d, name, parent: baseName(d.slice(0, d.lastIndexOf('/'))), track_count: n, rank: low === q ? 0 : low.startsWith(tokens[0]) ? 1 : 2 })
+    for (const typos of [false, true]) {
+      for (const [d, n] of getDirIndex()) {
+        const name = baseName(d) || d, sc = matchScore(variants, [P(name)], typos)
+        if (sc > 0) folders.push({ path: d, name, parent: baseName(d.slice(0, d.lastIndexOf('/'))), track_count: n, rank: -sc })
+      }
+      if (folders.length >= 5) break
+      folders.length = 0
     }
     folders.sort((a, b) => a.rank - b.rank || b.track_count - a.track_count || a.path.length - b.path.length)
-    return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks: tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist_name.toLowerCase().includes(q)).slice(0, 150) }
+    return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks: fuzzyFilter(q, tracks, (t) => [P(t.title), P(t.artist_name)], 150) }
   },
   browseFolder: async (dir: string | null) => {
     const rs = roots()
@@ -1058,13 +1469,50 @@ const api: Record<string, any> = {
   recPhoneStop: async () => { nativeState = await Native.stopAnalysis(); emitAnalysis(); return phoneStatus() },
   recPhoneCompare: async () => phoneCompare(),
   recPhonePickModel: async () => { const r = await Native.pickModel(); emitAnalysis(); return r },
+  // תפריט השיר: פתח באמצעות / שתף / התיקייה בסייר הקבצים (ok=false: אין סייר שפותח תיקייה ישירות, והממשק פותח אותה בנגן)
+  openWith: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path })).ok },
+  shareTrack: async (path: string, id?: number) => { const t = id != null ? byId.get(id) : undefined; return (await Native.openWith({ id: t ? t.id : undefined, path, share: true })).ok },
+  showInFolder: async (path: string) => { try { return (await Native.openFolder({ path: path.slice(0, path.lastIndexOf('/')) })).ok } catch { return false } },
+  // סנכרון דרך כרטיס הזיכרון (אותם שמות כמו במחשב; התוצאה שונה במבנה)
+  // תמונת האלבום של שירים ("" = אין)
+  trackArt: async (paths: string[]) => (Native.trackArt ? (await Native.trackArt({ paths }).catch(() => ({ art: {} }))).art : {}),
+  // זרימה (התחלה/סוף אמיתיים, דעיכה, קצב, עוצמה) לרשימת שירים
+  recFlow: async (ids: number[]) => {
+    const ix = await getIndex(), out: Record<number, Flow> = {}
+    if (ix) for (const id of ids) { const i = ix.rowOfId.get(id); if (i !== undefined && ix.hasFlow[i]) { const f = flowOf(ix.flow, i * FLOW_DIMS); if (f) out[id] = f } }
+    return out
+  },
+  recordPlay: async (trackId: number, secs: number, frac: number) => recordPlay(trackId, secs, frac),
+  homeData: async () => homeData(),
+  findDuplicates: async () => {
+    const ix = await getIndex(), sizeOf = new Map(raw.map((r) => [r.id, r.size]))
+    const groups = findDuplicates(tracks.map((t) => ({ id: t.id, key: songKey(cleanName(t.title), t.artist_name), dur: t.duration || null, row: ix?.rowOfId.get(t.id) ?? -1 })), ix?.vecs ?? null, DIMS)
+    return groups.map((g) => {
+      const rows = g.ids.map((id) => ({ ...byId.get(id)!, size: sizeOf.get(id) ?? null })).filter((r) => r.id != null)
+      const keep = rows.slice().sort((a, b) => (b.size ?? 0) - (a.size ?? 0) || (b.duration ?? 0) - (a.duration ?? 0))[0]?.id
+      return { reason: g.reason, keep, tracks: rows }
+    }).filter((g) => g.tracks.length >= 2)
+  },
+  cardSyncStatus: async () => cardStatus(),
+  cardSyncChoose: async () => setupCardSync(),
+  cardSyncOff: async () => { st.cardSync = undefined; save(); return cardStatus() },
+  cardSyncNow: async () => ({ status: await checkCardSync(true) }),
+  // מחיקת שיר מהטלפון (אנדרואיד מבקש אישור). אחרי מחיקה השיר יוצא מהספרייה
+  deleteTrack: async (trackId: number) => {
+    const t = byId.get(trackId); if (!t) return { deleted: false }
+    const r = await Native.deleteTrack({ id: trackId, path: t.file_path })
+    if (r.deleted) { raw = raw.filter((x) => x.id !== trackId); rebuild(); invalidateIndex(true); save() }
+    return r
+  },
+  // ניתוח של שיר אחד מהתפריט שלו (גם שיר שדולג קודם כי היה ארוך או נכשל)
+  recAnalyzeOne: async (trackId: number) => analyzeOnePhone(trackId),
   recPhoneRetryErrors: async () => { for (const [k, v] of Object.entries(st.localSkip || {})) if (v === 'e') delete st.localSkip![k]; st.localErr = {}; save(); return phoneStatus() },
   recToggleLike: async (trackId: number) => { const on = !markOn('like', trackId); setMark('like', trackId, on); save(); return on },
   recExportMarks: async () => { const p = await marksPayload(); const r = await Native.saveDownload({ name: 'kauto-marks.json', text: JSON.stringify(p) }); return { path: r.path, count: p.items.filter((i) => i.on).length, styles: p.styles.length } },
   recImportMarksFile: async (f: File) => applyMarks(JSON.parse(await f.text())),
   recFeedbackSummary: async () => feedbackSummary(),
   recSetActAuto: async (on: boolean) => { st.actAuto = !!on; save(); return feedbackSummary() },
-  recResetFeedback: async () => { st.fb = {}; st.picks = {}; save(); return feedbackSummary() },
+  recResetFeedback: async () => { st.fb = {}; st.picks = {}; if (orphans) { orphans.fb = {}; orphans.picks = {} } save(); return feedbackSummary() },
   recToggleDislike: async (kind: 'track' | 'artist', id: number) => { const k: MarkKind = kind === 'track' ? 'dt' : 'da', on = !markOn(k, id); setMark(k, id, on); save(); return on },
   recRadio: radio,
   recGetStyles: async () => stylesList(),
@@ -1091,11 +1539,22 @@ const api: Record<string, any> = {
 
 export async function installAndroidApi() {
   loadState()
+  await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
+  await loadBig()
+  try { void (navigator as any).storage?.persist?.() } catch { /* ignore */ } // מבקשים מהמערכת לא למחוק את האחסון
+  let visT: number | undefined
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { void backupState(); void writePhoneMarksToCard().catch(() => {}); return }
+    // חזרה לאפליקציה: אולי הכרטיס עודכן במחשב בינתיים
+    window.clearTimeout(visT); visT = window.setTimeout(() => { void checkCardSync() }, 1500)
+  })
   ;(window as any).electronAPI = api
   ;(window as any).__kauto = {
     isAndroid: true,
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
+    restoredInfo: () => { const m = restoredMsg; restoredMsg = ''; return m },
+    takeOpened: () => { const t = openedPending; openedPending = null; return t },
     importInfo: () => (st.vec ? { count: st.vec.count, dtype: st.vec.dtype, importedAt: st.vec.importedAt, byFp: st.vec.byFp, byName: st.vec.byName, unmatched: st.vec.unmatched, matched: Object.keys(st.vec.rowOf).length } : null),
     setPlaying: (on: boolean, playing: boolean, title?: string, artist?: string, extra?: { art?: string | null; duration?: number; position?: number }) => Native.setPlaying({ on, playing, title, artist, ...(extra || {}) }).catch(() => {}),
     setVolumeSkip: (on: boolean) => Native.setVolumeSkip({ on }).then((r) => r.on).catch(() => false),
@@ -1104,8 +1563,14 @@ export async function installAndroidApi() {
   }
   Native.addListener?.('media', (e) => window.dispatchEvent(new CustomEvent('kauto-media', { detail: e.action })))
   Native.addListener?.('analysis', (e) => { onNativeAnalysis(e) })
+  Native.addListener?.('openFile', (e) => { onOpenedFile(e) })
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
+  await restorePhoneAnalysis()
+  // ברקע: גיבוי ראשון לנתונים שנוצרו לפני שהיה גיבוי
+  window.setTimeout(() => { void (async () => { try { await backupPc(true); await seedArchive(); await backupState() } catch { /* ננסה בפתיחה הבאה */ } })() }, 8000)
+  // סנכרון דרך הכרטיס (אם הוגדר): בדיקה כמה שניות אחרי הפתיחה
+  window.setTimeout(() => { void checkCardSync() }, 3000)
   // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)
   try { nativeState = await Native.analysisStatus(); await drainNow(); await pushAutoTodo(true) } catch { /* בלי ניתוח בטלפון */ }
 }

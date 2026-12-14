@@ -16,6 +16,8 @@ jobs:
         with: { node-version: 20, cache: npm }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
+      # שמירת הרכיבים שהורדו בין בניות: פחות הורדות מהשרת (שלפעמים מגביל ומחזיר "יותר מדי בקשות")
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install web dependencies (בלי הרכיבים של Electron)
         run: npm ci --ignore-scripts
       - name: Type check (כמו npm run build במחשב; לא עוצר את בניית ה-APK)
@@ -27,7 +29,12 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          # עד 4 ניסיונות, עם המתנה הולכת וגדלה: שרת הרכיבים לפעמים מגביל זמנית ("Too Many Requests")
+          for i in 1 2 3 4; do
+            ./gradlew assembleDebug --no-daemon && exit 0
+            echo "ניסיון $i נכשל, מחכה ומנסה שוב"; sleep $((i * 45))
+          done
+          exit 1
       - name: Rename APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk kauto-music-player.apk
       - uses: actions/upload-artifact@v4

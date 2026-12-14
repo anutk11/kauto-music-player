@@ -51,23 +51,67 @@ public class AnalysisService extends Service {
     static volatile boolean stopRequested = false;
     static volatile int done = 0, total = 0, failed = 0;
     static volatile String current = "", state = "idle", lastError = "";
+    /** הניתוח הידני מחכה שהניתוח האוטומטי (בטעינה) יסיים את השיר הנוכחי */
+    static volatile boolean waiting = false;
+    /** "עצור" בזמן ההמתנה */
+    static volatile boolean cancelWait = false;
+    /** הגנה עצמית: מאנדרואיד 15 שירות מסוג dataSync מוגבל ל-6 שעות ביממה. עוצרים לפני כן; לחיצה נוספת ממשיכה מאיפה שעצרנו */
+    static final long MAX_RUN_MS = (long) (5.5 * 60 * 60 * 1000);
+    static final long MAX_WAIT_MS = 15 * 60 * 1000L;
 
     static File modelFile(Context c) { return new File(c.getFilesDir(), "effnet.onnx"); }
     static File jobFile(Context c) { return new File(c.getFilesDir(), "analysis-job.json"); }
     static File resultsFile(Context c) { return new File(c.getFilesDir(), "analysis-results.jsonl"); }
+    /** עותק קבוע של כל התוצאות (לא מתרוקן): אם האחסון של הממשק נמחק (למשל בעדכון), הממשק משחזר ממנו את כל הניתוח שנעשה בטלפון */
+    static File archiveFile(Context c) { File d = new File(c.getFilesDir(), "backup"); //noinspection ResultOfMethodCallIgnored
+        d.mkdirs(); return new File(d, "analysis-archive.jsonl"); }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && "stop".equals(intent.getAction())) { stopRequested = true; return START_NOT_STICKY; }
+        if (intent != null && "stop".equals(intent.getAction())) { stopRequested = true; cancelWait = true; return START_NOT_STICKY; }
+        // חובה לעבור לחזית מיד (אנדרואיד דורש תוך כמה שניות מ-startForegroundService)
         startInForeground("מתחיל ניתוח שירים…");
-        if (!running) {
-            running = true;
-            stopRequested = false;
-            new Thread(this::work, "kauto-analysis").start();
+        synchronized (LOCK) {
+            if (waiting || (running && !AutoAnalyzeWorker.active)) return START_NOT_STICKY; // כבר רץ, או כבר מחכה
+            waiting = true;
+            cancelWait = false;
         }
+        new Thread(this::claimAndWork, "kauto-analysis").start();
         return START_NOT_STICKY;
+    }
+
+    /**
+     * אם הניתוח האוטומטי רץ, מבקשים ממנו לעצור אחרי השיר הנוכחי ומחכים לו (עד 15 דקות), ורק אז מתחילים.
+     * בעבר השירות עבר לחזית אבל לא התחיל לעבוד כשהניתוח האוטומטי עוד רץ, וההתראה "מתחיל ניתוח" נשארה תקועה.
+     */
+    private void claimAndWork() {
+        boolean got = false;
+        long until = System.currentTimeMillis() + MAX_WAIT_MS;
+        try {
+            while (!cancelWait && System.currentTimeMillis() < until) {
+                synchronized (LOCK) {
+                    if (!running) { running = true; got = true; break; }
+                }
+                if (AutoAnalyzeWorker.active) stopRequested = true;
+                state = "waiting";
+                try { Thread.sleep(250); } catch (InterruptedException ignored) { }
+            }
+        } finally {
+            synchronized (LOCK) { waiting = false; }
+        }
+        if (got) {
+            stopRequested = false;
+            work();
+            return;
+        }
+        state = cancelWait ? "stopped" : "error";
+        if (!cancelWait) lastError = "הניתוח האוטומטי לא הסתיים בזמן. נסה שוב בעוד כמה דקות";
+        cancelWait = false;
+        MediaLibraryPlugin.emitAnalysis();
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE); else stopForeground(true);
+        stopSelf();
     }
 
     private Notification notif(String text) {
@@ -113,8 +157,10 @@ public class AnalysisService extends Service {
             OrtEnvironment env = OrtEnvironment.getEnvironment();
             session = openSession(env, modelFile(this), job.optInt("threads", 2));
             AudioCore.Mel mel = new AudioCore.Mel();
-            long lastUi = 0;
+            long lastUi = 0, began = System.currentTimeMillis();
+            boolean timeUp = false;
             for (int i = 0; i < list.length() && !stopRequested; i++) {
+                if (System.currentTimeMillis() - began > MAX_RUN_MS) { timeUp = true; break; }
                 JSONObject t = list.getJSONObject(i);
                 current = t.optString("title", "");
                 JSONObject r = analyzeOne(env, session, mel, t, maxSeconds, patches);
@@ -128,7 +174,8 @@ public class AnalysisService extends Service {
                     MediaLibraryPlugin.emitAnalysis();
                 }
             }
-            state = stopRequested ? "stopped" : "done";
+            state = stopRequested || timeUp ? "stopped" : "done";
+            if (timeUp) lastError = "הניתוח נעצר אחרי 5.5 שעות (מגבלה של אנדרואיד). לחץ שוב כדי להמשיך מאיפה שעצר";
         } catch (Throwable e) {
             state = "error";
             lastError = String.valueOf(e.getMessage() != null ? e.getMessage() : e.toString());
@@ -191,6 +238,12 @@ public class AnalysisService extends Service {
             r.put("dur", seconds);
             r.put("decodeMs", System.currentTimeMillis() - t0);
             if (seconds > maxSeconds) { r.put("status", "skipped_long"); return r; }
+            if (t.optBoolean("flowOnly")) {
+                float[] fl = AudioCore.flowFeatures(d.samples, d.n);
+                r.put("status", "flow");
+                if (fl != null) r.put("flow", b64(fl));
+                return r;
+            }
             int[] starts = AudioCore.patchStarts(AudioCore.frameCount(d.n), patches);
             if (starts.length == 0) { r.put("status", "skipped_short"); return r; }
             float[] melBuf = new float[starts.length * AudioCore.PATCH * AudioCore.BANDS];
@@ -199,6 +252,8 @@ public class AnalysisService extends Service {
             try { float[] h = AudioCore.harmonyProfile(d.samples, d.n, starts); if (h != null) r.put("harm", b64(h)); } catch (Throwable ignored) { }
             // מאפייני הופעה חיה (רעש קהל בקצוות וכו'), זהה ל-live.ts
             try { float[] lv = AudioCore.liveFeatures(d.samples, d.n); if (lv != null) r.put("live", b64(lv)); } catch (Throwable ignored) { }
+            // זרימה: התחלה וסוף אמיתיים, דעיכה, קצב ועוצמה (למעבר רך חכם ולסידור התור), זהה ל-flow.ts
+            try { float[] fl = AudioCore.flowFeatures(d.samples, d.n); if (fl != null) r.put("flow", b64(fl)); } catch (Throwable ignored) { }
             d = null; // משחררים את השמע לפני הרצת המודל
             float[][] out = embed(env, session, melBuf, starts.length);
             r.put("status", "done");
@@ -325,9 +380,14 @@ public class AnalysisService extends Service {
 
     static void appendResult(Context c, JSONObject r) {
         synchronized (LOCK) {
+            byte[] line = (r.toString() + "\n").getBytes(StandardCharsets.UTF_8);
             try (FileOutputStream o = new FileOutputStream(resultsFile(c), true)) {
-                o.write((r.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                o.write(line);
             } catch (Exception ignored) { }
+            // בדיקת התאמה למחשב ("cmp:") לא נשמרת בעותק הקבוע
+            if (!r.optString("key").startsWith("cmp:")) {
+                try (FileOutputStream o = new FileOutputStream(archiveFile(c), true)) { o.write(line); } catch (Exception ignored) { }
+            }
         }
     }
 

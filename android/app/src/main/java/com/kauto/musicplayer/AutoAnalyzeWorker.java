@@ -86,7 +86,7 @@ public class AutoAnalyzeWorker extends Worker {
         Context c = getApplicationContext();
         if (!enabled(c) || !AnalysisService.modelFile(c).exists() || !todoFile(c).exists()) return Result.success();
         synchronized (AnalysisService.LOCK) {
-            if (AnalysisService.running) return Result.success(); // ניתוח ידני רץ כבר
+            if (AnalysisService.running || AnalysisService.waiting) return Result.success(); // ניתוח ידני רץ כבר, או מחכה להתחיל
             AnalysisService.running = true;
         }
         active = true;

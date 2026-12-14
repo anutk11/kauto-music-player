@@ -1,4 +1,6 @@
 import { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } from 'electron'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
@@ -6,8 +8,11 @@ import { Readable } from 'node:stream'
 import * as mm from 'music-metadata'
 import { setupDB } from './db'
 import { createScanner } from './rec/scanner'
+import { createCardSync } from './cardSync'
 import { fingerprintFile } from './rec/fingerprint'
 import { findDuplicateGroups } from './artistDupes'
+import { cleanName } from './rec/marks'
+import { fuzzyFilter, prepCache, queryVariants, matchScore } from './rec/fuzzy'
 
 // שגיאה לא-מטופלת בתהליך הראשי (למשל net.fetch שנתקל בכותרת HTTP עם עברית גולמית) לא תקפיץ חלון שגיאה שחוסם הכול,
 // כי החלון הזה עצר את כל כתיבת תוצאות הסריקה. במקום זה נרשמת שורה בקובץ errors.log בתיקיית הנתונים של האפליקציה.
@@ -78,16 +83,6 @@ async function serveMedia(request: Request): Promise<Response> {
 
 /* ------------------------------ כלי עזר לשמות ----------------------------- */
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-
-// ניקוי "Official Video", "Lyrics", מספרי רצועה וכו' משמות קבצים/תגיות
-function cleanName(s: string): string {
-  return (s || '')
-    .replace(/_+/g, ' ')
-    .replace(/[\(\[\{][^\)\]\}]*(official|lyrics?|video|audio|clip|visuali[sz]er|hd|hq|4k|remaster|מילים|קליפ|רשמי)[^\)\]\}]*[\)\]\}]/gi, '')
-    .replace(/^\s*\d{1,3}\s*[-_.)]\s*/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
 
 // מפתח השוואה: אותיות קטנות, בלי סימני פיסוק
 function normKey(s: string): string {
@@ -317,7 +312,21 @@ app.whenReady().then(() => {
 
   // מנוע ההמלצות (מעבדה): סריקה ברקע בתהליך נפרד
   const scanner = createScanner(db, (ch, data) => win?.webContents.send(ch, data))
+  // אינדקס התיקיות לחיפוש (ראו search-library). מתאפס בכל שינוי בספרייה, כולל קבצים שהוזזו (אותו מספר שירים, נתיבים אחרים)
+  let dirIdx: { key: string; dirs: Map<string, number> } | null = null
   setTimeout(() => scanner.warm(), 4000) // בניית אינדקס התור החכם ברקע, אחרי שהחלון עלה
+  // סנכרון עם הטלפון דרך כרטיס הזיכרון
+  const cardSync = createCardSync(db, scanner, (s) => win?.webContents.send('card-sync', s))
+  cardSync.start()
+  ipcMain.handle('card-sync-status', () => cardSync.status())
+  ipcMain.handle('card-sync-choose', async () => {
+    if (!win) return null
+    const r = await dialog.showOpenDialog(win, { title: 'בחר את תיקיית המוזיקה בכרטיס הזיכרון', properties: ['openDirectory'] })
+    if (r.canceled || !r.filePaths[0]) return null
+    return cardSync.setRoot(r.filePaths[0])
+  })
+  ipcMain.handle('card-sync-off', () => cardSync.setRoot(null))
+  ipcMain.handle('card-sync-now', async () => { await cardSync.importPhoneMarks().catch(() => null); const r = await cardSync.exportNow(true); return { ...r, status: await cardSync.status() } })
   ipcMain.handle('rec-summary', () => scanner.summary())
   ipcMain.handle('rec-set-auto-scan', (_e, on: boolean) => scanner.setAutoScan(!!on))
   ipcMain.handle('rec-start', (_e, limit: number) => scanner.start(limit || 0))
@@ -338,8 +347,86 @@ app.whenReady().then(() => {
   ipcMain.handle('rec-reset-feedback', () => scanner.resetFeedback())
   ipcMain.handle('rec-get-prefs', (_e, trackId: number, artistId: number | null) => scanner.getPrefs(trackId, artistId))
   ipcMain.handle('rec-smoke', () => scanner.smoke())
-  ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number) => {
-    try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20) }
+  // תמונת האלבום של שיר: המוטמעת בקובץ, ואם אין - cover/folder/front בתיקייה. עותק נשמר בתיקיית "art"; "" = אין
+  const artCache = new Map<string, string>()
+  ipcMain.handle('track-art', async (_e, paths: string[]) => {
+    const out: Record<string, string> = {}
+    const dir = path.join(app.getPath('userData'), 'art')
+    for (const p of (Array.isArray(paths) ? paths : []).slice(0, 20)) {
+      if (artCache.has(p)) { out[p] = artCache.get(p)!; continue }
+      let found = ''
+      try {
+        const st = await fs.stat(p)
+        const key = createHash('sha1').update(p + '|' + st.mtimeMs).digest('hex').slice(0, 24)
+        const cached = (await fs.readdir(dir).catch(() => [] as string[])).find((f) => f.startsWith(key + '.'))
+        if (cached) found = cached.endsWith('.none') ? '' : path.join(dir, cached)
+        else {
+          const meta = await mm.parseFile(p, { duration: false, skipCovers: false }).catch(() => null)
+          const pic = meta ? mm.selectCover(meta.common.picture) : null
+          await fs.mkdir(dir, { recursive: true })
+          if (pic?.data?.length) {
+            const ext = /png/i.test(pic.format) ? 'png' : 'jpg'
+            found = path.join(dir, `${key}.${ext}`)
+            await fs.writeFile(found, pic.data)
+          } else {
+            const names = await fs.readdir(path.dirname(p)).catch(() => [] as string[])
+            const rank = (f: string) => { const m = /^(folder|cover|front|albumart)(?:[ _].*)?\.(jpe?g|png|webp)$/i.exec(f); return m ? ['folder', 'cover', 'front', 'albumart'].indexOf(m[1].toLowerCase()) : 99 }
+            const best = names.filter((f) => rank(f) < 99).sort((x, y) => rank(x) - rank(y))[0]
+            if (best) found = path.join(path.dirname(p), best)
+            else await fs.writeFile(path.join(dir, key + '.none'), '')
+          }
+        }
+      } catch { /* הקובץ חסר */ }
+      artCache.set(p, found); out[p] = found
+    }
+    return out
+  })
+  /* ------------------------- השמעות ודף הבית ------------------------- */
+  // נקרא כשעוברים משיר: כמה שניות הושמעו בפועל ואיזה חלק מהשיר
+  ipcMain.handle('record-play', (_e, trackId: number, secs: number, frac: number) => {
+    const id = Number(trackId); if (!Number.isFinite(id) || !(secs >= 0)) return false
+    const played = secs >= 30 || frac >= 0.5, full = frac >= 0.8, quick = !played && secs < 30
+    if (!played && !quick) return false
+    db.prepare(`INSERT INTO play_stats (track_id, plays, full_plays, quick_skips, last_played) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET plays = plays + excluded.plays, full_plays = full_plays + excluded.full_plays, quick_skips = quick_skips + excluded.quick_skips,
+      last_played = COALESCE(excluded.last_played, last_played)`).run(id, played ? 1 : 0, full ? 1 : 0, quick ? 1 : 0, played ? Date.now() : null)
+    return true
+  })
+  // כפילויות: קבוצות, עם גודל הקובץ (כדי להציע לשמור את האיכותי) ומה מומלץ להשאיר
+  ipcMain.handle('find-duplicates', async () => {
+    const groups = await scanner.duplicates()
+    const out: any[] = []
+    for (const g of groups) {
+      const ph = g.ids.map(() => '?').join(',')
+      const rows = db.prepare(`${TRACK_SELECT} WHERE t.id IN (${ph})`).all(...g.ids) as any[]
+      for (const r of rows) { try { r.size = (await fs.stat(r.file_path)).size } catch { r.size = null } }
+      if (rows.length < 2) continue
+      const keep = rows.slice().sort((a, b) => (b.size ?? 0) - (a.size ?? 0) || (b.duration ?? 0) - (a.duration ?? 0))[0].id
+      out.push({ reason: g.reason, keep, tracks: rows })
+    }
+    return out
+  })
+  ipcMain.handle('home-data', () => {
+    const sel = `${TRACK_SELECT} JOIN play_stats p ON p.track_id = t.id`
+    const recent = db.prepare(`${sel} WHERE p.plays > 0 AND p.last_played IS NOT NULL ORDER BY p.last_played DESC LIMIT 16`).all()
+    const most = db.prepare(`${sel} WHERE p.plays >= 2 ORDER BY p.plays DESC, p.last_played DESC LIMIT 16`).all()
+    const old = db.prepare(`${sel} WHERE p.plays >= 3 AND p.last_played < ? ORDER BY p.plays DESC LIMIT 60`).all(Date.now() - 30 * 86400e3) as any[]
+    const forgotten = old.sort(() => Math.random() - 0.5).slice(0, 16)
+    // תחנות: קבוצות הסגנון שסימנת לאמנים, עם עד 5 שירים מנותחים אקראיים מכל אחת (לתחילת התור החכם)
+    const stations = scanner.getStyles().map((g: any) => {
+      const ids = g.artists.map((a: any) => a.id)
+      if (!ids.length) return null
+      const ph = ids.map(() => '?').join(',')
+      const n = (db.prepare(`SELECT COUNT(*) n FROM tracks t JOIN track_analysis a ON a.track_id = t.id AND a.status = 'done' WHERE t.artist_id IN (${ph})`).get(...ids) as any).n
+      if (n < 5) return null
+      const seeds = db.prepare(`${TRACK_SELECT} JOIN track_analysis an ON an.track_id = t.id AND an.status = 'done' AND an.exclude_radio = 0 WHERE t.artist_id IN (${ph}) ORDER BY RANDOM() LIMIT 5`).all(...ids)
+      return { name: g.name, count: n, artists: ids.length, seeds }
+    }).filter(Boolean).sort((a: any, b: any) => b.count - a.count).slice(0, 12)
+    return { recent, most, forgotten, stations }
+  })
+  ipcMain.handle('rec-flow', (_e, ids: number[]) => scanner.getFlow(Array.isArray(ids) ? ids.map(Number) : []))
+  ipcMain.handle('rec-radio', (_e, seedIds: number[], historyIds: number[], excludeIds: number[], count: number, opts?: { anchors?: number[] }) => {
+    try { return scanner.radio(seedIds || [], historyIds || [], excludeIds || [], count || 20, opts || {}) }
     catch (e: any) { console.error('rec-radio failed', e); return { tracks: [], seeds: [], reason: 'error', error: String(e?.message || e) } } // השגיאה מוצגת למשתמש במקום לדלג בשקט לשירים אקראיים
   })
   ipcMain.handle('rec-compute-clusters', () => scanner.computeClusters())
@@ -379,6 +466,34 @@ app.whenReady().then(() => {
     return { file, count: p.items.filter((i) => i.on).length, styles: p.styles.length }
   })
   ipcMain.handle('rec-open-path', async (_e, p: string) => { try { return (await shell.openPath(p)) === '' } catch { return false } })
+  // תפריט השיר: פתיחת התיקייה בסייר (עם הקובץ מסומן), ו"פתח באמצעות" (בחלונות: חלון הבחירה של המערכת; אחרת: האפליקציה שמוגדרת לקובץ)
+  ipcMain.handle('show-in-folder', async (_e, p: string) => { try { await fs.access(p); shell.showItemInFolder(p); return true } catch { return false } })
+  // מחיקת שיר מהמחשב: הקובץ עובר לסל המיחזור (אפשר לשחזר משם), והשיר יוצא מהספרייה
+  ipcMain.handle('delete-track', async (_e, trackId: number) => {
+    const t = db.prepare('SELECT id, file_path, artist_id FROM tracks WHERE id = ?').get(trackId) as any
+    if (!t) return { deleted: false }
+    try { await shell.trashItem(t.file_path) }
+    catch (e: any) { try { await fs.access(t.file_path); return { deleted: false, error: String(e?.message || e) } } catch { /* הקובץ כבר לא קיים: רק מוציאים מהספרייה */ } }
+    db.prepare('DELETE FROM tracks WHERE id = ?').run(trackId)
+    if (t.artist_id != null && !(db.prepare('SELECT 1 FROM tracks WHERE artist_id = ? LIMIT 1').get(t.artist_id))) {
+      const a = db.prepare('SELECT image_path FROM artists WHERE id = ?').get(t.artist_id) as any
+      await removeOldImage(a?.image_path ?? null)
+      db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(t.artist_id)
+      db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(t.artist_id, t.artist_id)
+      db.prepare('DELETE FROM artists WHERE id = ?').run(t.artist_id)
+      scanner.forgetArtist(t.artist_id)
+    }
+    dirIdx = null
+    scanner.trackRemoved()
+    return { deleted: true }
+  })
+  ipcMain.handle('open-with', async (_e, p: string) => {
+    try {
+      await fs.access(p)
+      if (process.platform === 'win32') { spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', p], { detached: true, stdio: 'ignore', windowsHide: false }).unref(); return true }
+      return (await shell.openPath(p)) === ''
+    } catch { return false }
+  })
   app.on('before-quit', () => scanner.shutdown())
 
   ipcMain.handle('select-folder', async () => {
@@ -528,6 +643,7 @@ app.whenReady().then(() => {
         while (next < files.length) await scanOneFile(files[next++])
       }),
     )
+    dirIdx = null
     return { added: files.length, total: all.length, relinked }
   }
   ipcMain.handle('scan-folder', async (event, folderPath: string) => { const r = await scanFolderImpl(event, folderPath); scanner.maybeAutoScan(r.added); return r })
@@ -626,10 +742,13 @@ app.whenReady().then(() => {
       db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(o.id)
       db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(o.id, o.id)
       db.prepare('DELETE FROM artists WHERE id = ?').run(o.id)
+      scanner.forgetArtist(o.id)
     }
     for (const a of db.prepare('SELECT id, image_path FROM artists WHERE image_path IS NOT NULL').all() as any[]) {
       try { await fs.access(a.image_path) } catch { db.prepare('UPDATE artists SET image_path = NULL, image_source = NULL, image_checked = 0 WHERE id = ?').run(a.id) }
     }
+    dirIdx = null
+    scanner.artistsChanged() // תגיות שהשתנו יכולות להעביר שירים בין אמנים
     scanner.maybeAutoScan(stats.added)
     return stats
   })
@@ -712,16 +831,23 @@ app.whenReady().then(() => {
 
   ipcMain.handle('get-all-tracks', () => db.prepare(`${TRACK_SELECT} ORDER BY RANDOM() LIMIT 3000`).all())
 
+  // חיפוש סלחני (ניקוד, אותיות סופיות, שגיאות הקלדה, מקלדת בשפה הלא נכונה). הספרייה נשמרת בזיכרון כמה שניות בזמן הקלדה
+  const P = prepCache()
+  let searchRows: { at: number; artists: any[]; tracks: any[] } | null = null
+  const searchData = () => {
+    if (searchRows && Date.now() - searchRows.at < 8000) return searchRows
+    return (searchRows = {
+      at: Date.now(),
+      artists: db.prepare('SELECT a.*, (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = a.id) AS track_count FROM artists a').all() as any[],
+      tracks: db.prepare(TRACK_SELECT).all() as any[],
+    })
+  }
   ipcMain.handle('search', (_e, query: string) => {
-    const q = `%${(query || '').trim()}%`
-    if (q === '%%') return { artists: [], tracks: [] }
-    const artists = db
-      .prepare(
-        `SELECT a.*, (SELECT COUNT(*) FROM tracks t WHERE t.artist_id = a.id) AS track_count
-         FROM artists a WHERE a.name LIKE ? ORDER BY a.name COLLATE NOCASE LIMIT 60`,
-      )
-      .all(q)
-    const tracks = db.prepare(`${TRACK_SELECT} WHERE t.title LIKE ? OR a.name LIKE ? OR t.album LIKE ? LIMIT 300`).all(q, q, q)
+    const raw = (query || '').trim()
+    if (!raw) return { artists: [], tracks: [] }
+    const d = searchData()
+    const artists = fuzzyFilter(raw, d.artists, (a) => [P(a.name)], 60)
+    const tracks = fuzzyFilter(raw, d.tracks, (t) => [P(t.title), P(t.artist_name), P(t.album)], 300)
     return { artists, tracks }
   })
 
@@ -767,12 +893,14 @@ app.whenReady().then(() => {
   ipcMain.handle('merge-artists', (_e, targetId: number, sourceIds: number[], newName?: string) => {
     const tx = db.transaction(() => {
       const target = db.prepare('SELECT * FROM artists WHERE id = ?').get(targetId)
+      if (!target) throw new Error('האמן שנבחר כיעד לא נמצא')
       for (const sid of sourceIds.filter((s) => s !== targetId)) {
         const src = db.prepare('SELECT * FROM artists WHERE id = ?').get(sid)
         if (!src) continue
         db.prepare('UPDATE tracks SET artist_id = ? WHERE artist_id = ?').run(targetId, sid)
         db.prepare('UPDATE OR IGNORE playlist_artists SET artist_id = ? WHERE artist_id = ?').run(targetId, sid)
         db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(sid)
+        scanner.mergeArtistPrefs(targetId, sid) // "פחות אהוב" וקבוצת הסגנון עוברים ליעד
         if (!target.image_path && src.image_path) {
           db.prepare('UPDATE artists SET image_path = ?, image_source = ? WHERE id = ?').run(src.image_path, src.image_source, targetId)
           target.image_path = src.image_path
@@ -783,6 +911,7 @@ app.whenReady().then(() => {
       if (newName && newName.trim()) db.prepare('UPDATE artists SET name = ? WHERE id = ?').run(newName.trim(), targetId)
     })
     tx()
+    scanner.artistsChanged()
     return true
   })
 
@@ -795,7 +924,6 @@ app.whenReady().then(() => {
 
   /* ------------------- חיפוש בתיקיות ובשירים (סרגל הצד) ------------------- */
   // אינדקס כל התיקיות (כולל תתי-תיקיות בכל עומק) עם מספר השירים בכל אחת. נבנה מחדש רק כשהספרייה משתנה.
-  let dirIdx: { key: string; dirs: Map<string, number> } | null = null
   const getDirIndex = () => {
     const k = db.prepare('SELECT COUNT(*) AS c, MAX(id) AS m FROM tracks').get()
     const key = `${k.c}|${k.m}`
@@ -819,17 +947,19 @@ app.whenReady().then(() => {
   ipcMain.handle('search-library', (_e, query: string) => {
     const q = (query || '').trim().toLowerCase()
     if (!q) return { folders: [], tracks: [] }
-    const tokens = q.split(/\s+/).filter(Boolean)
+    const variants = queryVariants(q)
     const folders: { path: string; name: string; parent: string; track_count: number; rank: number }[] = []
-    for (const [d, n] of getDirIndex()) {
-      const name = path.basename(d) || d
-      const low = name.toLowerCase()
-      if (!tokens.every((t) => low.includes(t))) continue
-      folders.push({ path: d, name, parent: path.basename(path.dirname(d)), track_count: n, rank: low === q ? 0 : low.startsWith(tokens[0]) ? 1 : 2 })
+    for (const typos of [false, true]) {
+      for (const [d, n] of getDirIndex()) {
+        const name = path.basename(d) || d
+        const sc = matchScore(variants, [P(name)], typos)
+        if (sc > 0) folders.push({ path: d, name, parent: path.basename(path.dirname(d)), track_count: n, rank: -sc })
+      }
+      if (folders.length >= 5) break
+      folders.length = 0
     }
     folders.sort((a, b) => a.rank - b.rank || b.track_count - a.track_count || a.path.length - b.path.length)
-    const like = `%${likeEsc(q)}%`
-    const tracks = db.prepare(`${TRACK_SELECT} WHERE t.title LIKE ? ESCAPE '!' OR a.name LIKE ? ESCAPE '!' LIMIT 150`).all(like, like)
+    const tracks = fuzzyFilter(q, searchData().tracks, (t) => [P(t.title), P(t.artist_name)], 150)
     return { folders: folders.slice(0, 60).map(({ rank, ...f }) => f), tracks }
   })
 
@@ -876,8 +1006,11 @@ app.whenReady().then(() => {
     for (const o of orphans) {
       await removeOldImage(o.image_path)
       db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(o.id)
+      db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(o.id, o.id)
       db.prepare('DELETE FROM artists WHERE id = ?').run(o.id)
+      scanner.forgetArtist(o.id)
     }
+    dirIdx = null
     return true
   })
 
@@ -960,9 +1093,12 @@ app.whenReady().then(() => {
       const oldArtist = db.prepare('SELECT image_path FROM artists WHERE id = ?').get(old) as any
       db.prepare('UPDATE OR IGNORE playlist_artists SET artist_id = ? WHERE artist_id = ?').run(target, old)
       db.prepare('DELETE FROM playlist_artists WHERE artist_id = ?').run(old)
+      db.prepare('DELETE FROM artist_not_same WHERE a = ? OR b = ?').run(old, old)
       db.prepare('DELETE FROM artists WHERE id = ?').run(old)
+      scanner.forgetArtist(old)
       void removeOldImage(oldArtist?.image_path ?? null)
     }
+    scanner.artistsChanged()
     return { artistId: target }
   })
 
