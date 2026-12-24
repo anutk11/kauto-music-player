@@ -22,7 +22,7 @@ import { pack, unpack, writeBytes, readBytes, readLines, bytesToB64, f32ToF16, t
 import { matchImport, type ExportRow } from './match'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
-interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number }
+interface RawTrack { id: number; title: string; artist: string; album: string; durationSec: number; path: string; size: number; trackNo: number; addedAt: number; _k?: string }
 interface MediaLibraryPlugin {
   ensurePermission(): Promise<{ granted: boolean }>
   scan(): Promise<{ tracks: RawTrack[] }>
@@ -482,14 +482,15 @@ const np = (p: string) => {
 const under = (p: string, dir: string) => { const a = np(p), b = np(dir); return a === b || a.startsWith(b + '/') }
 
 function rebuild() {
-  const display = new Map<string, string>()
+  const display = new Map<string, string>(), nkCache = new Map<string, string>() // שם אמן -> מפתח (פעם אחת לכל שם, לא לכל שיר)
   const list: Track[] = []
   for (const r of raw) {
     if (st.excluded.some((e) => under(r.path, e))) continue
     if (incl() && !incl()!.some((f) => under(r.path, f))) continue
     const base = r.path.slice(r.path.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '')
     const nm = (st.trackArtist[r.id] ?? r.artist ?? '').trim() || UNKNOWN
-    const key = resolve(normKey(nm) || normKey(UNKNOWN))
+    let nk = nkCache.get(nm); if (nk === undefined) { nk = normKey(nm) || normKey(UNKNOWN); nkCache.set(nm, nk) }
+    const key = resolve(nk)
     if (!display.has(key)) display.set(key, nm)
     if (!st.artistIds[key]) st.artistIds[key] = st.nextArtistId++
     list.push({ id: r.id, title: (r.title || '').trim() || base, artist_id: st.artistIds[key], artist_name: '', album: r.album || 'סינגל/לא ידוע', file_path: r.path, duration: r.durationSec || 0, replay_gain: null, track_no: r.trackNo || null, added_at: r.addedAt })
@@ -524,7 +525,7 @@ async function doScanDevice(): Promise<boolean> {
   await applyScan(fresh)
   shownSig = sig; lastScanChanged = true
   // הרשימה נשמרת לפתיחה הבאה (המסך יופיע מיד ממנה, והסריקה תרוץ ברקע)
-  void idbSet(SCAN_CACHE, { v: 1, sig, tracks: fresh }).catch(() => {})
+  void saveScanCache(sig, fresh)
   return true
 }
 /* רשימת השירים מהסריקה האחרונה: הפתיחה מציגה אותה מיד, והסריקה החדשה רצה ברקע ומעדכנת רק אם משהו השתנה */
@@ -537,11 +538,23 @@ function scanSig(list: RawTrack[]): string {
   for (const t of list) add(`${t.id}|${t.size}|${t.path}|${t.title}|${t.artist}|${t.album}|${t.durationSec}|${t.trackNo}\n`)
   return list.length + ':' + h.toString(36)
 }
+// נשמרת כמחרוזת אחת (מהיר בהרבה לקרוא מהמאגר מאשר אלפי אובייקטים נפרדים), עם המפתחות שכבר חושבו
+const SCAN_FIELDS = ['id', 'title', 'artist', 'album', 'durationSec', 'path', 'size', 'trackNo', 'addedAt', '_k'] as const
+async function saveScanCache(sig: string, list: RawTrack[]) {
+  try {
+    for (const t of list) localKey(t)
+    const rows = list.map((t) => SCAN_FIELDS.map((f) => (t as any)[f]))
+    await idbSet(SCAN_CACHE, { v: 2, sig, json: JSON.stringify(rows) })
+  } catch { /* לא קריטי: בפעם הבאה תהיה סריקה רגילה */ }
+}
 async function loadScanCache(): Promise<boolean> {
   try {
     const c = await idbGet(SCAN_CACHE)
-    if (!c?.tracks?.length || c.v !== 1) return false
-    await applyScan(c.tracks)
+    if (!c || c.v !== 2 || !c.json) return false
+    const rows: any[][] = JSON.parse(c.json)
+    if (!rows.length) return false
+    const list = rows.map((r) => { const o: any = {}; SCAN_FIELDS.forEach((f, i) => { o[f] = r[i] }); return o as RawTrack })
+    await applyScan(list)
     shownSig = c.sig
     return true
   } catch { return false }
@@ -656,7 +669,8 @@ interface LocalChunk { keys: string[]; fps: (string | null)[]; vec: ArrayBuffer;
 let localIdx: Map<string, { c: number; r: number }> | null = null
 let localChunkCount = 0
 let lastChunk: { c: number; data: LocalChunk } | null = null
-const localKey = (r: { size: number; path: string }) => r.size + '|' + np(r.path)
+/** מפתח יציב של שיר ("גודל|נתיב"). נשמר על האובייקט, כי הוא מחושב הרבה פעמים (ונשמר גם ברשימה השמורה) */
+const localKey = (r: { size: number; path: string; _k?: string }) => r._k ?? (r._k = r.size + '|' + np(r.path))
 const emptyChunk = (): LocalChunk => ({ keys: [], fps: [], vec: new ArrayBuffer(CHUNK * DIMS * 4), act: new ArrayBuffer(CHUNK * ACTS * 4), has: new Uint8Array(CHUNK), n: 0, harm: new ArrayBuffer(CHUNK * HARM * 4), hh: new Uint8Array(CHUNK) })
 async function ensureLocal() {
   if (localIdx) return localIdx
