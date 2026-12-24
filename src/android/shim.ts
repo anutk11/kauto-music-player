@@ -210,9 +210,26 @@ async function restoreStateAndPc() {
   const parts: string[] = []
   try {
     const big = await idbGet(BIG).catch(() => null)
-    if (!localStorage.getItem(KEY) && !big) {
+    // אנדרואיד יכול למחוק רק את המאגר (IndexedDB, למשל אחרי סגירה בכוח באמצע כתיבה) ולהשאיר את ההגדרות הקטנות.
+    // במאגר נמצאים הסימונים והקישור בין שירי המחשב לשירי הטלפון, לכן משחזרים אותו בכל פעם שהוא חסר,
+    // גם כשההגדרות הקטנות קיימות (ואותן משחזרים רק אם גם הן נמחקו)
+    if (!big) {
       const b = await readBytes(io, 'state.bin'), o = b && unpack(b)
-      if (o?.small && o?.big) { localStorage.setItem(KEY, JSON.stringify(o.small)); await idbSet(BIG, o.big); loadState(); parts.push('הסימונים וההגדרות') }
+      if (o?.big) {
+        const hadSmall = !!localStorage.getItem(KEY)
+        if (!hadSmall && o.small) localStorage.setItem(KEY, JSON.stringify(o.small))
+        else if (hadSmall && o.small?.vec) {
+          // ההגדרות הקטנות נשארו, אבל אם בינתיים נעלם מהן פרט הייבוא - לוקחים אותו מהגיבוי
+          try { const cur = JSON.parse(localStorage.getItem(KEY) || '{}'); if (!cur.vec) { cur.vec = o.small.vec; localStorage.setItem(KEY, JSON.stringify(cur)) } } catch { /* */ }
+        }
+        await idbSet(BIG, o.big); loadState()
+        parts.push(hadSmall ? 'הסימונים והקישור לניתוח מהמחשב' : 'הסימונים וההגדרות')
+        await restoreLog(`שחזור מצב: המאגר היה חסר (ההגדרות הקטנות ${hadSmall ? 'נשארו' : 'נמחקו גם הן'})`)
+      } else await restoreLog('המאגר חסר, ואין גיבוי מצב תקין')
+    } else if (!localStorage.getItem(KEY)) {
+      // המקרה ההפוך: המאגר נשאר, ההגדרות הקטנות (כולל פרטי הייבוא מהמחשב) נמחקו
+      const b = await readBytes(io, 'state.bin'), o = b && unpack(b)
+      if (o?.small) { localStorage.setItem(KEY, JSON.stringify(o.small)); loadState(); parts.push('ההגדרות'); await restoreLog('שחזור הגדרות: ההגדרות הקטנות היו חסרות') }
     }
     let pc = false
     for (const k of PC_KEYS) {
@@ -221,8 +238,13 @@ async function restoreStateAndPc() {
       if (o && 'v' in o) { await idbSet(k, o.v); if (o.v) pc = true }
     }
     if (pc) parts.push('הניתוח שיובא מהמחשב')
-  } catch { /* בלי גיבוי */ }
+  } catch (e: any) { await restoreLog('שגיאה בשחזור: ' + String(e?.message || e)) }
+  if (parts.length) await restoreLog('שוחזר: ' + parts.join(', '))
   restoredMsg = parts.join(', ')
+}
+/** יומן שחזורים קבוע (בתיקייה של האפליקציה), כדי שאפשר יהיה לדעת מה קרה אם הנתונים ייעלמו שוב */
+async function restoreLog(msg: string) {
+  try { await io.write('restore-log.txt', bytesToB64(new TextEncoder().encode(`${new Date().toISOString()} ${msg}\n`)), true) } catch { /* לא קריטי */ }
 }
 /** שלב ב (אחרי סריקת הספרייה): הניתוח שנעשה בטלפון, אם הוא נמחק */
 async function restorePhoneAnalysis() {
@@ -232,8 +254,8 @@ async function restorePhoneAnalysis() {
     if (meta?.chunks) return
     let n = 0
     await readLines(io, ARCHIVE, async (lines) => { n += await storeResults(lines) })
-    if (n) restoredMsg = [restoredMsg, `הניתוח שנעשה בטלפון (${n} שירים)`].filter(Boolean).join(', ')
-  } catch { /* בלי גיבוי */ }
+    if (n) { restoredMsg = [restoredMsg, `הניתוח שנעשה בטלפון (${n} שירים)`].filter(Boolean).join(', '); await restoreLog(`שוחזר ניתוח הטלפון: ${n} שירים`) }
+  } catch (e: any) { await restoreLog('שגיאה בשחזור ניתוח הטלפון: ' + String(e?.message || e)) }
 }
 /** גיבוי הניתוח מהמחשב (אחרי ייבוא, או בפעם הראשונה לניתוח שיובא לפני שהיה גיבוי) */
 async function backupPc(onlyMissing = false) {
