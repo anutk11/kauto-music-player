@@ -18,7 +18,7 @@ import { f16ToF32, looksLikeMix, DEFAULT_MAX_SECONDS, DEFAULT_PATCHES } from '..
 import { clusterPenalty, kmeansSpherical, chooseK } from '../../electron/rec/cluster'
 import { learnWeight, MIN_EVENTS, type FeedbackEvent } from '../../electron/rec/feedback'
 import { attach, detach, keysOf, isTrackMarkTs, type IdData, type KeyedData } from './keyed'
-import { pack, unpack, writeBytes, readBytes, readLines, bytesToB64, type BackupIO } from './backup'
+import { pack, unpack, writeBytes, readBytes, readLines, bytesToB64, f32ToF16, type BackupIO } from './backup'
 import { matchImport, type ExportRow } from './match'
 
 /* ----------------------------- תוסף אנדרואיד ----------------------------- */
@@ -98,6 +98,8 @@ interface State {
   artImgPerm?: boolean                       // האם החיפוש נעשה עם הרשאה לתמונות (folder.jpg וכו'); undefined = עוד לא ביקשנו
   showImg?: boolean                          // הצגת תמונות אמנים (ברירת מחדל: כן)
   markTs?: Record<string, number>           // זמן השינוי האחרון של כל סימון ("like:12", "dt:12", "da:3"), לסנכרון עם המחשב
+  backupHalf?: boolean                       // הגיבוי של הניתוח מהמחשב כבר נכתב מחדש בחצי דיוק
+  imagesShrunk?: boolean                     // התמונות השמורות כבר הוקטנו לגודל החדש
   archiveSeeded?: boolean                    // הניתוח שנעשה בטלפון לפני שהיה קובץ גיבוי קבוע כבר נכתב אליו
   // סנכרון דרך כרטיס הזיכרון: התיקייה kauto-sync (הרשאה קבועה), ומה כבר נקלט ממנה / נכתב אליה
   cardSync?: { uri: string; dirId: string; path?: string; pcAt?: number; pcMarksMtime?: number; phoneMarksSig?: string; archiveSize?: number; lastCheck?: number; lastMsg?: string; lastError?: string }
@@ -262,8 +264,10 @@ async function backupPc(onlyMissing = false) {
   if (!hasBackup()) return
   for (const k of PC_KEYS) {
     if (onlyMissing && await exists(`idb-${k}.bin`)) continue
-    const v = await idbGet(k).catch(() => null)
+    let v = await idbGet(k).catch(() => null)
     if (onlyMissing && v == null) continue
+    // הווקטורים בגיבוי בחצי דיוק (חצי מקום). בשחזור הם נקראים כמו ייבוא בחצי דיוק (כמו מהסנכרון בכרטיס)
+    if ((k === 'vectors' || k === 'acts') && v?.buf && v.dtype !== 'f16') v = { ...v, buf: f32ToF16(v.buf), dtype: 'f16' }
     await writeBytes(io, `idb-${k}.bin`, pack({ v: v ?? null }))
   }
 }
@@ -1627,7 +1631,19 @@ export async function installAndroidApi() {
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
   await restorePhoneAnalysis()
   // ברקע: גיבוי ראשון לנתונים שנוצרו לפני שהיה גיבוי
-  window.setTimeout(() => { void (async () => { try { await backupPc(true); await seedArchive(); await backupState() } catch { /* ננסה בפתיחה הבאה */ } })() }, 8000)
+  window.setTimeout(() => { void (async () => {
+    try { await backupPc(true); await seedArchive(); await backupState() } catch { /* ננסה בפתיחה הבאה */ }
+    // פעם אחת: גיבוי הניתוח מהמחשב נכתב מחדש בחצי דיוק (חצי מקום)
+    try { if (!st.backupHalf && hasBackup() && st.vec) { await backupPc(false); st.backupHalf = true; save(); await restoreLog('גיבוי הניתוח מהמחשב נכתב מחדש בחצי דיוק') } } catch { /* ננסה בפתיחה הבאה */ }
+    // פעם אחת: הקטנת תמונות האמנים והאלבומים שכבר נשמרו
+    try {
+      if (!st.imagesShrunk && (Native as any).shrinkImages) {
+        const r = await (Native as any).shrinkImages()
+        st.imagesShrunk = true; save()
+        await restoreLog(`הקטנת תמונות: ${r.shrunk} מתוך ${r.count}, ${Math.round(r.before / 1048576)}MB -> ${Math.round(r.after / 1048576)}MB`)
+      }
+    } catch { /* ננסה בפתיחה הבאה */ }
+  })() }, 8000)
   // סנכרון דרך הכרטיס (אם הוגדר): בדיקה כמה שניות אחרי הפתיחה
   window.setTimeout(() => { void checkCardSync() }, 3000)
   // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)

@@ -398,22 +398,69 @@ public class MediaLibraryPlugin extends Plugin {
     }
 
     /** פענוח מוקטן (הצלע הקצרה כ-480 פיקסלים) */
+    /** הצד הארוך של תמונה שנשמרת (אמן / אלבום): מספיק חד גם בתצוגה הגדולה, בלי לבזבז מקום */
+    static final int IMG_MAX = 640;
+
     private static android.graphics.Bitmap decodeScaled(byte[] data, String file) {
         android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
         o.inJustDecodeBounds = true;
         if (data != null) android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o); else android.graphics.BitmapFactory.decodeFile(file, o);
-        int minSide = Math.min(o.outWidth, o.outHeight);
-        if (minSide <= 0) return null;
-        int sample = 1; while (minSide / (sample * 2) >= 480) sample *= 2;
+        int maxSide = Math.max(o.outWidth, o.outHeight);
+        if (Math.min(o.outWidth, o.outHeight) <= 0) return null;
+        int sample = 1; while (maxSide / (sample * 2) >= IMG_MAX) sample *= 2;
         o = new android.graphics.BitmapFactory.Options();
         o.inSampleSize = sample;
-        return data != null ? android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o) : android.graphics.BitmapFactory.decodeFile(file, o);
+        android.graphics.Bitmap b = data != null ? android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o) : android.graphics.BitmapFactory.decodeFile(file, o);
+        return fitMax(b, IMG_MAX);
+    }
+
+    /** הקטנה מדויקת כך שהצד הארוך לא יעבור את max */
+    private static android.graphics.Bitmap fitMax(android.graphics.Bitmap b, int max) {
+        if (b == null) return null;
+        int w = b.getWidth(), h = b.getHeight(), m = Math.max(w, h);
+        if (m <= max) return b;
+        android.graphics.Bitmap r = android.graphics.Bitmap.createScaledBitmap(b, Math.max(1, Math.round(w * (float) max / m)), Math.max(1, Math.round(h * (float) max / m)), true);
+        if (r != b) b.recycle();
+        return r;
     }
 
     private static boolean saveJpeg(android.graphics.Bitmap b, File out) {
-        try (FileOutputStream os = new FileOutputStream(out)) { return b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, os); }
+        try (FileOutputStream os = new FileOutputStream(out)) { return b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, os); }
         catch (Exception e) { return false; }
         finally { b.recycle(); }
+    }
+
+    /**
+     * פעם אחת: הקטנת התמונות שכבר נשמרו (אמנים ואלבומים) לגודל החדש. שם הקובץ נשאר, כך שהקישורים לא משתנים.
+     * נכתב קודם לקובץ זמני ורק אז מחליף, כך שהפסקה באמצע לא משאירה תמונה פגומה.
+     */
+    @PluginMethod
+    public void shrinkImages(PluginCall call) {
+        final android.content.Context ctx = getContext();
+        new Thread(() -> {
+            long before = 0, after = 0; int count = 0, shrunk = 0;
+            for (String dirName : new String[] { "artists", "art" }) {
+                File[] files = new File(ctx.getFilesDir(), dirName).listFiles();
+                if (files == null) continue;
+                for (File f : files) {
+                    if (!f.isFile() || f.getName().endsWith(".tmp") || f.getName().endsWith(".none")) continue;
+                    count++;
+                    long len = f.length();
+                    before += len;
+                    if (len <= 90 * 1024) { after += len; continue; }
+                    try {
+                        android.graphics.Bitmap b = decodeScaled(null, f.getAbsolutePath());
+                        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+                        if (b != null && saveJpeg(b, tmp) && tmp.length() > 0 && tmp.length() < len && tmp.renameTo(f)) { shrunk++; after += f.length(); }
+                        else { after += len; //noinspection ResultOfMethodCallIgnored
+                            tmp.delete(); }
+                    } catch (Throwable e) { after += len; }
+                }
+            }
+            JSObject r = new JSObject();
+            r.put("count", count); r.put("shrunk", shrunk); r.put("before", before); r.put("after", after);
+            call.resolve(r);
+        }).start();
     }
 
     /* ------------------- שמירת קובץ טקסט בתיקיית ההורדות (סנכרון סימונים למחשב) ------------------- */

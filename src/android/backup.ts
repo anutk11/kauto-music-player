@@ -115,3 +115,25 @@ export async function readLines(io: BackupIO, name: string, onLines: (lines: str
   if (carry.trim()) await onLines([carry])
   return true
 }
+
+/** float32 -> float16 (עיגול לקרוב), לגיבוי בחצי מקום. הדיוק (בערך 1/1000 יחסי) לא משנה את הדמיון בין שירים */
+export function f32ToF16(src: ArrayBuffer): ArrayBuffer {
+  const f = new Float32Array(src), out = new Uint16Array(f.length)
+  const fb = new Float32Array(1), ib = new Uint32Array(fb.buffer)
+  for (let i = 0; i < f.length; i++) {
+    fb[0] = f[i]; const x = ib[0]
+    const sign = (x >>> 16) & 0x8000, e = (x >>> 23) & 0xff, m = x & 0x7fffff
+    let h: number
+    if (e === 0xff) h = sign | 0x7c00 | (m ? 0x200 : 0) // אינסוף / NaN
+    else {
+      const ne = e - 127 + 15
+      if (ne >= 0x1f) h = sign | 0x7c00
+      else if (ne <= 0) {
+        if (ne < -10) h = sign
+        else { const mm = (m | 0x800000) >> (1 - ne); h = sign | ((mm + 0x1000) >> 13) }
+      } else { h = sign | (ne << 10) | (m >> 13); if (m & 0x1000) h++ } // עיגול
+    }
+    out[i] = h
+  }
+  return out.buffer
+}
