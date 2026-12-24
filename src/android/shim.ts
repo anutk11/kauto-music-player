@@ -1653,18 +1653,7 @@ const bootT: [string, number][] = []
 const bootMark = (name: string) => bootT.push([name, Math.round(performance.now())])
 export async function installAndroidApi() {
   bootMark('התחלה')
-  loadState()
-  const big0 = await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
-  bootMark('בדיקת שחזור')
-  await loadBig(big0)
-  bootMark('מצב')
-  try { void (navigator as any).storage?.persist?.() } catch { /* ignore */ } // מבקשים מהמערכת לא למחוק את האחסון
-  let visT: number | undefined
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { void backupState(); void writePhoneMarksToCard().catch(() => {}); return }
-    // חזרה לאפליקציה: אולי הכרטיס עודכן במחשב בינתיים
-    window.clearTimeout(visT); visT = window.setTimeout(() => { void checkCardSync() }, 1500)
-  })
+  // החיבור למסך מוגדר מיד (לפני כל המתנה), כדי שקוד המסך יוכל להיטען במקביל לטעינת הנתונים
   ;(window as any).electronAPI = api
   ;(window as any).__kauto = {
     isAndroid: true,
@@ -1679,6 +1668,18 @@ export async function installAndroidApi() {
     getVolumeSkip: () => Native.getVolumeSkip().then((r) => r.on).catch(() => false),
     minimize: () => CapApp.minimizeApp(),
   }
+  loadState()
+  const big0 = await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
+  bootMark('בדיקת שחזור')
+  await loadBig(big0)
+  bootMark('מצב')
+  try { void (navigator as any).storage?.persist?.() } catch { /* ignore */ } // מבקשים מהמערכת לא למחוק את האחסון
+  let visT: number | undefined
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { void backupState(); void writePhoneMarksToCard().catch(() => {}); return }
+    // חזרה לאפליקציה: אולי הכרטיס עודכן במחשב בינתיים
+    window.clearTimeout(visT); visT = window.setTimeout(() => { void checkCardSync() }, 1500)
+  })
   Native.addListener?.('media', (e) => window.dispatchEvent(new CustomEvent('kauto-media', { detail: e.action })))
   Native.addListener?.('analysis', (e) => { onNativeAnalysis(e) })
   Native.addListener?.('openFile', (e) => { onOpenedFile(e) })
