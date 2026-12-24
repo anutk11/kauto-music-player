@@ -484,23 +484,32 @@ const under = (p: string, dir: string) => { const a = np(p), b = np(dir); return
 function rebuild() {
   const display = new Map<string, string>(), nkCache = new Map<string, string>() // שם אמן -> מפתח (פעם אחת לכל שם, לא לכל שיר)
   const list: Track[] = []
+  // תיקיות שמסוננות/נכללות: מנורמלות פעם אחת (ולא בכל שיר)
+  const exc = st.excluded.map((d) => np(d)), inc = incl()?.map((d) => np(d)) ?? null
+  const inDir = (p: string, d: string) => p === d || p.startsWith(d + '/')
   for (const r of raw) {
-    if (st.excluded.some((e) => under(r.path, e))) continue
-    if (incl() && !incl()!.some((f) => under(r.path, f))) continue
-    const base = r.path.slice(r.path.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '')
+    if (exc.length || inc) {
+      const p = np(r.path)
+      if (exc.some((d) => inDir(p, d))) continue
+      if (inc && !inc.some((d) => inDir(p, d))) continue
+    }
     const nm = (st.trackArtist[r.id] ?? r.artist ?? '').trim() || UNKNOWN
     let nk = nkCache.get(nm); if (nk === undefined) { nk = normKey(nm) || normKey(UNKNOWN); nkCache.set(nm, nk) }
     const key = resolve(nk)
     if (!display.has(key)) display.set(key, nm)
     if (!st.artistIds[key]) st.artistIds[key] = st.nextArtistId++
-    list.push({ id: r.id, title: (r.title || '').trim() || base, artist_id: st.artistIds[key], artist_name: '', album: r.album || 'סינגל/לא ידוע', file_path: r.path, duration: r.durationSec || 0, replay_gain: null, track_no: r.trackNo || null, added_at: r.addedAt })
+    list.push({ id: r.id, title: (r.title || '').trim() || r.path.slice(r.path.lastIndexOf('/') + 1).replace(/\.[^.]+$/, ''), artist_id: st.artistIds[key], artist_name: '', album: r.album || 'סינגל/לא ידוע', file_path: r.path, duration: r.durationSec || 0, replay_gain: null, track_no: r.trackNo || null, added_at: r.addedAt })
   }
+  bootSub(`  לולאת שירים (${raw.length})`)
   keyOfId = new Map(Object.entries(st.artistIds).map(([k, id]) => [id, k]))
-  const nameOf = (id: number) => { const k = keyOfId.get(id)!; return st.names[k] || display.get(k) || UNKNOWN }
+  const nameCache = new Map<number, string>()
+  const nameOf = (id: number) => { let v = nameCache.get(id); if (v === undefined) { const k = keyOfId.get(id)!; v = st.names[k] || display.get(k) || UNKNOWN; nameCache.set(id, v) } return v }
   const counts = new Map<number, number>()
   for (const t of list) { t.artist_name = nameOf(t.artist_id); counts.set(t.artist_id, (counts.get(t.artist_id) || 0) + 1) }
   tracks = list; byId = new Map(list.map((t) => [t.id, t]))
+  bootSub('  שמות ומונים')
   artists = [...counts.entries()].map(([id, c]) => ({ id, name: nameOf(id), image_path: imgPathOf(id), image_source: null, track_count: c })).sort((a, b) => collator.compare(a.name, b.name))
+  bootSub(`  מיון אמנים (${artists.length})`)
   dirIdx = null
   // פלייליסטים שהצביעו על אמן שמוזג: מעבירים ליעד
   for (const p of st.playlists) p.artist_ids = [...new Set(p.artist_ids.map((a) => { const k = keyOfId.get(a); const t = k ? st.artistIds[resolve(k)] : a; return t ?? a }))]
@@ -554,7 +563,12 @@ async function loadScanCache(): Promise<boolean> {
     if (!c || c.v !== 2 || !c.json) return false
     const rows: any[][] = JSON.parse(c.json)
     if (!rows.length) return false
-    const list = rows.map((r) => { const o: any = {}; SCAN_FIELDS.forEach((f, i) => { o[f] = r[i] }); return o as RawTrack })
+    const list = rows.map((r) => {
+      const o: any = {}; SCAN_FIELDS.forEach((f, i) => { o[f] = r[i] })
+      // הנתיב המנורמל כבר נמצא בתוך המפתח השמור ("גודל|נתיב"), כך שלא צריך לחשב אותו שוב (זה יקר בפתיחה)
+      if (o._k) { const j = o._k.indexOf('|'); if (j > 0 && !npCache.has(o.path)) npCache.set(o.path, o._k.slice(j + 1)) }
+      return o as RawTrack
+    })
     bootSub('פענוח הרשימה')
     await applyScan(list)
     shownSig = c.sig
