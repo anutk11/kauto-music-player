@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 
 // מסך מעבדה (ניסיוני): סריקת שירים למנוע ההמלצות. שלב 1 - בקרות סריקה, התקדמות, שירים ארוכים ושגיאות.
 type Prog = { running: boolean; done: number; skipped: number; errors: number; total: number; perMinute: number; etaMinutes: number | null; current: string | null; message: string | null };
-type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number; harmony?: number; live?: number }; autoScan: boolean; liveScan?: boolean; progress: Prog };
+type Summary = { skippedShort: number; modelFound: boolean; algoVersion: string; maxSeconds: number; totalTracks: number; done: number; skippedLong: number; errors: number; excludedFromRadio: number; pending: { fresh: number; errors: number; outdated: number; upgradable?: number; tags?: number; harmony?: number; live?: number; flow?: number }; autoScan: boolean; liveScan?: boolean; algoUpgrade?: boolean; heads?: { files: string[]; loaded: string[]; errors: { file: string; error: string }[]; dir: string | null }; progress: Prog };
 type Row = { id: number; title: string; duration: number; error?: string; artist_name?: string };
 
 const api = () => (window as any).electronAPI;
@@ -64,7 +64,7 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
 
       {sum?.pending && (
         <div className="bg-[#181818] rounded-lg px-4 py-3 mb-3 text-sm flex flex-wrap items-center gap-x-5 gap-y-2">
-          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated}{sum.pending.harmony ? ` · השלמת פרופיל הרמוני ${sum.pending.harmony}` : ''}{sum.pending.live ? ` · בדיקת הופעות ${sum.pending.live}` : ''})</span></span>
+          <span>ממתינים לסריקה: <b>{sum.pending.fresh + sum.pending.errors + sum.pending.outdated}</b> <span className="text-xs text-[#b3b3b3]">(חדשים {sum.pending.fresh} · שגיאות לניסיון חוזר {sum.pending.errors} · גרסה ישנה {sum.pending.outdated}{sum.pending.harmony ? ` · השלמת פרופיל הרמוני ${sum.pending.harmony}` : ''}{sum.pending.live ? ` · בדיקת הופעות ${sum.pending.live}` : ''}{sum.pending.flow ? ` · קצב ומעברים ${sum.pending.flow}` : ''})</span></span>
           <label className="flex items-center gap-2 cursor-pointer text-xs text-[#b3b3b3]"><input type="checkbox" checked={!!sum.autoScan} onChange={async (e) => { await api().recSetAutoScan(e.target.checked); setSum(await api().recSummary()); }} className="accent-[#1ed760]" /> סרוק אוטומטית שירים חדשים אחרי הוספה או ריענון</label>
         </div>
       )}
@@ -76,6 +76,15 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
         </div>
       )}
 
+      {sum?.heads && (
+        <div className="bg-[#181818] rounded-lg px-4 py-3 mb-3 text-xs text-[#b3b3b3]">
+          <span className="text-white font-bold">סיווגים נוספים (מצב רוח, קול וכו'): </span>
+          {sum.heads.files.length
+            ? <>נמצאו {sum.heads.files.length} קבצים{sum.heads.loaded.length ? ` (נטענו: ${sum.heads.loaded.join(', ')})` : ' (ייטענו בסריקה הבאה)'}</>
+            : <>אין. כדי להוסיף: שים קבצי ‎.pb‎ ו-‎.json‎ בתיקייה <span dir="ltr" className="text-white">{sum.heads.dir || 'models/heads'}</span></>}
+          {sum.heads.errors.map((e) => <div key={e.file} className="text-[#f3727f]">{e.file}: {e.error}</div>)}
+        </div>
+      )}
       {sum && sum.skippedShort > 0 && <div className="text-[11px] text-[#b3b3b3] -mt-4 mb-4">{sum.skippedShort} קבצים קצרים מדי (כנראה לא שירים) דולגו.</div>}
       <div className="bg-[#181818] rounded-lg p-4 mb-6">
         <div className="flex items-center gap-3 mb-3 flex-wrap">
@@ -91,6 +100,12 @@ export default function Lab({ onPlay }: { onPlay: (t: any) => void }) {
             <span>בדיקת הופעות גם בשירים שכבר נותחו (רעש קהל, מחיאות כפיים). פענוח בלבד, בערך שנייה לשיר. שירים חדשים נבדקים תמיד, בלי זמן נוסף. בלי הבדיקה, הזיהוי נעשה לפי השם וצליל השיר שכבר נותח</span>
           </label>
         )}
+        {sum && (sum.pending?.upgradable || sum.pending?.tags || sum.algoUpgrade) ? (
+          <label className="flex items-start gap-2 cursor-pointer text-xs text-[#b3b3b3] mb-3">
+            <input type="checkbox" disabled={running} checked={!!sum.algoUpgrade} onChange={async (e) => { setSum(await api().recSetAlgoUpgrade(e.target.checked)); }} className="accent-[#1ed760] mt-0.5" />
+            <span><b className="text-white">שדרוג הניתוח: בחירת קטעים חכמה{sum.heads?.files.length ? ' וסיווגים נוספים' : ''}</b> ({sum.pending?.upgradable ?? 0} שירים מהגרסה הקודמת{sum.pending?.tags ? `, ${sum.pending.tags} בלי הסיווגים הנוספים` : ''}). הסריקה תנתח מחדש גם אותם, רק מגוף השיר (בלי שקט, פתיחה, דעיכה והפסקות), כך שהדמיון בין שירים מדויק יותר. לוקח כמו ניתוח רגיל; אפשר לעצור ולהמשיך מתי שרוצים, והתור החכם ממשיך לעבוד כל הזמן.</span>
+          </label>
+        ) : null}
         {p && p.total > 0 && (
           <>
             <div className="h-1.5 bg-[#333] rounded overflow-hidden mb-2"><div className="h-full bg-[#1ed760]" style={{ width: `${(finished / p.total) * 100}%` }} /></div>

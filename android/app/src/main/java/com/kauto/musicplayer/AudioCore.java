@@ -127,6 +127,42 @@ public final class AudioCore {
         return java.util.Arrays.copyOf(tmp, m);
     }
 
+    /** בחירת קטעים חכמה (גרסה 2), זהה ל-patchStartsSmart ב-core.ts */
+    public static int[] patchStartsSmart(float[] samples, int n, int count) {
+        int nFrames = frameCount(n), last = nFrames - PATCH;
+        if (last < 0) return new int[0];
+        int W = n / 800;
+        if (count <= 1 || W < 160) return patchStarts(nFrames, count);
+        double[] db = new double[W];
+        for (int w = 0; w < W; w++) { double e = 0; int o = w * 800; for (int i = 0; i < 800; i++) { double x = samples[o + i]; e += x * x; } db[w] = 10 * Math.log10(e / 800 + 1e-10); }
+        double[] sorted = db.clone(); java.util.Arrays.sort(sorted);
+        double ref = sorted[(int) Math.floor(0.95 * (W - 1))];
+        if (ref < -70) return patchStarts(nFrames, count);
+        double thr = Math.max(ref - 40, -70);
+        int a = 0; while (a < W && db[a] < thr) a++;
+        int b = W - 1; while (b > a && db[b] < thr) b--;
+        long aS = (long) a * 800, bS = (long) (b + 1) * 800;
+        long trim = Math.min((long) Math.floor(0.05 * (bS - aS)), 10L * SAMPLE_RATE);
+        int lo = (int) Math.floor((aS + trim) / (double) HOP), hi = Math.min(last, (int) Math.floor((bS - trim) / (double) HOP) - PATCH);
+        if (hi - lo < PATCH * 2) return patchStarts(nFrames, count);
+        int m = (int) Math.floor(count * 1.25 + 0.5);
+        final int[] cs = new int[m]; final double[] ce = new double[m];
+        for (int k = 0; k < m; k++) {
+            int st = lo + (int) Math.floor(((double) k * (hi - lo)) / (m - 1) + 0.5);
+            int w0 = (int) Math.floor(((double) st * HOP) / 800), w1 = Math.min(W - 1, (int) Math.floor(((double) (st + PATCH) * HOP) / 800));
+            double e = 0; for (int w = w0; w <= w1; w++) e += db[w];
+            cs[k] = st; ce[k] = e / (w1 - w0 + 1);
+        }
+        Integer[] ord = new Integer[m];
+        for (int k = 0; k < m; k++) ord[k] = k;
+        java.util.Arrays.sort(ord, (x, y) -> ce[x] != ce[y] ? Double.compare(ce[x], ce[y]) : Integer.compare(x, y));
+        boolean[] drop = new boolean[m];
+        for (int k = 0; k < m - count; k++) drop[ord[k]] = true;
+        int[] tmp = new int[m]; int c = 0;
+        for (int k = 0; k < m; k++) if (!drop[k] && (c == 0 || cs[k] != tmp[c - 1])) tmp[c++] = cs[k];
+        return java.util.Arrays.copyOf(tmp, c);
+    }
+
     /** קטע mel בודד [128*96] לתוך out, מהמיקום outOffset */
     public static void buildPatch(float[] samples, int n, int startFrame, Mel mel, float[] out, int outOffset) {
         float[] fbuf = new float[FRAME];
@@ -449,5 +485,95 @@ public final class AudioCore {
             if (flat[t] > 0.3 && rel > -40) noise++;
         }
         return new double[] { cnt > 0 ? noise / cnt : 0, act > 0 ? f / act : 0, act > 0 ? h / act : 0, xc > 0 ? x / xc : 0 };
+    }
+
+    /* ------------------------- זרימה (זהה ל-flow.ts) ------------------------- */
+    public static final int FLOW_DIMS = 8;
+
+    private static double medianOf(double[] a, int from, int to) {
+        if (to <= from) return 0;
+        double[] s = java.util.Arrays.copyOfRange(a, from, to);
+        java.util.Arrays.sort(s);
+        return s[(s.length - 1) >> 1];
+    }
+
+    /** [התחלה, סוף אמיתי, תחילת הדעיכה, קצב, ביטחון, עוצמת הגוף, התחלה ביחס לגוף, סוף ביחס לגוף]; null לשיר קצר/שקט */
+    public static float[] flowFeatures(float[] samples, int n) {
+        final int WIN = 800;
+        int W = n / WIN;
+        if (W < 160) return null;
+        double[] db = new double[W];
+        for (int w = 0; w < W; w++) {
+            double e = 0; int o = w * WIN;
+            for (int i = 0; i < WIN; i++) { double x = samples[o + i]; e += x * x; }
+            db[w] = 10 * Math.log10(e / WIN + 1e-10);
+        }
+        double[] sorted = db.clone(); java.util.Arrays.sort(sorted);
+        double ref = sorted[(int) Math.floor(0.95 * (W - 1))];
+        if (ref < -70) return null;
+        double thr = Math.max(ref - 40, -70);
+        int a = 0; while (a < W && db[a] < thr) a++;
+        int b = W - 1; while (b > a && db[b] < thr) b--;
+        if (b - a < 100) return null;
+        double start = a * (double) WIN / SAMPLE_RATE, end = (b + 1) * (double) WIN / SAMPLE_RATE;
+        double body = medianOf(db, a, b + 1);
+        final int S = 20;
+        double[] sm = new double[W];
+        double acc = 0;
+        for (int w = 0; w < W; w++) { acc += db[w]; if (w >= S) acc -= db[w - S]; sm[w] = acc / Math.min(w + 1, S); }
+        int lim = Math.max(a, b - 600);
+        double bodyS = medianOf(sm, Math.min(a + S, b), b + 1);
+        int f = b;
+        while (f > lim && sm[f] < bodyS - 6) f--;
+        if (f < b) { int lim2 = Math.max(lim, f - 240); int g = f; while (g > lim2 && sm[g] < bodyS - 1.5) g--; f = g; }
+        f = Math.max(a, Math.min(b, f - (S >> 1)));
+        double fade = f * (double) WIN / SAMPLE_RATE;
+        if (end - fade < 1.5) fade = end;
+        int ten = 200;
+        double introRel = medianOf(db, a, Math.min(b + 1, a + ten)) - body;
+        int fi = (int) Math.round(fade * SAMPLE_RATE / WIN);
+        int to = Math.min(fi, b + 1);
+        double outroRel = medianOf(db, Math.max(a, to - ten), Math.max(a + 1, to)) - body;
+        double[] tp = tempo(samples, a * WIN, (b + 1) * WIN);
+        return new float[] { (float) start, (float) end, (float) fade, (float) tp[0], (float) tp[1], (float) body, (float) introRel, (float) outroRel };
+    }
+
+    private static double[] tempo(float[] samples, int from, int to) {
+        final int OHOP = 256, OWIN = 512;
+        int maxLen = 60 * SAMPLE_RATE;
+        if (to - from > maxLen) { int mid = (from + to) >> 1; from = mid - (maxLen >> 1); to = from + maxLen; }
+        int T = (int) Math.floor((to - from - OWIN) / (double) OHOP);
+        if (T < 400) return new double[] { 0, 0 };
+        double[] le = new double[T];
+        for (int t = 0; t < T; t++) {
+            int o = from + t * OHOP; double e = 0;
+            for (int i = 1; i < OWIN; i++) { double d = samples[o + i] - samples[o + i - 1]; e += d * d; }
+            le[t] = Math.log(e + 1e-9);
+        }
+        double[] on = new double[T];
+        for (int t = 1; t < T; t++) on[t] = Math.max(0, le[t] - le[t - 1]);
+        final int M = 16;
+        double[] det = new double[T];
+        double s = 0;
+        for (int t = 0; t < T; t++) { s += on[t]; if (t >= M) s -= on[t - M]; det[t] = on[t] - s / Math.min(t + 1, M); }
+        double e0 = 0;
+        for (int t = 0; t < T; t++) e0 += det[t] * det[t];
+        if (e0 <= 0) return new double[] { 0, 0 };
+        double fps = SAMPLE_RATE / (double) OHOP;
+        int lo = (int) Math.floor(fps * 60 / 200), hi = (int) Math.ceil(fps * 60 / 60);
+        double[] ac = new double[hi + 2];
+        for (int L = lo - 1; L <= hi + 1; L++) { double x = 0; for (int t = L; t < T; t++) x += det[t] * det[t - L]; ac[L] = x / e0; }
+        int best = -1; double bw = Double.NEGATIVE_INFINITY;
+        for (int L = lo; L <= hi; L++) {
+            double bpm = 60 * fps / L;
+            double lg = Math.log(bpm / 120) / Math.log(2);
+            double w = ac[L] * Math.exp(-0.5 * lg * lg);
+            if (w > bw && ac[L] >= ac[L - 1] && ac[L] >= ac[L + 1]) { bw = w; best = L; }
+        }
+        if (best < 0) return new double[] { 0, 0 };
+        double y0 = ac[best - 1], y1 = ac[best], y2 = ac[best + 1], den = y0 - 2 * y1 + y2;
+        double off = den != 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / den)) : 0;
+        double bpm = 60 * fps / (best + off);
+        return new double[] { Math.round(bpm * 10) / 10.0, Math.max(0, Math.min(1, y1)) };
     }
 }

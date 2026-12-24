@@ -115,6 +115,29 @@ export function setupDB() {
       version INTEGER NOT NULL,
       feats BLOB
     );
+    CREATE TABLE IF NOT EXISTS track_tags (  -- סיווגים נוספים (מצב רוח, קול וכו'): JSON {ראש: [הסתברויות]}; sig = אילו ראשים היו בזמן הניתוח
+      track_id INTEGER PRIMARY KEY,
+      sig TEXT NOT NULL,
+      data TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_tags AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_tags WHERE track_id = OLD.id; END;
+    CREATE TABLE IF NOT EXISTS play_stats (  -- השמעות: כמה פעמים (30 שניות או חצי שיר), עד הסוף, דילוגים מהירים, ומתי לאחרונה
+      track_id INTEGER PRIMARY KEY,
+      plays INTEGER NOT NULL DEFAULT 0,
+      full_plays INTEGER NOT NULL DEFAULT 0,
+      quick_skips INTEGER NOT NULL DEFAULT 0,
+      last_played INTEGER
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_plays AFTER DELETE ON tracks
+      BEGIN DELETE FROM play_stats WHERE track_id = OLD.id; END;
+    CREATE TABLE IF NOT EXISTS track_flow (  -- "זרימה": התחלה/סוף אמיתיים, דעיכה, קצב ועוצמה (8 מספרים); NULL = נבדק ואין
+      track_id INTEGER PRIMARY KEY,
+      version INTEGER NOT NULL,
+      feats BLOB
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_flow AFTER DELETE ON tracks
+      BEGIN DELETE FROM track_flow WHERE track_id = OLD.id; END;
     CREATE TABLE IF NOT EXISTS rec_live (  -- סימון ידני: 1 = הופעה, 0 = לא הופעה (גובר על הזיהוי האוטומטי)
       track_id INTEGER PRIMARY KEY,
       live INTEGER NOT NULL
@@ -149,6 +172,16 @@ export function setupDB() {
       act_dev REAL NOT NULL,
       ts INTEGER NOT NULL
     );
+    -- שיר שנמחק מהספרייה: גם הלייק, "פחות אהוב", האשכול, הדילוגים וההצעות שלו נמחקים (אחרת נשארות שורות יתומות שמשפיעות על הלמידה)
+    CREATE TRIGGER IF NOT EXISTS trg_tracks_delete_prefs AFTER DELETE ON tracks
+      BEGIN
+        DELETE FROM rec_likes WHERE track_id = OLD.id;
+        DELETE FROM rec_dislikes WHERE kind = 'track' AND id = OLD.id;
+        DELETE FROM track_cluster WHERE track_id = OLD.id;
+        DELETE FROM rec_skips WHERE track_id = OLD.id;
+        DELETE FROM rec_picks WHERE track_id = OLD.id;
+        DELETE FROM rec_feedback WHERE track_id = OLD.id;
+      END;
     CREATE TABLE IF NOT EXISTS rec_settings (
       key TEXT PRIMARY KEY,
       value TEXT

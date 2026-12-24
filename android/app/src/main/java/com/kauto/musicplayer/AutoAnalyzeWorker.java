@@ -86,7 +86,7 @@ public class AutoAnalyzeWorker extends Worker {
         Context c = getApplicationContext();
         if (!enabled(c) || !AnalysisService.modelFile(c).exists() || !todoFile(c).exists()) return Result.success();
         synchronized (AnalysisService.LOCK) {
-            if (AnalysisService.running) return Result.success(); // ניתוח ידני רץ כבר
+            if (AnalysisService.running || AnalysisService.waiting) return Result.success(); // ניתוח ידני רץ כבר, או מחכה להתחיל
             AnalysisService.running = true;
         }
         active = true;
@@ -113,22 +113,25 @@ public class AutoAnalyzeWorker extends Worker {
             if (left == 0) return Result.success();
             MediaLibraryPlugin.emitAnalysis();
             OrtEnvironment env = OrtEnvironment.getEnvironment();
-            session = AnalysisService.openSession(env, AnalysisService.modelFile(c), 2);
-            AudioCore.Mel mel = new AudioCore.Mel();
-            long lastUi = 0;
-            for (int i = 0; i < list.length(); i++) {
-                if (isStopped() || AnalysisService.stopRequested || System.currentTimeMillis() > deadline || !enabled(c)) break;
-                JSONObject t = list.getJSONObject(i);
-                String key = t.optString("key");
-                if (skip.contains(key)) continue;
-                AnalysisService.current = t.optString("title", "");
-                JSONObject r = AnalysisService.analyzeOne(env, session, mel, t, maxSeconds, patches);
-                AnalysisService.appendResult(c, r);
-                appendDone(c, key);
-                if (!"done".equals(r.optString("status"))) AnalysisService.failed++;
-                AnalysisService.done++;
-                long now = System.currentTimeMillis();
-                if (now - lastUi > 1500) { lastUi = now; MediaLibraryPlugin.emitAnalysis(); }
+            final OrtSession[] ses = { AnalysisService.openBestSession(c, env) };
+            java.util.List<JSONObject> items = new java.util.ArrayList<>();
+            for (int i = 0; i < list.length(); i++) { JSONObject t = list.getJSONObject(i); if (!skip.contains(t.optString("key"))) items.add(t); }
+            final long[] lastUi = { 0 };
+            try {
+                AnalysisService.analyzeAll(c, env, ses, items, maxSeconds, patches, new AnalysisService.Sink() {
+                    public boolean stop() { return isStopped() || AnalysisService.stopRequested || System.currentTimeMillis() > deadline || !enabled(c); }
+                    public void result(JSONObject t, JSONObject r) {
+                        AnalysisService.appendResult(c, r);
+                        appendDone(c, t.optString("key"));
+                        String st = r.optString("status");
+                        if (!"done".equals(st) && !"flow".equals(st)) AnalysisService.failed++;
+                        AnalysisService.done++;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi[0] > 1500) { lastUi[0] = now; MediaLibraryPlugin.emitAnalysis(); }
+                    }
+                });
+            } finally {
+                session = ses[0];
             }
             AnalysisService.state = "idle";
         } catch (Throwable e) {

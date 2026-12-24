@@ -4,7 +4,13 @@
  * כך אפשר לתרגם את הקובץ הזה כמעט שורה-שורה ל-Kotlin (ראה SPEC.md ב-stage0).
  */
 
-export const ALGO_VERSION = 'effnet-discogs-bsdynamic-1/mel-v1'
+// v2: בחירת קטעים חכמה (patchStartsSmart). v1: קטעים במרווחים שווים לאורך כל הקובץ.
+// ניתוח מגרסה קודמת עדיין שמיש (התור החכם משתמש בשתיהן יחד) ומשודרג רק כשמבקשים
+export const ALGO_VERSION = 'effnet-discogs-bsdynamic-1/mel-v2'
+export const LEGACY_ALGOS = ['effnet-discogs-bsdynamic-1/mel-v1']
+export const USABLE_ALGOS = [ALGO_VERSION, ...LEGACY_ALGOS]
+/** "?, ?" לשאילתות IN על הגרסאות השמישות */
+export const USABLE_IN = USABLE_ALGOS.map(() => '?').join(', ')
 export const SAMPLE_RATE = 16000
 export const FRAME = 512
 export const HOP = 256
@@ -107,6 +113,39 @@ export function patchStarts(nFrames: number, count: number): number[] {
   return raw.filter((v, i) => i === 0 || v !== raw[i - 1]) // שיר קצר: בלי קטעים כפולים
 }
 
+/**
+ * בחירת קטעים חכמה (גרסה 2): רק מהחלק שבו יש צליל (בלי שקט בהתחלה ובסוף), בלי 5% הראשונים והאחרונים שלו (עד 10 שניות:
+ * פתיחה ודעיכה), ומתוך 25% יותר מועמדים במרווחים שווים - בלי השקטים ביותר (הפסקות, דיבור, מעברים).
+ * כך הווקטור מייצג את גוף השיר. לשיר קצר או שקט - כמו patchStarts. המימוש זהה בטלפון: AudioCore.patchStartsSmart.
+ */
+export function patchStartsSmart(samples: Float32Array, count: number): number[] {
+  const n = samples.length, nFrames = frameCount(n), last = nFrames - PATCH
+  if (last < 0) return []
+  const W = Math.floor(n / 800)
+  if (count <= 1 || W < 160) return patchStarts(nFrames, count)
+  const db = new Float64Array(W)
+  for (let w = 0; w < W; w++) { let e = 0; const o = w * 800; for (let i = 0; i < 800; i++) { const x = samples[o + i]; e += x * x } db[w] = 10 * Math.log10(e / 800 + 1e-10) }
+  const sorted = Array.from(db).sort((x, y) => x - y), ref = sorted[Math.floor(0.95 * (W - 1))]
+  if (ref < -70) return patchStarts(nFrames, count)
+  const thr = Math.max(ref - 40, -70)
+  let a = 0; while (a < W && db[a] < thr) a++
+  let b = W - 1; while (b > a && db[b] < thr) b--
+  const aS = a * 800, bS = (b + 1) * 800, trim = Math.min(Math.floor(0.05 * (bS - aS)), 10 * SAMPLE_RATE)
+  const lo = Math.floor((aS + trim) / HOP), hi = Math.min(last, Math.floor((bS - trim) / HOP) - PATCH)
+  if (hi - lo < PATCH * 2) return patchStarts(nFrames, count)
+  const m = Math.round(count * 1.25)
+  const cand: { s: number; e: number; k: number }[] = []
+  for (let k = 0; k < m; k++) {
+    const s = lo + Math.round((k * (hi - lo)) / (m - 1))
+    const w0 = Math.floor((s * HOP) / 800), w1 = Math.min(W - 1, Math.floor(((s + PATCH) * HOP) / 800))
+    let e = 0; for (let w = w0; w <= w1; w++) e += db[w]
+    cand.push({ s, e: e / (w1 - w0 + 1), k })
+  }
+  const drop = new Set(cand.slice().sort((x, y) => x.e - y.e || x.k - y.k).slice(0, m - count).map((c) => c.k))
+  const kept = cand.filter((c) => !drop.has(c.k)).map((c) => c.s)
+  return kept.filter((v, i) => i === 0 || v !== kept[i - 1])
+}
+
 /** בונה קטע mel בודד [128*96], מחשב רק את הפריימים שצריך */
 export function buildPatch(samples: Float32Array, startFrame: number, mel: (f: Float32Array) => Float32Array): Float32Array {
   const out = new Float32Array(PATCH * BANDS)
@@ -139,7 +178,9 @@ export function isTooLong(durationSec: number | null | undefined, thresholdSec: 
   return !!durationSec && durationSec > thresholdSec
 }
 
-const MIX_RE = /מחרוזת|מדלי|מיקס|\b(medley|mashup|mix|megamix|set|non-?stop)\b/i
+// "set" ו-"mix" לבד הם מילים נפוצות בשירים רגילים ("Set Fire to the Rain", "(Radio Mix)"), לכן רק בצירופים שמעידים על מחרוזת/סט
+// "מיקס" אבל לא "רמיקס" (רמיקס הוא שיר בודד)
+const MIX_RE = /מחרוזת|מדלי|(?<!ר)מיקס|\b(medley|mashup|megamix|mixtape|non-?stop|(?:dj|live|full|continuous) (?:set|mix)|mixed by)\b/i
 /** שם שנראה כמחרוזת/מיקס: יוצא מהרדיו בלבד (עדיין נסרק) */
 export function looksLikeMix(title: string): boolean {
   return MIX_RE.test(title)
