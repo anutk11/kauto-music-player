@@ -518,6 +518,35 @@ async function doScanDevice(): Promise<boolean> {
   const perm = await Native.ensurePermission()
   if (!perm.granted) return false
   const fresh = (await Native.scan()).tracks
+  const sig = scanSig(fresh)
+  // אותה ספרייה בדיוק כמו מה שכבר מוצג (מהרשימה השמורה): אין מה לעדכן
+  if (sig === shownSig && raw.length) { lastScanChanged = false; return true }
+  await applyScan(fresh)
+  shownSig = sig; lastScanChanged = true
+  // הרשימה נשמרת לפתיחה הבאה (המסך יופיע מיד ממנה, והסריקה תרוץ ברקע)
+  void idbSet(SCAN_CACHE, { v: 1, sig, tracks: fresh }).catch(() => {})
+  return true
+}
+/* רשימת השירים מהסריקה האחרונה: הפתיחה מציגה אותה מיד, והסריקה החדשה רצה ברקע ומעדכנת רק אם משהו השתנה */
+const SCAN_CACHE = 'scan-cache'
+let shownSig = '', lastScanChanged = false
+/** חתימה של הספרייה (מספר, גודל, נתיב, שם, אמן וכו' של כל שיר): שינוי בכל אחד מהם משנה אותה */
+function scanSig(list: RawTrack[]): string {
+  let h = 2166136261 >>> 0
+  const add = (x: string) => { for (let i = 0; i < x.length; i++) { h ^= x.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0 } }
+  for (const t of list) add(`${t.id}|${t.size}|${t.path}|${t.title}|${t.artist}|${t.album}|${t.durationSec}|${t.trackNo}\n`)
+  return list.length + ':' + h.toString(36)
+}
+async function loadScanCache(): Promise<boolean> {
+  try {
+    const c = await idbGet(SCAN_CACHE)
+    if (!c?.tracks?.length || c.v !== 1) return false
+    await applyScan(c.tracks)
+    shownSig = c.sig
+    return true
+  } catch { return false }
+}
+async function applyScan(fresh: RawTrack[]) {
   // נתונים מגרסה קודמת (לפי מספר): המספרים שלהם שייכים לספרייה הנוכחית, לכן מומרים לפי הסריקה החדשה
   const keyed = pendingKeyed ?? currentKeyed(legacyIds ? fresh : raw)
   const fps = async (paths: string[]) => {
@@ -535,7 +564,6 @@ async function doScanDevice(): Promise<boolean> {
   invalidateIndex(true) // מספרי השירים יכלו להשתנות: האינדקס של התור החכם נבנה מחדש
   save()
   loadArtistImages().catch(() => {})
-  return true
 }
 
 /* ----------------------------- תמונות אמנים ----------------------------- */
@@ -1641,8 +1669,22 @@ export async function installAndroidApi() {
   Native.addListener?.('analysis', (e) => { onNativeAnalysis(e) })
   Native.addListener?.('openFile', (e) => { onOpenedFile(e) })
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
-  try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
-  bootMark('סריקת הספרייה')
+  // המסך מופיע מיד מהרשימה השמורה; הסריקה החדשה רצה ברקע ומעדכנת את המסך רק אם משהו השתנה.
+  // בלי רשימה שמורה (פעם ראשונה): סורקים כרגיל לפני הצגת המסך
+  const cached = await loadScanCache()
+  if (cached) {
+    bootMark('ספרייה שמורה')
+    window.setTimeout(() => {
+      const t0 = performance.now()
+      void scanDevice().then(() => {
+        void restoreLog(`סריקה ברקע: ${Math.round(performance.now() - t0)}ms, ${lastScanChanged ? 'הספרייה השתנתה ועודכנה' : 'בלי שינוי'}`)
+        if (lastScanChanged) emitArtists()
+      }).catch(() => {})
+    }, 400)
+  } else {
+    try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
+    bootMark('סריקת הספרייה')
+  }
   await restorePhoneAnalysis()
   bootMark('בדיקת ניתוח הטלפון')
   // ברקע: גיבוי ראשון לנתונים שנוצרו לפני שהיה גיבוי
