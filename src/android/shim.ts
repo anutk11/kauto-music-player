@@ -550,10 +550,12 @@ async function saveScanCache(sig: string, list: RawTrack[]) {
 async function loadScanCache(): Promise<boolean> {
   try {
     const c = await idbGet(SCAN_CACHE)
+    bootSub('קריאת הרשימה')
     if (!c || c.v !== 2 || !c.json) return false
     const rows: any[][] = JSON.parse(c.json)
     if (!rows.length) return false
     const list = rows.map((r) => { const o: any = {}; SCAN_FIELDS.forEach((f, i) => { o[f] = r[i] }); return o as RawTrack })
+    bootSub('פענוח הרשימה')
     await applyScan(list)
     shownSig = c.sig
     return true
@@ -568,16 +570,21 @@ async function applyScan(fresh: RawTrack[]) {
     return out
   }
   const r = await attach(keyed, fresh.map((t) => ({ id: t.id, key: localKey(t), size: t.size, path: t.path })), fps)
+  bootSub('שיוך הנתונים')
   raw = fresh
   applyIdData(r.data)
   orphans = keysOf(r.orphans).size || Object.keys(r.orphans.fps).length ? r.orphans : null
   fpByKey = r.fps
   pendingKeyed = null; legacyIds = false
   rebuild()
+  bootSub('בניית אמנים')
   invalidateIndex(true) // מספרי השירים יכלו להשתנות: האינדקס של התור החכם נבנה מחדש
   save()
-  loadArtistImages().catch(() => {})
+  // תמונות האמנים נאספות אחרי שהמסך הראשון מוצג (לא מעכבות את הפתיחה)
+  if (bootFinished || !bootT.length) loadArtistImages().catch(() => {})
+  else imgAfterBoot = true
 }
+let imgAfterBoot = false
 
 /* ----------------------------- תמונות אמנים ----------------------------- */
 // נאספות ברקע: תמונה בתיקיית השירים (בשם האמן, folder, cover...) או התמונה שבתוך קובץ השיר. נשמרות מוקטנות ונזכרות
@@ -1651,6 +1658,9 @@ const api: Record<string, any> = {
 /** זמני הפתיחה (נרשמים ביומן, כדי לראות מה איטי) */
 const bootT: [string, number][] = []
 const bootMark = (name: string) => bootT.push([name, Math.round(performance.now())])
+let bootFinished = false
+/** מדידה פנימית של שלבים, רק בזמן הפתיחה */
+const bootSub = (name: string) => { if (!bootFinished && bootT.length) bootMark(name) }
 export async function installAndroidApi() {
   bootMark('התחלה')
   // החיבור למסך מוגדר מיד (לפני כל המתנה), כדי שקוד המסך יוכל להיטען במקביל לטעינת הנתונים
@@ -1723,7 +1733,8 @@ export async function installAndroidApi() {
 }
 /** נקרא כשהמסך הראשון מוצג: רושם ביומן כמה זמן לקח כל שלב בפתיחה */
 function bootDone() {
-  bootMark('מסך ראשון')
+  bootMark('מסך ראשון'); bootFinished = true
+  if (imgAfterBoot) { imgAfterBoot = false; window.setTimeout(() => loadArtistImages().catch(() => {}), 1500) }
   const parts: string[] = []
   for (let i = 1; i < bootT.length; i++) parts.push(`${bootT[i][0]} ${bootT[i][1] - bootT[i - 1][1]}ms`)
   void restoreLog(`פתיחה: ${bootT[bootT.length - 1][1]}ms מתחילת הטעינה (קוד ${bootT[0][1]}ms, ${parts.join(', ')})`)
