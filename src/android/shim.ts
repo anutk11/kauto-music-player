@@ -161,9 +161,10 @@ async function persist() {
   } catch (e) { saveError(e) }
 }
 /** בפתיחה: הנתונים הגדולים מ-IndexedDB (אם כבר הומרו), אחרת מצב "ישן" עד הסריקה הראשונה */
-async function loadBig() {
+async function loadBig(pre?: any) {
   let big: any = null
-  try { big = await idbGet(BIG) } catch { big = null }
+  if (pre !== undefined) big = pre
+  else try { big = await idbGet(BIG) } catch { big = null }
   if (big?.v === 2 && big.keyed) {
     pendingKeyed = big.keyed
     st.artImg = big.artImg || {}; st.localSkip = big.localSkip || {}; st.localErr = big.localErr || {}; plays = big.plays || {}
@@ -207,11 +208,13 @@ const ARCHIVE = 'analysis-archive.jsonl'
 let restoredMsg = ''
 const exists = async (name: string) => { try { return (await Native.backupRead({ name, offset: 0, length: 0 })).exists } catch { return false } }
 /** שלב א (לפני טעינת המצב): הגדרות וסימונים, והניתוח מהמחשב */
-async function restoreStateAndPc() {
-  if (!hasBackup()) return
+/** מחזיר את המצב הגדול שנקרא (כדי לא לקרוא אותו שוב מיד אחר כך), או undefined אם צריך לקרוא */
+async function restoreStateAndPc(): Promise<any> {
+  if (!hasBackup()) return undefined
   const parts: string[] = []
+  let big: any = undefined
   try {
-    const big = await idbGet(BIG).catch(() => null)
+    big = await idbGet(BIG).catch(() => null)
     // אנדרואיד יכול למחוק רק את המאגר (IndexedDB, למשל אחרי סגירה בכוח באמצע כתיבה) ולהשאיר את ההגדרות הקטנות.
     // במאגר נמצאים הסימונים והקישור בין שירי המחשב לשירי הטלפון, לכן משחזרים אותו בכל פעם שהוא חסר,
     // גם כשההגדרות הקטנות קיימות (ואותן משחזרים רק אם גם הן נמחקו)
@@ -224,7 +227,7 @@ async function restoreStateAndPc() {
           // ההגדרות הקטנות נשארו, אבל אם בינתיים נעלם מהן פרט הייבוא - לוקחים אותו מהגיבוי
           try { const cur = JSON.parse(localStorage.getItem(KEY) || '{}'); if (!cur.vec) { cur.vec = o.small.vec; localStorage.setItem(KEY, JSON.stringify(cur)) } } catch { /* */ }
         }
-        await idbSet(BIG, o.big); loadState()
+        await idbSet(BIG, o.big); big = o.big; loadState()
         parts.push(hadSmall ? 'הסימונים והקישור לניתוח מהמחשב' : 'הסימונים וההגדרות')
         await restoreLog(`שחזור מצב: המאגר היה חסר (ההגדרות הקטנות ${hadSmall ? 'נשארו' : 'נמחקו גם הן'})`)
       } else await restoreLog('המאגר חסר, ואין גיבוי מצב תקין')
@@ -235,7 +238,7 @@ async function restoreStateAndPc() {
     }
     let pc = false
     for (const k of PC_KEYS) {
-      if (await idbGet(k).catch(() => null)) continue
+      if (await idbHas(k).catch(() => false)) continue
       const b = await readBytes(io, `idb-${k}.bin`), o = b && unpack(b)
       if (o && 'v' in o) { await idbSet(k, o.v); if (o.v) pc = true }
     }
@@ -243,6 +246,7 @@ async function restoreStateAndPc() {
   } catch (e: any) { await restoreLog('שגיאה בשחזור: ' + String(e?.message || e)) }
   if (parts.length) await restoreLog('שוחזר: ' + parts.join(', '))
   restoredMsg = parts.join(', ')
+  return big
 }
 /** יומן שחזורים קבוע (בתיקייה של האפליקציה), כדי שאפשר יהיה לדעת מה קרה אם הנתונים ייעלמו שוב */
 async function restoreLog(msg: string) {
@@ -595,6 +599,8 @@ const byName = (a: Track, b: Track) => collator.compare(baseName(a.file_path), b
 const IDB = 'kauto_vectors'
 const idb = (): Promise<IDBDatabase> => new Promise((res, rej) => { const r = indexedDB.open(IDB, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error) })
 const idbGet = async (k: string) => { const d = await idb(); return new Promise<any>((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error) }) }
+/** האם מפתח קיים, בלי לקרוא את התוכן (הניתוח מהמחשב הוא עשרות מגה: קריאה שלו רק כדי לבדוק קיום מאטה את הפתיחה) */
+const idbHas = async (k: string) => { const d = await idb(); return new Promise<boolean>((res, rej) => { const q = d.transaction('kv').objectStore('kv').count(k); q.onsuccess = () => res(q.result > 0); q.onerror = () => rej(q.error) }) }
 const idbSet = async (k: string, v: any) => { const d = await idb(); return new Promise<void>((res, rej) => { const q = d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); q.onsuccess = () => res(); q.onerror = () => rej(q.error) }) }
 
 const DIMS = 1280, ACTS = 400, HARM = 24
@@ -1600,10 +1606,16 @@ const api: Record<string, any> = {
   recSetMaxSeconds: async () => null, recNeighbors: async () => ({ error: 'לא זמין בטלפון' }), recFind: async () => [], recDiagnose: async () => ({ error: 'לא זמין בטלפון' }), recSetWeights: async () => null, recSmoke: async () => null, recExport: async () => null,
 }
 
+/** זמני הפתיחה (נרשמים ביומן, כדי לראות מה איטי) */
+const bootT: [string, number][] = []
+const bootMark = (name: string) => bootT.push([name, Math.round(performance.now())])
 export async function installAndroidApi() {
+  bootMark('התחלה')
   loadState()
-  await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
-  await loadBig()
+  const big0 = await restoreStateAndPc()   // אם האחסון של הדפדפן נמחק: שחזור מהגיבוי לפני שהמצב נטען
+  bootMark('בדיקת שחזור')
+  await loadBig(big0)
+  bootMark('מצב')
   try { void (navigator as any).storage?.persist?.() } catch { /* ignore */ } // מבקשים מהמערכת לא למחוק את האחסון
   let visT: number | undefined
   document.addEventListener('visibilitychange', () => {
@@ -1614,6 +1626,7 @@ export async function installAndroidApi() {
   ;(window as any).electronAPI = api
   ;(window as any).__kauto = {
     isAndroid: true,
+    bootDone,
     mediaUrl: (p: string) => Capacitor.convertFileSrc(p.split('/').map(encodeURIComponent).join('/')),
     importAnalysis,
     restoredInfo: () => { const m = restoredMsg; restoredMsg = ''; return m },
@@ -1629,7 +1642,9 @@ export async function installAndroidApi() {
   Native.addListener?.('openFile', (e) => { onOpenedFile(e) })
   CapApp.addListener('backButton', () => window.dispatchEvent(new CustomEvent('kauto-back')))
   try { await scanDevice() } catch { /* בלי הרשאה: ספרייה ריקה, והמשתמש יתבקש מתוך הממשק */ }
+  bootMark('סריקת הספרייה')
   await restorePhoneAnalysis()
+  bootMark('בדיקת ניתוח הטלפון')
   // ברקע: גיבוי ראשון לנתונים שנוצרו לפני שהיה גיבוי
   window.setTimeout(() => { void (async () => {
     try { await backupPc(true); await seedArchive(); await backupState() } catch { /* ננסה בפתיחה הבאה */ }
@@ -1646,6 +1661,13 @@ export async function installAndroidApi() {
   })() }, 8000)
   // סנכרון דרך הכרטיס (אם הוגדר): בדיקה כמה שניות אחרי הפתיחה
   window.setTimeout(() => { void checkCardSync() }, 3000)
-  // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה)
-  try { nativeState = await Native.analysisStatus(); await drainNow(); await pushAutoTodo(true) } catch { /* בלי ניתוח בטלפון */ }
+  // תוצאות ניתוח שהצטברו בזמן שהממשק לא היה פעיל (השירות ממשיך גם כשהאפליקציה סגורה): ברקע, אחרי שהמסך כבר מוצג
+  window.setTimeout(() => { void (async () => { try { nativeState = await Native.analysisStatus(); await drainNow(); await pushAutoTodo(true) } catch { /* בלי ניתוח בטלפון */ } })() }, 1200)
+}
+/** נקרא כשהמסך הראשון מוצג: רושם ביומן כמה זמן לקח כל שלב בפתיחה */
+function bootDone() {
+  bootMark('מסך ראשון')
+  const parts: string[] = []
+  for (let i = 1; i < bootT.length; i++) parts.push(`${bootT[i][0]} ${bootT[i][1] - bootT[i - 1][1]}ms`)
+  void restoreLog(`פתיחה: ${bootT[bootT.length - 1][1]}ms מתחילת הטעינה (קוד ${bootT[0][1]}ms, ${parts.join(', ')})`)
 }
